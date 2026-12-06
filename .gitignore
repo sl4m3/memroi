@@ -1,0 +1,26 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Application output
+out/
+*.jsonl
+!data/**/*.jsonl
+
+# Local secrets and configuration
+.env
+.env.*
+lab/.env
+redaction-rules.local.json
+*.pem
+*.key
+
+# Tooling metadata
+.opencode/

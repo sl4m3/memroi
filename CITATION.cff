@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use MemROI, please cite this software release."
+title: "MemROI: an open benchmark for current-state accuracy and lifecycle cost of agent memory"
+version: 0.1.0
+date-released: 2026-12-06
+license: Apache-2.0
+license-url: https://github.com/sl4m3/memroi/blob/main/LICENSING.md
+authors:
+  - name: "Stanislav"
+abstract: >-
+  MemROI evaluates whether agent memory preserves the current applicable
+  state of work and whether it costs less than placing raw history in
+  context. v0.1 publishes a real redacted corpus, a reusable harness, a
+  raw-history baseline, a Mem0 HTTP adapter and a synthetic quick start.
+keywords:
+  - agent-memory
+  - benchmark
+  - lifecycle-cost
+  - supersession

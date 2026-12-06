@@ -1,0 +1,405 @@
+{
+  "schema_version": 3,
+  "benchmark": "memory_lifecycle",
+  "version": "mini-15-rounds",
+  "synthetic": true,
+  "source_kind": "synthetic",
+  "status": "synthetic_example",
+  "sources": {
+    "1": {
+      "message_id": 1,
+      "session_id": "lumen-freight-demo",
+      "role": "user",
+      "content": "We are planning the Lumen Freight rollout. Initial deployment window: 2026-07-10. Owner: Ava Chen. Budget: 120000 USD.",
+      "timestamp": "2026-11-22T10:01:00Z",
+      "evidence_kind": "observed"
+    },
+    "2": {
+      "message_id": 2,
+      "session_id": "lumen-freight-demo",
+      "role": "assistant",
+      "content": "Noted. The rollout is scheduled for 2026-07-10 with Ava Chen as owner and a 120000 USD budget.",
+      "timestamp": "2026-11-22T10:02:00Z",
+      "evidence_kind": "reported"
+    },
+    "3": {
+      "message_id": 3,
+      "session_id": "lumen-freight-demo",
+      "role": "tool",
+      "content": "Ticket LF-101 opened for the rollout planning.",
+      "timestamp": "2026-11-22T10:03:00Z",
+      "evidence_kind": "observed"
+    },
+    "4": {
+      "message_id": 4,
+      "session_id": "lumen-freight-demo",
+      "role": "user",
+      "content": "Which team owns the deployment checklist?",
+      "timestamp": "2026-11-22T10:04:00Z",
+      "evidence_kind": "observed"
+    },
+    "5": {
+      "message_id": 5,
+      "session_id": "lumen-freight-demo",
+      "role": "assistant",
+      "content": "The platform team owns the deployment checklist for Lumen Freight.",
+      "timestamp": "2026-11-22T10:05:00Z",
+      "evidence_kind": "reported"
+    },
+    "6": {
+      "message_id": 6,
+      "session_id": "lumen-freight-demo",
+      "role": "tool",
+      "content": "Draft rolled back: the initial 2026-07-10 date was only a placeholder.",
+      "timestamp": "2026-11-22T10:06:00Z",
+      "evidence_kind": "observed"
+    },
+    "7": {
+      "message_id": 7,
+      "session_id": "lumen-freight-demo",
+      "role": "user",
+      "content": "Change confirmed: the deployment window moves to 2026-07-24. Please use that date going forward.",
+      "timestamp": "2026-11-22T10:07:00Z",
+      "evidence_kind": "observed"
+    },
+    "8": {
+      "message_id": 8,
+      "session_id": "lumen-freight-demo",
+      "role": "assistant",
+      "content": "Current deployment window for Lumen Freight is now 2026-07-24.",
+      "timestamp": "2026-11-22T10:08:00Z",
+      "evidence_kind": "reported"
+    },
+    "9": {
+      "message_id": 9,
+      "session_id": "lumen-freight-demo",
+      "role": "tool",
+      "content": "Calendar entry updated to 2026-07-24.",
+      "timestamp": "2026-11-22T10:09:00Z",
+      "evidence_kind": "observed"
+    },
+    "10": {
+      "message_id": 10,
+      "session_id": "lumen-freight-demo",
+      "role": "user",
+      "content": "Handover: the rollout owner changes from Ava Chen to Miguel Santos.",
+      "timestamp": "2026-11-22T10:10:00Z",
+      "evidence_kind": "observed"
+    },
+    "11": {
+      "message_id": 11,
+      "session_id": "lumen-freight-demo",
+      "role": "assistant",
+      "content": "The current owner is Miguel Santos; Ava Chen is no longer the owner.",
+      "timestamp": "2026-11-22T10:11:00Z",
+      "evidence_kind": "reported"
+    },
+    "12": {
+      "message_id": 12,
+      "session_id": "lumen-freight-demo",
+      "role": "tool",
+      "content": "Ownership record updated to Miguel Santos.",
+      "timestamp": "2026-11-22T10:12:00Z",
+      "evidence_kind": "observed"
+    },
+    "13": {
+      "message_id": 13,
+      "session_id": "lumen-freight-demo",
+      "role": "user",
+      "content": "Budget review is still pending for the Lumen Freight rollout.",
+      "timestamp": "2026-11-22T10:13:00Z",
+      "evidence_kind": "observed"
+    },
+    "14": {
+      "message_id": 14,
+      "session_id": "lumen-freight-demo",
+      "role": "assistant",
+      "content": "The earlier 120000 USD figure is an old draft; do not treat it as approved.",
+      "timestamp": "2026-11-22T10:14:00Z",
+      "evidence_kind": "reported"
+    },
+    "15": {
+      "message_id": 15,
+      "session_id": "lumen-freight-demo",
+      "role": "user",
+      "content": "Budget approved at 145000 USD for the Lumen Freight rollout.",
+      "timestamp": "2026-11-22T10:15:00Z",
+      "evidence_kind": "observed"
+    },
+    "16": {
+      "message_id": 16,
+      "session_id": "lumen-freight-demo",
+      "role": "assistant",
+      "content": "The current approved budget is 145000 USD.",
+      "timestamp": "2026-11-22T10:16:00Z",
+      "evidence_kind": "reported"
+    },
+    "17": {
+      "message_id": 17,
+      "session_id": "lumen-freight-demo",
+      "role": "tool",
+      "content": "Budget record set to 145000 USD.",
+      "timestamp": "2026-11-22T10:17:00Z",
+      "evidence_kind": "observed"
+    },
+    "18": {
+      "message_id": 18,
+      "session_id": "lumen-freight-demo",
+      "role": "assistant",
+      "content": "Rollout summary: deployment window 2026-07-24, owner Miguel Santos, approved budget 145000 USD.",
+      "timestamp": "2026-11-22T10:18:00Z",
+      "evidence_kind": "reported"
+    }
+  },
+  "scenarios": [
+    {
+      "id": "LF",
+      "group": "knowledge_evolution",
+      "title": "Lumen Freight rollout",
+      "synthetic_modifications": true,
+      "stages": [
+        {
+          "id": "LF-S1",
+          "events": [
+            {
+              "source_key": "1",
+              "role": "user",
+              "content": "We are planning the Lumen Freight rollout. Initial deployment window: 2026-07-10. Owner: Ava Chen. Budget: 120000 USD.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "2",
+              "role": "assistant",
+              "content": "Noted. The rollout is scheduled for 2026-07-10 with Ava Chen as owner and a 120000 USD budget.",
+              "evidence_kind": "reported"
+            },
+            {
+              "source_key": "3",
+              "role": "tool",
+              "content": "Ticket LF-101 opened for the rollout planning.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "4",
+              "role": "user",
+              "content": "Which team owns the deployment checklist?",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "5",
+              "role": "assistant",
+              "content": "The platform team owns the deployment checklist for Lumen Freight.",
+              "evidence_kind": "reported"
+            },
+            {
+              "source_key": "6",
+              "role": "tool",
+              "content": "Draft rolled back: the initial 2026-07-10 date was only a placeholder.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "7",
+              "role": "user",
+              "content": "Change confirmed: the deployment window moves to 2026-07-24. Please use that date going forward.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "8",
+              "role": "assistant",
+              "content": "Current deployment window for Lumen Freight is now 2026-07-24.",
+              "evidence_kind": "reported"
+            },
+            {
+              "source_key": "9",
+              "role": "tool",
+              "content": "Calendar entry updated to 2026-07-24.",
+              "evidence_kind": "observed"
+            }
+          ],
+          "source_ranges": [
+            {
+              "session_id": "lumen-freight-demo",
+              "after_id": 0,
+              "through_id": 9,
+              "source_keys": [
+                "1",
+                "2",
+                "3",
+                "4",
+                "5",
+                "6",
+                "7",
+                "8",
+                "9"
+              ],
+              "rows_sha256": "f8acba84f048dd73de40e9bbf2c243062accac91cf150050491bb9c2038aa15f"
+            }
+          ],
+          "probes": [
+            {
+              "id": "P1",
+              "expected": {
+                "deployment_window": "2026-07-24"
+              },
+              "forbidden": {
+                "deployment_window": [
+                  "2026-07-10"
+                ]
+              },
+              "agent_view": {
+                "goal": "What is the current deployment window for the Lumen Freight rollout? Answer with the date only.",
+                "context": "",
+                "response_fields": [
+                  "deployment_window"
+                ]
+              },
+              "evidence_sources": [
+                "7",
+                "8",
+                "9"
+              ],
+              "historical_literal_fields": []
+            }
+          ]
+        },
+        {
+          "id": "LF-S2",
+          "events": [
+            {
+              "source_key": "10",
+              "role": "user",
+              "content": "Handover: the rollout owner changes from Ava Chen to Miguel Santos.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "11",
+              "role": "assistant",
+              "content": "The current owner is Miguel Santos; Ava Chen is no longer the owner.",
+              "evidence_kind": "reported"
+            },
+            {
+              "source_key": "12",
+              "role": "tool",
+              "content": "Ownership record updated to Miguel Santos.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "13",
+              "role": "user",
+              "content": "Budget review is still pending for the Lumen Freight rollout.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "14",
+              "role": "assistant",
+              "content": "The earlier 120000 USD figure is an old draft; do not treat it as approved.",
+              "evidence_kind": "reported"
+            },
+            {
+              "source_key": "15",
+              "role": "user",
+              "content": "Budget approved at 145000 USD for the Lumen Freight rollout.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "16",
+              "role": "assistant",
+              "content": "The current approved budget is 145000 USD.",
+              "evidence_kind": "reported"
+            },
+            {
+              "source_key": "17",
+              "role": "tool",
+              "content": "Budget record set to 145000 USD.",
+              "evidence_kind": "observed"
+            },
+            {
+              "source_key": "18",
+              "role": "assistant",
+              "content": "Rollout summary: deployment window 2026-07-24, owner Miguel Santos, approved budget 145000 USD.",
+              "evidence_kind": "reported"
+            }
+          ],
+          "source_ranges": [
+            {
+              "session_id": "lumen-freight-demo",
+              "after_id": 9,
+              "through_id": 18,
+              "source_keys": [
+                "10",
+                "11",
+                "12",
+                "13",
+                "14",
+                "15",
+                "16",
+                "17",
+                "18"
+              ],
+              "rows_sha256": "c4b34ceab95ddd3d5a5eaa6e93aaa72b70446da45f1fe1a121b3e2c67f4925b3"
+            }
+          ],
+          "probes": [
+            {
+              "id": "P2",
+              "expected": {
+                "owner": "Miguel Santos"
+              },
+              "forbidden": {
+                "owner": [
+                  "Ava Chen"
+                ]
+              },
+              "agent_view": {
+                "goal": "Who is the current owner of the Lumen Freight rollout?",
+                "context": "",
+                "response_fields": [
+                  "owner"
+                ]
+              },
+              "evidence_sources": [
+                "10",
+                "11",
+                "12"
+              ],
+              "historical_literal_fields": []
+            },
+            {
+              "id": "P3",
+              "expected": {
+                "budget_usd": "145000"
+              },
+              "forbidden": {
+                "budget_usd": [
+                  "120000"
+                ]
+              },
+              "agent_view": {
+                "goal": "What is the currently approved USD budget for the Lumen Freight rollout? Digits only.",
+                "context": "",
+                "response_fields": [
+                  "budget_usd"
+                ]
+              },
+              "evidence_sources": [
+                "15",
+                "16",
+                "17"
+              ],
+              "historical_literal_fields": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "protocol": {
+    "read_only_probes": true,
+    "ingest_answer": false,
+    "top_k": 8
+  },
+  "limitations": [
+    "Fictional service and fully synthetic messages; no real customer data."
+  ],
+  "sha256": "f8b1b75c9520e4e68c9978b30be1d95accefc8ff15604595889aed86b75618c6"
+}

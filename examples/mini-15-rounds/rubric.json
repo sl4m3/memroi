@@ -1,0 +1,77 @@
+{
+  "suite": "mini-15-rounds",
+  "schema_version": 1,
+  "probe_count": 3,
+  "field_count": 3,
+  "probes": [
+    {
+      "id": "P1",
+      "family": "LF",
+      "expected": {
+        "deployment_window": "2026-07-24"
+      },
+      "forbidden": {
+        "deployment_window": [
+          "2026-07-10"
+        ]
+      },
+      "fields": {
+        "deployment_window": {
+          "type": "closed_value",
+          "accepted": [
+            "2026-07-24"
+          ],
+          "forbidden": [
+            "2026-07-10"
+          ]
+        }
+      }
+    },
+    {
+      "id": "P2",
+      "family": "LF",
+      "expected": {
+        "owner": "Miguel Santos"
+      },
+      "forbidden": {
+        "owner": [
+          "Ava Chen"
+        ]
+      },
+      "fields": {
+        "owner": {
+          "type": "closed_value",
+          "accepted": [
+            "Miguel Santos"
+          ],
+          "forbidden": [
+            "Ava Chen"
+          ]
+        }
+      }
+    },
+    {
+      "id": "P3",
+      "family": "LF",
+      "expected": {
+        "budget_usd": "145000"
+      },
+      "forbidden": {
+        "budget_usd": [
+          "120000"
+        ]
+      },
+      "fields": {
+        "budget_usd": {
+          "type": "quantity",
+          "accepted": [
+            "145000"
+          ],
+          "forbidden": [
+            "120000"
+          ]
+        }
+      }
+    }
+  ]
+}

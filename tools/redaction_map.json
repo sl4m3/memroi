@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "home_username",
+      "description": "Absolute home-directory username segment",
+      "pattern": "/home/<username>",
+      "replacement": "/home/<user>",
+      "occurrences": 1120,
+      "source_strings_changed": 451,
+      "event_strings_changed": 1385
+    },
+    {
+      "id": "live_secret",
+      "description": "Live secret values from the release security scan",
+      "replacement": "<secret>",
+      "occurrences": 0,
+      "note": "Placeholders such as [SECRET], *** and [LONG_IDENTIFIER] are preserved."
+    }
+  ],
+  "preserved": [
+    "paths other than the username segment",
+    "internal session and request identifiers",
+    "provider calls, errors and corrupted/truncated tool calls",
+    "long contexts, vision/image and web_search fragments",
+    "court and client-site example context"
+  ]
+}
