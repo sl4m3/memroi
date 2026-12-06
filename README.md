@@ -140,6 +140,8 @@ python -m harness.cli run --suite mini --adapter no_memory,raw_history \
   --budget 0.05
 python -m harness.cli doctor
 python -m harness.cli verify
+python -m harness.cli verify-bundle out/
+python -m harness.cli compare out/ --output out/report/
 ```
 `raw_history` needs no keys. The `mem0` adapter is a thin standard-library
 HTTP client: it sends the runtime key as `X-API-Key`, read from

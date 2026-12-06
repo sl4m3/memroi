@@ -18,7 +18,8 @@
 - Added `zep` HTTP adapter (`adapters/zep.py`) supporting Zep CE `v1` and `v2`
   plus deterministic offline fallback (`MEMROI_ZEP_MOCK=1`).
 - Added `memroi` and `memroi-proxy` console script entrypoints in
-  `pyproject.toml` and restored `.github/workflows/ci.yml`.
+  `pyproject.toml`, plus `memroi verify-bundle` and `memroi compare` (leaderboard
+  Markdown + SVG reports).
 
 ## 0.2.0 — 2026-12-06
 

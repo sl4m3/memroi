@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import subprocess
 import sys
@@ -18,6 +19,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from .bundle_verify import discover_bundles, verify_bundle
+from .compare import compare_bundles, write_comparison_report
 from .config import Config
 from .proxy import ServiceMeteringProxy, UpstreamConfig
 from .runner import run as run_benchmark
@@ -415,6 +418,82 @@ def _cmd_experiment(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify_bundle(args: argparse.Namespace) -> int:
+    bundles = discover_bundles(args.paths)
+    if not bundles:
+        print("no MemROI v0.3 bundles found", file=sys.stderr)
+        return 1
+    results = [
+        verify_bundle(path, check_corpus=not args.no_corpus_check)
+        for path in bundles
+    ]
+    all_ok = all(item.ok for item in results)
+    if args.json:
+        payload = {
+            "ok": all_ok,
+            "bundles": [item.to_dict() for item in results],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if all_ok else 1
+
+    for item in results:
+        status = "PASS" if item.ok else "FAIL"
+        print(f"[{status}] {item.adapter} ({item.bundle_dir})")
+        for chk in item.checks:
+            mark = "ok" if chk.ok else "FAIL"
+            print(f"  {mark:<4} {chk.name}: {chk.detail}")
+    return 0 if all_ok else 1
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    bundles = discover_bundles(args.paths)
+    if not bundles:
+        print("no MemROI v0.3 bundles found", file=sys.stderr)
+        return 1
+    verify = not args.no_verify
+    if args.output is not None:
+        comparison = write_comparison_report(bundles, args.output, verify=verify)
+    else:
+        comparison = compare_bundles(bundles, verify=verify)
+
+    if args.json:
+        print(json.dumps(comparison, ensure_ascii=False, indent=2))
+        return 0
+
+    parity = comparison["parity_check"]
+    print(f"Cross-arm parity: {'PASS' if parity['consistent'] else 'MISMATCH'}")
+    for mismatch in parity.get("mismatches", []):
+        print(f"  ! {mismatch}")
+    print("")
+    print(
+        f"{'Adapter':<18} {'Probes':<10} {'Fields':<10} {'Model USD':<12} "
+        f"{'Actual USD':<12} {'Scope':<13} {'Verified'}"
+    )
+    print("-" * 88)
+    for arm in comparison["arms"]:
+        actual = (
+            f"${arm['actual_provider_usd']:.6f}"
+            if arm.get("actual_provider_usd") is not None
+            else "-"
+        )
+        ver = (
+            "PASS"
+            if arm.get("verified") is True
+            else ("FAIL" if arm.get("verified") is False else "skipped")
+        )
+        print(
+            f"{arm['adapter']:<18} "
+            f"{arm['probes_passed']}/{arm['probes_total']:<7} "
+            f"{arm['fields_correct']}/{arm['fields_total']:<7} "
+            f"${arm['model_total_usd']:<11.6f} "
+            f"{actual:<12} "
+            f"{(arm.get('cost_scope') or '-'):<13} {ver}"
+        )
+    if args.output is not None:
+        print(f"\nReport written to {args.output}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="memroi",
@@ -462,6 +541,23 @@ def build_parser() -> argparse.ArgumentParser:
     exp_p = sub.add_parser("experiment", help="Run a declarative ExperimentSpec JSON")
     exp_p.add_argument("spec", type=Path, help="Path to experiment JSON spec")
     exp_p.add_argument("--output", type=Path, default=ROOT / "out")
+
+    vb_p = sub.add_parser(
+        "verify-bundle",
+        help="Independently verify one or more memroi-0.3 result bundles",
+    )
+    vb_p.add_argument("paths", nargs="+", type=Path, help="Bundle or parent directories")
+    vb_p.add_argument("--no-corpus-check", action="store_true")
+    vb_p.add_argument("--json", action="store_true")
+
+    cmp_p = sub.add_parser(
+        "compare",
+        help="Compare memroi-0.3 bundles and render Markdown + SVG reports",
+    )
+    cmp_p.add_argument("paths", nargs="+", type=Path, help="Bundle or parent directories")
+    cmp_p.add_argument("--output", type=Path, default=None)
+    cmp_p.add_argument("--no-verify", action="store_true")
+    cmp_p.add_argument("--json", action="store_true")
     return parser
 
 
@@ -482,6 +578,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_verify()
     if args.command == "experiment":
         return _cmd_experiment(args)
+    if args.command == "verify-bundle":
+        return _cmd_verify_bundle(args)
+    if args.command == "compare":
+        return _cmd_compare(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
