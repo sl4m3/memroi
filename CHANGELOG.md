@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Removed the CI workflow. Checks are run locally with the
+  commands documented in README and METHODOLOGY.
+
 ## 0.2.0 — 2026-12-06
 
 Adapter preview release. No live service, key, image pull or network was used.

@@ -233,7 +233,7 @@ v0.2 preview bundle is a competitive result.
 - **v0.1** — real corpus, harness, `raw_history`, Mem0, synthetic quick start,
   redaction, provenance, docs.
 - **v0.2** — eight-arm adapter preview, optional usage hook, deterministic
-  fallback bundles, notices and CI. No live results and no leaderboard.
+  fallback bundles, notices. No live results and no leaderboard.
 - **v0.2.x** — live smoke and real bundles after images, keys and an approved
   budget; per-probe rendered-prompt hashing; live LedgerMind only on the
   owner's machine.
