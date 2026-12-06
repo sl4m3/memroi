@@ -1,4 +1,4 @@
-# Methodology — MemROI protocol v0.1
+# Methodology — MemROI protocol v0.2
 
 ## Design
 
@@ -43,14 +43,30 @@ All adapters, including future ones, must share:
 - the same metering point at the provider boundary;
 - the same evaluator and rubric version.
 
-In v0.1 `prompt_hash` is a sha256 of the system-prompt **template**
+`prompt_hash` is a sha256 of the system-prompt **template**
 (`prompt_hash_kind: "template"`); the offline mock records `null` (`"none"`).
-A per-probe hash of the rendered prompt is a v0.2 item.
+Per-probe rendered-prompt hashing is deferred to v0.2.x.
 
 No adapter may use a private data path, an internal service or a privileged
 budget. Deviation from parity must be declared in `deviations[]` in the run
-manifest. LedgerMind is not an adapter in v0.1; `adapters/base.py` and the
-parity contract are ready to accept it on equal terms through public APIs.
+manifest. Fallback and mock modes are never parity: they are deterministic
+in-process self-tests, not service results.
+
+## Adapter contract from v0.2
+
+The required minimum is unchanged from v0.1: `name`, `reset()`,
+`ingest(events)`, `retrieve(query, top_k=8)` and `close()`. Optional
+descriptors are read with `getattr` so old adapters keep working:
+
+- `version`, `mode` (`live` / `fallback` / `mock`), `healthcheck()`;
+- `deviations[]` and `limits{}`, both recorded in the manifest;
+- `docs_url` and `license` for notices only, never secrets;
+- `drain_usage() -> Usage | None`, the optional metering hook.
+
+`reset()` gives every scenario a fresh namespace. `ingest()` receives only
+chronological public events, never gold or probe answers. An adapter that
+cannot honour `top_k=8` natively must declare that rather than pretend to be
+parity. No adapter reports USD: the harness prices usage with its own table.
 
 ## Cost accounting
 
@@ -60,12 +76,19 @@ covers agent-side `input`, `cached`, `uncached`, `output` and `reasoning`
 tokens. Failed but billed calls are included; v0.1 uses one attempt
 (`max_attempts=1`), so retry accounting is not exercised.
 
-Memory formation and retrieval are **not** metered through the provider
-boundary. For Mem0 OSS this cost is `memory_cost_status: "unmetered"` and
-`memory_cost_usd: null`; it is excluded from `total_usd`. For the baseline the
-memory service does not exist, so `memory_cost_status: "not_applicable"` and
-`memory_cost_usd: 0.0`. `total_usd` must therefore be read as agent-side cost,
-not full lifecycle cost; the latter is a v0.2 goal.
+Memory formation and retrieval are not metered through the provider boundary.
+If an adapter exposes `drain_usage()` and actually returns explicit token
+usage, the harness accumulates it, sets `cost_scope: "agent+memory"` and
+`memory_cost_status: "adapter_reported"`, and computes `memory_cost_usd` with
+the pinned table. Without a report the status is `unmetered` and
+`memory_cost_usd` is `null`; for `raw_history` it is `not_applicable` and
+`0.0`. Failed but billed calls count in usage. An adapter never supplies USD
+as a primary field; a vendor figure would be diagnostic only.
+
+`total_usd` is always the agent-side cost and is never silently mixed with
+memory cost. All v0.2 preview bundles are offline self-tests with no reported
+memory usage, so they remain `agent_only` / `unmetered` (or `not_applicable`).
+This is **not** full lifecycle cost: unmetered service work remains unknown.
 
 `token_amplification_vs_raw_history` compares agent **input** tokens with a
 per-probe baseline: the goal plus the full raw history available at that
@@ -90,11 +113,44 @@ exercise ingest → retrieve → answer → evaluate → report without keys or
 network. Its 24/24 and 3/3 outcomes are harness self-tests, not claims about
 any memory system or model.
 
+## Declared deviations in the v0.2 preview
+
+These are properties of the public contracts, not scoring errors. Every one
+is carried in the bundle manifest's `deviations[]`.
+
+- `reme`: `limit` instead of native `top_k`; documented index-ready signal is
+  unverified; `/auto_memory` filters tool-result and base64 blocks, while the
+  pilot ingested every event.
+- `cognee`: pilot `topK` 6 to benchmark 8; keyless/default embeddings 1024d
+  versus 2048d; `HYBRID_COMPLETION` without a key returns context only.
+- `hindsight`: recall uses `budget: "mid"` and `max_tokens: 4096`, not a
+  ranked `top_k`; token budget must not be presented as a result count.
+- `supermemory_local`: `limit` 10 to 8 and threshold 0.0 versus API defaults;
+  current v5 endpoints differ from the pilot v3/v4 (sunset 2026-12-31); local
+  768d embeddings versus the unverified pilot 2000d; lite license caps stored
+  documents at 10k.
+- `claude_mem`: `limit` instead of `top_k`, mixed search results, local 384d
+  embeddings, pinned 16.0.4 versus current 17.2.4, undocumented
+  `format=json` and unverified request bodies.
+- `ledgermind`: `limit` instead of `top_k`, RawRound schema not covered by a
+  formal OpenAPI document, closed Core required for live, pilot configuration
+  unavailable publicly.
+
+## Fallback preview bundles
+
+`results/preview-v0.2/` contains deterministic offline self-tests for all
+eight arms. They use the mock answer fixture and the published corpus, check
+the protocol end to end, and are labelled `parity_status: "non-parity"` and
+`result_status: "self_test"`. Their 24/24 outcomes are **not** adapter
+accuracy and must not be used in a comparison or leaderboard. Probe answers
+are not published because the fixture reads the public answer key.
+
 ## Limitations
 
 - Development corpus, not held out; one author-run pilot, no variance.
 - Manual pilot verdicts were not independently adjudicated.
-- Mem0 memory-service cost is unmetered in v0.1; `total_usd` is agent-side only.
+- Memory-service cost is unmetered unless an adapter explicitly reports
+  usage; `total_usd` is agent-side only and is not full lifecycle cost.
 - No live Mem0 run was verified in the release environment; the mock fallback
   is a harness self-test, not a Mem0 result.
 - No external reproductions or third-party submissions in v0.1.

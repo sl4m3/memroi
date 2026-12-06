@@ -13,6 +13,7 @@ dist/
 out/
 *.jsonl
 !data/**/*.jsonl
+!results/preview-v0.2/**/*.jsonl
 
 # Local secrets and configuration
 .env

@@ -1,0 +1,40 @@
+{
+  "adapter": "reme",
+  "adapter_mode": "fallback",
+  "adapter_version": "0.4.2.3",
+  "coi": "None declared.",
+  "corpus_sha256": "b4cc24371288836d910c0daab1c364c6e2f5d6c345a5319d31764b54adb7df2e",
+  "cost_scope": "agent_only",
+  "deviations": [
+    "limit_instead_of_top_k",
+    "fallback_retrieval",
+    "offline_mock_provider"
+  ],
+  "license": "Apache-2.0",
+  "limits": {
+    "embedding_dimensions": 2048,
+    "embedding_dimensions_verified": false,
+    "index_wait": "unverified",
+    "min_score": 0.0,
+    "request_id_max_length": 128,
+    "search_candidates_cap": 200,
+    "top_k": 8
+  },
+  "max_attempts": 1,
+  "memory_cost_status": "unmetered",
+  "memory_cost_usd": null,
+  "memory_usage": null,
+  "metering_point": "provider_boundary",
+  "notes": "offline harness self-test; not an accuracy or live result",
+  "parity_status": "non-parity",
+  "prompt_hash": null,
+  "prompt_hash_kind": "none",
+  "protocol": "memroi-0.2",
+  "provider": "mock",
+  "result_status": "self_test",
+  "rubric_sha256": "ce8bca57d5eb8c54cfc85f97d90ac22a9fa93580aefbfcbcd45a9fa35b3e14d1",
+  "schema_version": 2,
+  "self_test": true,
+  "service_version": "0.4.2.3",
+  "top_k": 8
+}

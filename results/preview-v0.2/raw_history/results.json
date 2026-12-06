@@ -1,0 +1,482 @@
+[
+  {
+    "context_items": 2,
+    "probe_id": "I1-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 1163,
+      "output_tokens": 9,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 1172,
+      "uncached_input_tokens": 1163
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 129,
+    "probe_id": "I1-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 89890,
+      "output_tokens": 13,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 89903,
+      "uncached_input_tokens": 89890
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 292,
+    "probe_id": "I2-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 105634,
+      "output_tokens": 13,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 105647,
+      "uncached_input_tokens": 105634
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 298,
+    "probe_id": "I2-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 107267,
+      "output_tokens": 13,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 107280,
+      "uncached_input_tokens": 107267
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 430,
+    "probe_id": "I3-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 129059,
+      "output_tokens": 15,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 129074,
+      "uncached_input_tokens": 129059
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 488,
+    "probe_id": "I3-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 145876,
+      "output_tokens": 15,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 145891,
+      "uncached_input_tokens": 145876
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 261,
+    "probe_id": "K1-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 99805,
+      "output_tokens": 15,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 99820,
+      "uncached_input_tokens": 99805
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 281,
+    "probe_id": "K1-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 102791,
+      "output_tokens": 11,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 102802,
+      "uncached_input_tokens": 102791
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 131,
+    "probe_id": "K2-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 90605,
+      "output_tokens": 12,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 90617,
+      "uncached_input_tokens": 90605
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 159,
+    "probe_id": "K2-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 99812,
+      "output_tokens": 13,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 99825,
+      "uncached_input_tokens": 99812
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 446,
+    "probe_id": "K3-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 133241,
+      "output_tokens": 10,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 133251,
+      "uncached_input_tokens": 133241
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 488,
+    "probe_id": "K3-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 145876,
+      "output_tokens": 11,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 145887,
+      "uncached_input_tokens": 145876
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 91,
+    "probe_id": "E1-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 44535,
+      "output_tokens": 14,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 44549,
+      "uncached_input_tokens": 44535
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 137,
+    "probe_id": "E1-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 105943,
+      "output_tokens": 20,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 105963,
+      "uncached_input_tokens": 105943
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 63,
+    "probe_id": "E2-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 55551,
+      "output_tokens": 23,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 55574,
+      "uncached_input_tokens": 55551
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 122,
+    "probe_id": "E2-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 85223,
+      "output_tokens": 12,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 85235,
+      "uncached_input_tokens": 85223
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 480,
+    "probe_id": "E3-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 142829,
+      "output_tokens": 13,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 142842,
+      "uncached_input_tokens": 142829
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 488,
+    "probe_id": "E3-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 145876,
+      "output_tokens": 14,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 145890,
+      "uncached_input_tokens": 145876
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 130,
+    "probe_id": "R1-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 58664,
+      "output_tokens": 8,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 58672,
+      "uncached_input_tokens": 58664
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 146,
+    "probe_id": "R1-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 60835,
+      "output_tokens": 9,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 60844,
+      "uncached_input_tokens": 60835
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 129,
+    "probe_id": "R2-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 89888,
+      "output_tokens": 26,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 89914,
+      "uncached_input_tokens": 89888
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 159,
+    "probe_id": "R2-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 99814,
+      "output_tokens": 29,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 99843,
+      "uncached_input_tokens": 99814
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 146,
+    "probe_id": "R3-P1",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 60820,
+      "output_tokens": 9,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 60829,
+      "uncached_input_tokens": 60820
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  },
+  {
+    "context_items": 456,
+    "probe_id": "R3-P2",
+    "usage": {
+      "cached_input_tokens": 0,
+      "failed_billed_calls": 0,
+      "input_tokens": 158607,
+      "output_tokens": 9,
+      "reasoning_tokens": 0,
+      "successful_calls": 1,
+      "total_tokens": 158616,
+      "uncached_input_tokens": 158607
+    },
+    "verdict": {
+      "forbidden_current_fields": [],
+      "incorrect_fields": [],
+      "status": "completed",
+      "success": true
+    }
+  }
+]

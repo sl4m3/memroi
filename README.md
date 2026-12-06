@@ -17,9 +17,11 @@ privileged paths:
 
 1. **Current-state accuracy** — correctness of the current applicable value
    after changes, rollbacks and supersession.
-2. **Total lifecycle cost** (v0.1: agent-side provider-reported cost;
-   memory-service cost unmetered for Mem0) — in USD, from one metering point
-   at the provider boundary.
+2. **Cost** — agent-side provider-reported cost in USD from the provider
+   boundary; from v0.2 an adapter may also report memory token usage through
+   `drain_usage()`, which the harness prices with the same pinned table. This
+   is **not** a claim of full lifecycle cost: unmetered service work stays
+   explicitly `unmetered`.
 3. **ROI** — `cost per correct answer` and `token amplification` relative to
    `raw history` as the baseline.
 
@@ -45,11 +47,14 @@ exact probe IDs with the corpus.
 
 - Current/applicable field values after fact changes.
 - Agent-side, provider-reported token usage, priced with a pinned, dated
-  table and `Decimal` arithmetic. v0.1 does not meter memory-service calls.
-  Mem0 OSS does not report formation/retrieval usage through the harness
-  boundary, so its memory cost is `memory_cost_status: "unmetered"` and
-  excluded from `total_usd`. Adapter-reported memory usage is a v0.2 item.
-- Failed billed calls are included; v0.1 uses one attempt (`max_attempts=1`),
+  table and `Decimal` arithmetic. `total_usd` remains agent-side cost and is
+  never silently mixed with memory cost.
+- A v0.2 adapter may expose `drain_usage()`; if it returns explicit token
+  usage the harness computes `memory_cost_usd`, sets `cost_scope:
+  "agent+memory"` and `memory_cost_status: "adapter_reported"`. No usage
+  means `"agent_only"` / `"unmetered"`; `raw_history` is `"not_applicable"`.
+  No USD is estimated from text length or from a vendor's own claim.
+- Failed billed calls are included; one attempt (`max_attempts=1`) is used,
   so retry accounting is not exercised.
 - `cost_per_correct_answer` and `token_amplification_vs_raw_history`, where
   amplification compares agent input tokens to the per-probe raw-history
@@ -72,9 +77,9 @@ input-token formula are correct; this is not a metric error.
 - Open-ended prose quality or general helpfulness.
 - Latency, throughput, storage footprint or recall on a held-out set.
 - Semantic similarity of retrieved fragments.
-- Tool-call trajectory/action-execution quality: v0.1 scores the recorded
+- Tool-call trajectory/action-execution quality: v0.1/v0.2 scores the recorded
   field values, not the trajectory.
-- Independent human adjudication or repeated-run variance (v0.1).
+- Independent human adjudication or repeated-run variance (v0.1/v0.2).
 - Any commercial product's internal, non-public behaviour.
 
 A deterministic offline answer fixture exists to exercise the harness; its
@@ -123,6 +128,67 @@ unavailable, `MEMROI_MEM0_MOCK=1` uses an in-process fallback and the report
 is labelled `adapter_mode: "fallback"`. A fallback run is **not** a Mem0
 result.
 
+## v0.2 adapter preview
+
+v0.2 is an **adapter preview**, not a leaderboard. All eight arms use the same
+corpus, rubric, evaluator and offline mock provider. Live services, keys and
+Docker are **deferred to v0.2.x**; every preview run below is a harness
+self-test with `self_test: true`, not an accuracy measurement.
+
+| Adapter | Version | License | Live status | Preview mode | Key deviation |
+|---|---|---|---|---|---|
+| `raw_history` | 0.1.0 | Apache-2.0 (harness code) | not a service | baseline + mock provider | full history, no `top_k` |
+| `mem0` | 2.2.1 (OSS) | Apache-2.0 | deferred to v0.2.x | fallback | memory usage unmetered |
+| `reme` | 0.4.2.3 | Apache-2.0 | deferred to v0.2.x | fallback | `limit` instead of `top_k`; index wait unverified |
+| `cognee` | 1.6.10 | Apache-2.0 | deferred to v0.2.x | fallback | pilot `topK` 6 to 8; keyless 1024d |
+| `hindsight` | 1.2.3 | MIT | deferred to v0.2.x | fallback | token `budget`/`max_tokens`, no `top_k` |
+| `supermemory_local` | 0.0.9 | public repo MIT; service binary proprietary/lite (SPDX unverified) | deferred to v0.2.x | fallback | `limit`, threshold 0.0, v5 vs pilot v4, local 768d |
+| `claude_mem` | 16.0.4 | Apache-2.0 | deferred to v0.2.x | fallback | `limit`, mixed results, 384d, version drift |
+| `ledgermind` | 5.0.0 | BUSL-1.1 (`local/`); Apache-2.0 elsewhere; closed Core | owner-only, deferred to v0.2.x | fallback | `limit`, RawRound schema, closed Core |
+
+Run any arm offline from the source tree (Python 3.10+, standard library
+only):
+
+```bash
+python harness/runner.py \
+  --corpus data/memory-lifecycle-2026-11-22/corpus.json \
+  --rubric data/memory-lifecycle-2026-11-22/rubric.json \
+  --adapter raw_history --output /tmp/memroi-real-raw.json
+
+python examples/mini-15-rounds/run.py --adapter raw_history \
+  --output /tmp/memroi-mini-raw.json
+MEMROI_MEM0_MOCK=1 python examples/mini-15-rounds/run.py --adapter mem0 \
+  --output /tmp/memroi-mini-mem0.json
+
+MEMROI_REME_MOCK=1 python examples/mini-15-rounds/run.py \
+  --adapter reme --output /tmp/memroi-mini-reme.json
+MEMROI_COGNEE_MOCK=1 python examples/mini-15-rounds/run.py \
+  --adapter cognee --output /tmp/memroi-mini-cognee.json
+MEMROI_HINDSIGHT_MOCK=1 python examples/mini-15-rounds/run.py \
+  --adapter hindsight --output /tmp/memroi-mini-hindsight.json
+MEMROI_CLAUDE_MEM_MOCK=1 python examples/mini-15-rounds/run.py \
+  --adapter claude_mem --output /tmp/memroi-mini-claude-mem.json
+MEMROI_LEDGERMIND_MOCK=1 python examples/mini-15-rounds/run.py \
+  --adapter ledgermind --output /tmp/memroi-mini-ledgermind.json
+MEMROI_SUPERMEMORY_MOCK=1 python examples/mini-15-rounds/run.py \
+  --adapter supermemory_local --output /tmp/memroi-mini-supermemory.json
+```
+
+The preview bundles under `results/preview-v0.2/` are generated by
+`python tools/make_preview_bundles.py` and checked with
+`python tools/make_preview_bundles.py --check`. They are labelled
+`adapter_mode`, `parity_status: "non-parity"`, `result_status: "self_test"`
+and carry no probe answers. None of them is a live result or a leaderboard
+entry. See `results/README.md` and `SUBMISSIONS.md`.
+
+License and neutrality notes: ReMe, Cognee and Claude-Mem are Apache-2.0;
+Claude-Mem's earlier third-party license claim was disproved by the pinned
+tag. Hindsight is MIT. Supermemory's public repository is MIT but its server
+binary is proprietary/lite (SPDX unverified, 10k-document limit) and the
+pilot `v3`/`v4` endpoints sunset on 2026-12-31. LedgerMind's `local/` is
+BUSL-1.1, its closed Core is required for any live run, and that run is
+owner-only; see the COI disclosure below. No third-party code is vendored.
+
 ## Minimal redaction policy
 
 Two rules only: an absolute home-directory username becomes `<user>`, and a
@@ -143,19 +209,22 @@ see `LICENSING.md`.
 
 ## Author & Disclosure
 
-Stanislav — owner of the project. The author maintains LedgerMind; one
-archived pilot arm uses it. This conflict of interest is disclosed in
-`GOVERNANCE.md`. The pilot is the author's run and is not a leaderboard.
+Stanislav — owner of the project. The author also maintains LedgerMind; one
+archived pilot arm uses it. Its `local/` is BUSL-1.1, the Rust Core is closed
+and any live run is owner-only. This conflict of interest is disclosed in
+`GOVERNANCE.md`. The pilot is the author's run and is not a leaderboard; no
+v0.2 preview bundle is a competitive result.
 
 ## Limitations
 
 - Real corpus is a development set, not held out; consent is documented by
   the author, without independent privacy review.
 - One run per arm in the archive; no variance, no external reproduction.
-- No public leaderboard in v0.1; no claims of an "industry standard".
+- No public leaderboard in v0.1 or v0.2; no claims of an "industry standard".
 - The offline answer fixture is a harness test, not a model evaluation.
-- `total_usd` is agent-side only; Mem0 memory formation/retrieval cost is
-  unmetered and excluded. Full lifecycle cost is deferred to v0.2.
+- `total_usd` is agent-side only unless an adapter explicitly reports memory
+  usage; it is never a full lifecycle cost claim. All v0.2 preview bundles
+  are unmetered offline self-tests.
 - Mem0 service-side details depend on the upstream stack and version; a live
   Mem0 run was not verified in this release environment.
 
@@ -163,7 +232,13 @@ archived pilot arm uses it. This conflict of interest is disclosed in
 
 - **v0.1** — real corpus, harness, `raw_history`, Mem0, synthetic quick start,
   redaction, provenance, docs.
-- **v0.2** — additional adapters and a public run on the published corpus.
+- **v0.2** — eight-arm adapter preview, optional usage hook, deterministic
+  fallback bundles, notices and CI. No live results and no leaderboard.
+- **v0.2.x** — live smoke and real bundles after images, keys and an approved
+  budget; per-probe rendered-prompt hashing; live LedgerMind only on the
+  owner's machine.
+- **v0.3** — additional adapters (Letta, Zep/Graphiti, LangMem, Mem0
+  Platform) and a service-side metering proxy.
 - **v1.0** — held-out split, independent maintainers, advisory board,
   external reproductions and variance.
 

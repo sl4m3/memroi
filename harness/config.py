@@ -38,6 +38,33 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+VALID_ADAPTER_MODES = ("live", "fallback", "mock")
+
+
+def adapter_mode(name: str) -> str:
+    """Resolve an adapter's generic run mode from the environment.
+
+    Precedence: ``MEMROI_<ADAPTER>_MODE`` > ``MEMROI_ADAPTER_MODE`` >
+    ``MEMROI_<ADAPTER>_MOCK=1`` (⇒ ``mock``) > ``live``. No adapter-specific
+    ``Config`` fields are introduced; existing ``MEMROI_*`` names are intact.
+    """
+    upper = name.upper()
+    raw = os.environ.get(f"MEMROI_{upper}_MODE") or os.environ.get(
+        "MEMROI_ADAPTER_MODE"
+    )
+    if raw:
+        mode = raw.strip().lower()
+    elif _env_bool(f"MEMROI_{upper}_MOCK", False):
+        mode = "mock"
+    else:
+        mode = "live"
+    if mode not in VALID_ADAPTER_MODES:
+        raise ValueError(
+            f"adapter mode must be one of {', '.join(VALID_ADAPTER_MODES)}"
+        )
+    return mode
+
+
 @dataclass(frozen=True)
 class Config:
     """Runtime settings shared by adapters, guards, metering and the runner."""

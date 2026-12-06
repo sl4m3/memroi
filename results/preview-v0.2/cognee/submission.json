@@ -1,0 +1,40 @@
+{
+  "adapter": "cognee",
+  "adapter_mode": "fallback",
+  "adapter_version": "1.6.10",
+  "coi": "None declared.",
+  "corpus_sha256": "b4cc24371288836d910c0daab1c364c6e2f5d6c345a5319d31764b54adb7df2e",
+  "cost_scope": "agent_only",
+  "deviations": [
+    "top_k_6_pilot_to_8",
+    "keyless_embedding_1024d",
+    "fallback_retrieval",
+    "offline_mock_provider"
+  ],
+  "license": "Apache-2.0",
+  "limits": {
+    "async_wait": "run_in_background=false",
+    "dataset_isolation": "datasetName",
+    "embedding_dimensions": 1024,
+    "pilot_embedding_dimensions": 2048,
+    "search_type": "HYBRID_COMPLETION",
+    "top_k": 8
+  },
+  "max_attempts": 1,
+  "memory_cost_status": "unmetered",
+  "memory_cost_usd": null,
+  "memory_usage": null,
+  "metering_point": "provider_boundary",
+  "notes": "offline harness self-test; not an accuracy or live result",
+  "parity_status": "non-parity",
+  "prompt_hash": null,
+  "prompt_hash_kind": "none",
+  "protocol": "memroi-0.2",
+  "provider": "mock",
+  "result_status": "self_test",
+  "rubric_sha256": "ce8bca57d5eb8c54cfc85f97d90ac22a9fa93580aefbfcbcd45a9fa35b3e14d1",
+  "schema_version": 2,
+  "self_test": true,
+  "service_version": "1.6.10",
+  "top_k": 8
+}

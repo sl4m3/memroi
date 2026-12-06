@@ -21,6 +21,7 @@ from typing import Any
 class Mem0Adapter:
     name = "mem0"
     version = "0.1.0"
+    service_version = "2.2.1"
 
     @property
     def mode(self) -> str:

@@ -7,7 +7,9 @@ Implement `adapters/base.py` Protocol:
 - `reset()` — clean state for a new scenario;
 - `ingest(events)` — accepts chronological read-only events;
 - `retrieve(query, top_k=8)` — returns candidate context only;
-- `close()` — release resources (optional).
+- `close()` — release resources (optional);
+- `drain_usage() -> Usage | None` — optional metering hook; return explicit
+  token usage only, never USD and never an estimate from text length.
 
 An adapter must not read `expected`, `forbidden`, rubric gold or future
 evidence, and must not ingest probe answers. It may use only public APIs and
@@ -19,8 +21,13 @@ configuration from `harness/config.py`.
 - [ ] Same model, prompt hash, budget, `top_k`, timeout, retry policy.
 - [ ] `max_attempts=1`; metering at the provider boundary.
 - [ ] Cost computed by `harness/cost.py`, not self-reported by the adapter.
-- [ ] Deviations listed in the manifest.
-- [ ] No credentials, local configuration or private paths in the diff.
+- [ ] Optional descriptors (`version`, `mode`, `deviations`, `limits`,
+      `healthcheck`, `docs_url`, `license`) are declared; fallback and mock
+      modes are labelled `non-parity`, never presented as live or accurate.
+- [ ] New adapter has a deterministic fallback, loopback payload tests and a
+      synthetic 3/3 plus real 24/24 self-test with the mock provider.
+- [ ] No self-reported USD, no credentials, local configuration or private
+      paths in the diff or in bundle output.
 - [ ] `python -m compileall -q harness adapters tools examples/mini-15-rounds`.
 - [ ] `python tools/redact_corpus.py --check`.
 - [ ] New behavior has a deterministic offline test.

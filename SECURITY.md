@@ -30,5 +30,14 @@ updating `hashes.sha256` and `DATA_PROVENANCE.md`.
 ## Supply chain
 
 No Python dependencies are required; the Mem0 service image is pinned in
-`lab/docker-compose.yml`; third-party service versions are recorded in run
-manifests. See `THIRD_PARTY_NOTICES.md`.
+`lab/docker-compose.yml`; third-party service versions are recorded in bundle
+manifests. v0.2 pulls no images and starts no services. See
+`THIRD_PARTY_NOTICES.md`.
+
+Service-specific constraints matter for any future live run: Supermemory's
+server binary is proprietary/lite with a 10,000-document limit, and
+LedgerMind's `local/` is BUSL-1.1 while its closed Core is required to serve
+requests. Neither is a Python dependency of the harness; neither may be
+vendored or linked into it. Live keys and tokens belong only in local `.env`
+files with placeholders in `lab/adapters.env.example`, never in reports or
+bundles.

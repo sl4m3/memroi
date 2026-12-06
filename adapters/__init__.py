@@ -20,6 +20,30 @@ def get_adapter(name: str, config: Any) -> Adapter:
             mock=config.mem0_mock,
             timeout_s=config.timeout_s,
         )
+    if name == "reme":
+        from .reme import ReMeAdapter
+
+        return ReMeAdapter(timeout_s=config.timeout_s)
+    if name == "cognee":
+        from .cognee import CogneeAdapter
+
+        return CogneeAdapter(timeout_s=config.timeout_s)
+    if name == "hindsight":
+        from .hindsight import HindsightAdapter
+
+        return HindsightAdapter(timeout_s=config.timeout_s)
+    if name == "supermemory_local":
+        from .supermemory import SupermemoryAdapter
+
+        return SupermemoryAdapter(timeout_s=config.timeout_s)
+    if name == "claude_mem":
+        from .claude_mem import ClaudeMemAdapter
+
+        return ClaudeMemAdapter(timeout_s=config.timeout_s)
+    if name == "ledgermind":
+        from .ledgermind import LedgerMindAdapter
+
+        return LedgerMindAdapter(timeout_s=config.timeout_s)
     raise ValueError(f"unknown adapter: {name}")
 
 

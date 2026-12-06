@@ -2,8 +2,9 @@
 """Run the public replay: reset → ingest → retrieve → answer → evaluate.
 
 Gold is used only by the scorer. Probe steps are read-only and their answers
-are never ingested. The provider boundary is metered for agent calls only
-(cost_scope "agent_only"); memory-service cost is not metered in v0.1.
+are never ingested. Agent calls are metered at the provider boundary. Since
+v0.2 an adapter may also report memory token usage via ``drain_usage()``
+(cost_scope "agent+memory"); without it the run stays "agent_only".
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ if str(ROOT) not in sys.path:
 
 from adapters import get_adapter  # noqa: E402
 from harness.config import Config  # noqa: E402
-from harness.cost import PriceTable, cost_summary, usage_cost  # noqa: E402
+from harness.cost import PriceTable, Usage, cost_summary, usage_cost  # noqa: E402
 from harness.evaluator import evaluate_answer  # noqa: E402
 from harness.guards import AttemptGuard, BudgetGuard, JsonlLedger  # noqa: E402
 from harness.providers import MeteringProxy, MockProvider, OpenAICompatibleProvider  # noqa: E402
@@ -43,6 +44,38 @@ def _build_provider(name: str, config: Config, answer_key: dict[str, dict[str, s
             timeout_s=config.timeout_s,
         )
     raise ValueError(f"unknown provider: {name}")
+
+
+def _usage_delta(before: Usage, after: Usage) -> Usage:
+    """Per-probe agent usage; used only by opt-in reporting for bundles."""
+    return Usage(
+        input_tokens=after.input_tokens - before.input_tokens,
+        cached_input_tokens=after.cached_input_tokens - before.cached_input_tokens,
+        uncached_input_tokens=after.uncached_input_tokens
+        - before.uncached_input_tokens,
+        output_tokens=after.output_tokens - before.output_tokens,
+        reasoning_tokens=after.reasoning_tokens - before.reasoning_tokens,
+        successful_calls=after.successful_calls - before.successful_calls,
+        failed_calls=after.failed_calls - before.failed_calls,
+    )
+
+
+def _drain_adapter_usage(adapter: Any, accumulated: Usage) -> tuple[Usage, bool]:
+    """Drain optional memory usage; return ``(accumulated, reported)``.
+
+    Adapters without ``drain_usage()`` (all v0.1 adapters) are simply skipped.
+    A drain that yields ``None`` means no usage was reported; a zero ``Usage``
+    is still a report. Adapters report tokens only — USD is priced here.
+    """
+    drain = getattr(adapter, "drain_usage", None)
+    if not callable(drain):
+        return accumulated, False
+    chunk = drain()
+    if chunk is None:
+        return accumulated, False
+    if not isinstance(chunk, Usage):
+        raise TypeError("drain_usage() must return Usage or None")
+    return accumulated.add(chunk), True
 
 
 def normalize_provider_answer(
@@ -98,6 +131,7 @@ def run(
     *,
     config: Config | None = None,
     provider_name: str | None = None,
+    record_usage: bool = False,
 ) -> dict[str, Any]:
     config = config or Config.from_env()
     corpus = load_corpus(corpus_path)
@@ -121,6 +155,10 @@ def run(
     prompt_hash = getattr(provider, "prompt_hash", None)
     metering = MeteringProxy(provider)
     adapter = get_adapter(adapter_name, config)
+    adapter_mode = getattr(adapter, "mode", "live")
+    adapter_version = getattr(adapter, "version", None)
+    deviations = list(getattr(adapter, "deviations", None) or [])
+    limits = dict(getattr(adapter, "limits", None) or {})
 
     ledger = JsonlLedger(config.ledger_path)
     attempts = AttemptGuard(config.max_attempts, ledger)
@@ -128,6 +166,8 @@ def run(
     prices = PriceTable()
     records: list[dict[str, Any]] = []
     baseline_tokens = 0
+    memory_usage = Usage()
+    memory_usage_reported = False
 
     try:
         for case in corpus["scenarios"]:
@@ -138,6 +178,8 @@ def run(
             for step in plan:
                 if step["kind"] == "ingest":
                     adapter.ingest(step["events"])
+                    memory_usage, reported = _drain_adapter_usage(adapter, memory_usage)
+                    memory_usage_reported = memory_usage_reported or reported
                     for event in step["events"]:
                         history_contents.append(str(event.get("content", "")))
                     continue
@@ -153,7 +195,10 @@ def run(
                     + sum(len(content) for content in history_contents) // 4
                 )
                 context = adapter.retrieve(goal, top_k=config.top_k)
+                memory_usage, reported = _drain_adapter_usage(adapter, memory_usage)
+                memory_usage_reported = memory_usage_reported or reported
 
+                usage_before = metering.usage
                 before_cost = usage_cost(metering.usage, prices)
                 raw_answer = metering.answer(
                     probe_id=pid,
@@ -170,15 +215,18 @@ def run(
                 budget.check(after_cost)
                 budget.record(after_cost - before_cost)
 
-                records.append(
-                    {
-                        "probe_id": pid,
-                        "scenario_id": case["id"],
-                        "answer": answer,
-                        "verdict": verdict,
-                        "context_items": len(context),
-                    }
-                )
+                record: dict[str, Any] = {
+                    "probe_id": pid,
+                    "scenario_id": case["id"],
+                    "answer": answer,
+                    "verdict": verdict,
+                    "context_items": len(context),
+                }
+                if record_usage:
+                    record["usage"] = _usage_delta(
+                        usage_before, metering.usage
+                    ).as_dict()
+                records.append(record)
     finally:
         adapter.close()
         metering.close()
@@ -187,15 +235,32 @@ def run(
     passed = sum(1 for record in records if record["verdict"]["success"])
     failed = len(records) - passed
     is_baseline = adapter_name == "raw_history"
+    if is_baseline:
+        memory_kwargs: dict[str, Any] = {
+            "cost_scope": "agent_only",
+            "memory_cost_status": "not_applicable",
+            "memory_cost_usd": 0.0,
+        }
+    elif memory_usage_reported:
+        memory_kwargs = {"memory_usage": memory_usage}
+    else:
+        memory_kwargs = {"cost_scope": "agent_only", "memory_cost_status": "unmetered"}
+    parity_status = (
+        "non-parity" if adapter_mode in {"fallback", "mock"} or deviations else "parity"
+    )
     manifest = {
         "protocol": "memroi-0.1",
         "corpus_sha256": hashlib.sha256(corpus_path.read_bytes()).hexdigest(),
         "rubric_sha256": hashlib.sha256(rubric_path.read_bytes()).hexdigest(),
         "agent_model": config.agent_model,
-        "adapter_version": getattr(adapter, "version", None),
+        "adapter_mode": adapter_mode,
+        "adapter_version": adapter_version,
         "prompt_hash": prompt_hash,
         "prompt_hash_kind": "template" if prompt_hash else "none",
-        "deviations": [],
+        "parity_status": parity_status,
+        "deviations": deviations,
+        "limits": limits,
+        "metering_point": config.parity()["metering_point"],
     }
     report = {
         "schema_version": 1,
@@ -203,7 +268,7 @@ def run(
         "corpus": str(corpus_path),
         "rubric": str(rubric_path),
         "adapter": adapter_name,
-        "adapter_mode": getattr(adapter, "mode", "live"),
+        "adapter_mode": adapter_mode,
         "provider": metering.as_dict(),
         "parity": config.parity(),
         "manifest": manifest,
@@ -216,9 +281,7 @@ def run(
             failed=failed,
             baseline_tokens=baseline_tokens,
             prices=prices,
-            cost_scope="agent_only",
-            memory_cost_usd=0.0 if is_baseline else None,
-            memory_cost_status="not_applicable" if is_baseline else "unmetered",
+            **memory_kwargs,
         ),
     }
     output.parent.mkdir(parents=True, exist_ok=True)
