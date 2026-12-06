@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -46,12 +47,23 @@ class SupermemoryAdapter:
     ) -> None:
         self.base_url = (
             base_url
+            or os.environ.get("MEMROI_SUPERMEMORY_LOCAL_BASE_URL")
             or os.environ.get("MEMROI_SUPERMEMORY_BASE_URL")
             or "http://127.0.0.1:6767"
         ).rstrip("/")
-        self.api_key = api_key or os.environ.get("MEMROI_SUPERMEMORY_API_KEY") or None
+        self.api_key = (
+            api_key
+            or os.environ.get("MEMROI_SUPERMEMORY_LOCAL_API_KEY")
+            or os.environ.get("MEMROI_SUPERMEMORY_API_KEY")
+            or None
+        )
         self.api_mode = (
-            (api_mode or os.environ.get("MEMROI_SUPERMEMORY_API_MODE") or "v5")
+            (
+                api_mode
+                or os.environ.get("MEMROI_SUPERMEMORY_LOCAL_API_MODE")
+                or os.environ.get("MEMROI_SUPERMEMORY_API_MODE")
+                or "v5"
+            )
             .strip()
             .lower()
         )
@@ -59,6 +71,7 @@ class SupermemoryAdapter:
             raise ValueError(f"api_mode must be one of {', '.join(VALID_API_MODES)}")
         self.namespace_prefix = (
             namespace_prefix
+            or os.environ.get("MEMROI_SUPERMEMORY_LOCAL_NAMESPACE_PREFIX")
             or os.environ.get("MEMROI_SUPERMEMORY_NAMESPACE_PREFIX")
             or "memroi"
         )
@@ -66,6 +79,8 @@ class SupermemoryAdapter:
             configured = mode
         elif _mock_enabled("MEMROI_SUPERMEMORY_LOCAL_MOCK"):
             configured = "fallback"
+        elif os.environ.get("MEMROI_SUPERMEMORY_LOCAL_MODE"):
+            configured = os.environ["MEMROI_SUPERMEMORY_LOCAL_MODE"].strip().lower()
         else:
             configured = adapter_mode("supermemory")
         # Any non-live configuration is an honest in-process fallback.
@@ -165,7 +180,34 @@ class SupermemoryAdapter:
             self._meter.record(body)
         return body
 
+    def _wait_legacy_document(self, document_id: str) -> None:
+        deadline = time.monotonic() + max(self.timeout_s, 120.0)
+        done_since: float | None = None
+        while time.monotonic() < deadline:
+            status = self._request("GET", f"/v3/documents/{document_id}")
+            if not isinstance(status, dict) or not status:
+                return
+            state = str(status.get("status") or "").lower()
+            dreaming_state = str(status.get("dreamingStatus") or "").lower()
+            if state in {"failed", "error"} or dreaming_state in {"failed", "error"}:
+                raise RuntimeError(
+                    f"supermemory document processing failed: status={state}, dreamingStatus={dreaming_state}"
+                )
+            has_dreaming = status.get("dreamingStatus") is not None
+            if state == "done":
+                if not has_dreaming or dreaming_state == "done":
+                    return
+                now = time.monotonic()
+                if done_since is None:
+                    done_since = now
+                elif now - done_since >= 20.0:
+                    return
+            time.sleep(0.25)
+        raise RuntimeError(f"supermemory document {document_id} timed out")
+
     def ingest(self, events: list[dict[str, Any]]) -> None:
+        if not events:
+            return
         contents = [str(event.get("content", "")) for event in events]
         if self.fallback:
             self._store.setdefault(self._namespace, []).extend(contents)
@@ -173,18 +215,43 @@ class SupermemoryAdapter:
             return
         if self.api_mode == "v5":
             path = f"/ns/{self._namespace}/document"
-            key = "id"
-        else:
-            path = "/v3/documents"
-            key = "customId"
-        for content in contents:
-            # dreaming=instant makes the following read see the document.
-            self._request(
-                "POST",
-                path,
-                {"content": content, key: uuid.uuid4().hex, "dreaming": "instant"},
+            for content in contents:
+                # dreaming=instant makes the following read see the document.
+                self._request(
+                    "POST",
+                    path,
+                    {"content": content, "id": uuid.uuid4().hex, "dreaming": "instant"},
+                )
+                self._written = True
+            return
+
+        doc_content = (
+            contents[0]
+            if len(events) == 1
+            else "\n".join(
+                f"{event.get('role', 'user')}: {content}"
+                for event, content in zip(events, contents)
             )
-            self._written = True
+        )
+        resp = self._request(
+            "POST",
+            "/v3/documents",
+            {
+                "content": doc_content,
+                "containerTag": self._namespace,
+                "customId": uuid.uuid4().hex,
+                "dreaming": "instant",
+            },
+        )
+        self._written = True
+        doc_id = resp.get("id") if isinstance(resp, dict) else None
+        initial_state = (
+            str((resp or {}).get("status") or "").lower()
+            if isinstance(resp, dict)
+            else ""
+        )
+        if isinstance(doc_id, str) and doc_id and initial_state != "done":
+            self._wait_legacy_document(doc_id)
 
     def retrieve(self, query: str, top_k: int = 8) -> list[str]:
         if self.fallback:

@@ -67,7 +67,13 @@ class _Capture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._capture("GET")
-        self._reply({"status": "ok"} if self.path == "/v3/health" else {})
+        if self.path == "/v3/health":
+            self._reply({"status": "ok"})
+            return
+        if self.path.startswith("/v3/documents/"):
+            self._reply({"id": "doc", "status": "done", "dreamingStatus": "done"})
+            return
+        self._reply({})
 
     def log_message(self, *args):
         return None
@@ -155,13 +161,21 @@ class SupermemoryPayloadTest(unittest.TestCase):
             self.assertIn("api_legacy_v3_v4_sunset_2026_12_31", adapter.deviations)
             tag = adapter.namespace
             adapter.ingest([{"role": "user", "content": "alpha"}])
-            ingest = _Capture.received[-1]
+            ingest = _Capture.received[-2]
             self.assertEqual(ingest["path"], "/v3/documents")
             self.assertEqual(
-                set(ingest["payload"]), {"content", "customId", "dreaming"}
+                set(ingest["payload"]),
+                {"content", "containerTag", "customId", "dreaming"},
             )
+            self.assertEqual(ingest["payload"]["containerTag"], tag)
             self.assertEqual(ingest["payload"]["content"], "alpha")
             self.assertEqual(ingest["payload"]["dreaming"], "instant")
+            self.assertTrue(
+                any(
+                    e["method"] == "GET" and e["path"] == "/v3/documents/doc"
+                    for e in _Capture.received
+                )
+            )
 
             adapter.retrieve("current owner", top_k=8)
             search = _Capture.received[-1]
@@ -183,6 +197,23 @@ class SupermemoryPayloadTest(unittest.TestCase):
             self.assertTrue(
                 all("/ns/" not in entry["path"] for entry in _Capture.received)
             )
+
+    def test_supermemory_local_env_vars_work(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MEMROI_SUPERMEMORY_LOCAL_BASE_URL": self.base_url,
+                "MEMROI_SUPERMEMORY_LOCAL_API_KEY": "k-local",
+                "MEMROI_SUPERMEMORY_LOCAL_MODE": "live",
+                "MEMROI_SUPERMEMORY_LOCAL_API_MODE": "legacy",
+            },
+            clear=True,
+        ):
+            adapter = SupermemoryAdapter()
+            self.assertEqual(adapter.mode, "live")
+            self.assertEqual(adapter.api_mode, "legacy")
+            self.assertEqual(adapter.base_url, self.base_url)
+            self.assertEqual(adapter.api_key, "k-local")
 
     def test_live_requires_key_and_valid_api_mode(self):
         with patch.dict(os.environ, {}, clear=True):

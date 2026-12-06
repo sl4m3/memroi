@@ -104,8 +104,8 @@ class ReMePayloadTest(unittest.TestCase):
             payload = ingest["payload"]
             self.assertEqual(payload["session_id"], adapter._session_id)
             self.assertEqual(
-                [(m["role"], m["content"]) for m in payload["messages"]],
-                [("user", "alpha"), ("tool", "beta")],
+                [(m["role"], m["name"], m["content"]) for m in payload["messages"]],
+                [("user", "user", "alpha"), ("user", "tool", "beta")],
             )
             self.assertTrue(
                 all(re.fullmatch(r".+\+00:00", m["date"]) for m in payload["messages"])
@@ -136,6 +136,29 @@ class ReMePayloadTest(unittest.TestCase):
             adapter.retrieve("q", top_k=8)
         headers = {key.lower() for key in _Capture.received[-1]["headers"]}
         self.assertNotIn("x-reme-api-token", headers)
+
+    def test_retrieve_extracts_metadata_results(self):
+        with patch.dict(os.environ, {}, clear=True):
+            adapter = ReMeAdapter(base_url=self.base_url, mode="live")
+            orig_post = adapter._post
+            adapter._post = lambda path, payload: (
+                {
+                    "success": True,
+                    "answer": "fallback ignored",
+                    "metadata": {
+                        "results": [
+                            {"text": "Owner is Miguel Santos"},
+                            {"text": "Budget is 145000"},
+                        ]
+                    },
+                }
+                if path == "/search"
+                else orig_post(path, payload)
+            )
+            self.assertEqual(
+                adapter.retrieve("owner", top_k=8),
+                ["Owner is Miguel Santos", "Budget is 145000"],
+            )
 
 
 class ReMeFallbackTest(unittest.TestCase):

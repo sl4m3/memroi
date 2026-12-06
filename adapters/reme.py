@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -48,6 +49,7 @@ class ReMeAdapter:
         self.timeout_s = timeout_s
         self._meter = UsageMeter()
         self._store: dict[str, list[str]] = {}
+        self._needs_index_wait = False
         self.reset()
 
     @property
@@ -83,6 +85,7 @@ class ReMeAdapter:
         """Fresh session namespace per scenario; no data survives."""
         self._session_id = uuid.uuid4().hex
         self._store = {}
+        self._needs_index_wait = False
 
     def _post(self, path: str, payload: dict[str, Any]) -> Any:
         headers = {"Content-Type": "application/json"}
@@ -112,24 +115,95 @@ class ReMeAdapter:
             self._store.setdefault(self._session_id, []).extend(contents)
             return
         now = datetime.now(timezone.utc)
-        messages = [
-            {
-                "role": str(event.get("role", "user")),
-                "content": content,
-                "date": now.isoformat(),
-            }
-            for event, content in zip(events, contents)
-        ]
+        now_iso = now.isoformat()
+        messages = []
+        for event, content in zip(events, contents):
+            raw_role = str(event.get("role", "user")).strip().lower() or "user"
+            if raw_role in {"user", "assistant", "system"}:
+                msg_role = raw_role
+                msg_name = str(event.get("name") or raw_role)
+            else:
+                msg_role = "user"
+                tool_name = str(event.get("tool_name") or "").strip()
+                msg_name = str(
+                    event.get("name") or (f"tool:{tool_name}" if tool_name else raw_role)
+                )
+            messages.append(
+                {
+                    "id": str(event.get("id") or uuid.uuid4().hex),
+                    "role": msg_role,
+                    "name": msg_name,
+                    "content": content,
+                    "date": now_iso,
+                    "timestamp": now_iso,
+                }
+            )
         # request_id is the documented idempotency key (1-128 characters).
-        self._post(
+        response = self._post(
             "/auto_memory",
             {
                 "messages": messages,
                 "session_id": self._session_id,
                 "date": now.strftime("%Y-%m-%d"),
+                "memory_hint": "",
                 "request_id": uuid.uuid4().hex,
             },
         )
+        if isinstance(response, dict) and response.get("success") is False:
+            detail = str(response.get("answer") or "unspecified failure")[:240]
+            raise RuntimeError(f"reme /auto_memory returned success=false: {detail}")
+        if isinstance(response, dict):
+            meta = response.get("metadata")
+            if isinstance(meta, dict) and (
+                meta.get("path") or meta.get("created") or meta.get("modified")
+            ):
+                self._needs_index_wait = True
+
+    def _wait_for_index_sync(self) -> None:
+        if not self._needs_index_wait:
+            return
+        deadline = time.monotonic() + max(self.timeout_s, 60.0)
+        while time.monotonic() < deadline:
+            try:
+                health = self._post("/health_check", {})
+            except RuntimeError:
+                break
+            meta = health.get("metadata") if isinstance(health, dict) else None
+            health_obj = meta.get("health") if isinstance(meta, dict) else None
+            comps = (
+                health_obj.get("components")
+                if isinstance(health_obj, dict)
+                else None
+            )
+            fs = (comps.get("file_store") or {}).get("default") if isinstance(comps, dict) else None
+            kw = (comps.get("keyword_index") or {}).get("default") if isinstance(comps, dict) else None
+            n_chunks = int((fs or {}).get("n_chunks") or 0)
+            n_emb = int((fs or {}).get("n_chunks_with_embedding") or 0)
+            n_docs = int((kw or {}).get("n_docs") or 0)
+
+            watcher_idle = True
+            try:
+                jobs = self._post("/job_status", {})
+                ans = jobs.get("answer") if isinstance(jobs, dict) else None
+                loop_rows = ans.get("index_update_loop") if isinstance(ans, dict) else None
+                if isinstance(loop_rows, list) and loop_rows and isinstance(loop_rows[0], dict):
+                    step_path = loop_rows[0].get("step_path")
+                    watcher_idle = step_path in (None, ["watch_changes_step"])
+            except RuntimeError:
+                pass
+
+            if (
+                isinstance(health_obj, dict)
+                and health_obj.get("healthy") is True
+                and watcher_idle
+                and n_docs > 0
+                and n_chunks > 0
+                and n_chunks == n_emb
+            ):
+                self._needs_index_wait = False
+                return
+            time.sleep(0.5)
+        self._needs_index_wait = False
 
     def retrieve(self, query: str, top_k: int = 8) -> list[str]:
         if self.fallback:
@@ -141,10 +215,26 @@ class ReMeAdapter:
             ]
             scored.sort(key=lambda row: (-row[0], row[1]))
             return [item for _, _, item in scored[: max(0, top_k)]]
+        self._wait_for_index_sync()
         # ReMe exposes ``limit`` (default 5), not ``top_k``.
         response = self._post(
             "/search", {"query": query, "limit": top_k, "min_score": 0.0}
         )
+        if isinstance(response, dict):
+            meta = response.get("metadata")
+            results = meta.get("results") if isinstance(meta, dict) else None
+            if isinstance(results, list):
+                chunks: list[str] = []
+                for item in results:
+                    if isinstance(item, dict):
+                        text = str(item.get("text") or "").strip()
+                        if text and text not in chunks:
+                            chunks.append(text)
+                if chunks:
+                    return chunks[: max(0, top_k)]
+                answer = str(response.get("answer") or "").strip()
+                if answer.startswith("No matching"):
+                    return []
         return extract_texts(response)
 
     def healthcheck(self) -> bool:
