@@ -21,7 +21,10 @@ from harness.compare import (  # noqa: E402
     compare_bundles,
     render_accuracy_vs_cost_svg,
     render_cost_breakdown_svg,
+    render_error_taxonomy_svg,
+    render_latency_profile_svg,
     render_markdown,
+    render_token_breakdown_svg,
     write_comparison_report,
 )
 from harness.spec import load_experiment_spec  # noqa: E402
@@ -115,7 +118,13 @@ class BundleVerifyAndCompareTest(unittest.TestCase):
             self.assertIn("raw_history", md)
             self.assertIn("no_memory", md)
 
-            for renderer in (render_accuracy_vs_cost_svg, render_cost_breakdown_svg):
+            for renderer in (
+                render_accuracy_vs_cost_svg,
+                render_cost_breakdown_svg,
+                render_token_breakdown_svg,
+                render_latency_profile_svg,
+                render_error_taxonomy_svg,
+            ):
                 svg = renderer(comparison)
                 body = svg.replace('xmlns="http://www.w3.org/2000/svg"', "")
                 self.assertNotIn("http://", body)
@@ -164,12 +173,24 @@ class BundleVerifyAndCompareTest(unittest.TestCase):
                 "comparison.md",
                 "accuracy-vs-cost.svg",
                 "cost-breakdown.svg",
+                "token-breakdown.svg",
+                "latency-profile.svg",
+                "error-taxonomy.svg",
             ):
                 self.assertTrue((report_dir / fname).is_file(), fname)
 
             # write_comparison_report smoke check
             written = write_comparison_report(bundles2, tmp_path / "report2", verify=True)
             self.assertEqual(written["arm_count"], 2)
+
+    def test_example_specs_presets_load_cleanly(self) -> None:
+        specs_dir = ROOT / "examples/specs"
+        paths = sorted(specs_dir.glob("*.json"))
+        self.assertGreaterEqual(len(paths), 4)
+        for path in paths:
+            with self.subTest(spec=path.name):
+                spec = load_experiment_spec(path)
+                self.assertTrue(len(spec.sha256()) == 64)
 
 
 if __name__ == "__main__":

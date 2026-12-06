@@ -1,0 +1,99 @@
+{
+  "name": "local-ollama-mini",
+  "suite": "mini",
+  "scenario_filter": [],
+  "probe_filter": [],
+  "agent_llm": {
+    "provider": "openai_compatible",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "model": "llama3.1",
+    "api_key_env": null,
+    "route": null,
+    "allow_fallbacks": false,
+    "reasoning_effort": "none",
+    "temperature": 0.0,
+    "max_tokens": 1024,
+    "structured_output_mode": "auto",
+    "timeout_s": 120.0,
+    "pricing": {
+      "as_of": "2026-12-06",
+      "pricing_source": "local-inference",
+      "input_per_m": "0.00",
+      "cached_input_per_m": "0.00",
+      "output_per_m": "0.00",
+      "reasoning_per_m": "0.00",
+      "embedding_per_m": "0.00"
+    }
+  },
+  "memory_llm": {
+    "provider": "openai_compatible",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "model": "llama3.1",
+    "api_key_env": null,
+    "route": null,
+    "allow_fallbacks": false,
+    "reasoning_effort": "none",
+    "temperature": 0.0,
+    "max_tokens": 2048,
+    "structured_output_mode": "auto",
+    "timeout_s": 120.0,
+    "pricing": {
+      "as_of": "2026-12-06",
+      "pricing_source": "local-inference",
+      "input_per_m": "0.00",
+      "cached_input_per_m": "0.00",
+      "output_per_m": "0.00",
+      "reasoning_per_m": "0.00",
+      "embedding_per_m": "0.00"
+    }
+  },
+  "embedding": {
+    "provider": "openai_compatible",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "model": "nomic-embed-text",
+    "api_key_env": null,
+    "dimensions": 768,
+    "model_aliases": [],
+    "builtin_local": true,
+    "pricing": {
+      "as_of": "2026-12-06",
+      "pricing_source": "local-inference",
+      "embedding_per_m": "0.00"
+    }
+  },
+  "execution": {
+    "agent_mode": "action_loop",
+    "ingest_granularity": "round",
+    "top_k": 8,
+    "injection_token_cap": 4096,
+    "max_attempts": 1,
+    "max_action_steps": 16,
+    "max_protocol_repairs": 2,
+    "budget_cap_usd": "0.10"
+  },
+  "arms": [
+    {
+      "adapter": "raw_history",
+      "mode": "live",
+      "use_proxy": false,
+      "notes": "Upper-bound full history baseline (local Ollama)"
+    },
+    {
+      "adapter": "mem0",
+      "version": "2.0.18",
+      "mode": "live",
+      "base_url": "http://127.0.0.1:8888",
+      "api_key_env": null,
+      "use_proxy": true,
+      "notes": "Local Mem0 + Ollama behind ServiceMeteringProxy"
+    }
+  ],
+  "reference_pricing": {
+    "as_of": "2026-12-01",
+    "pricing_source": "MemROI pinned reference price table",
+    "input_per_m": "2.50",
+    "cached_input_per_m": "0.25",
+    "output_per_m": "10.00",
+    "reasoning_per_m": "10.00"
+  }
+}

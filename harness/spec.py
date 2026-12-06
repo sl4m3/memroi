@@ -389,17 +389,18 @@ def _resolve_path(raw_path: str, base_dir: Path) -> Path:
     return (ROOT / candidate).resolve()
 
 
-def load_experiment_spec(path: Path) -> ExperimentSpec:
-    """Load and validate an ``ExperimentSpec`` JSON file."""
-    resolved = path.resolve()
-    raw = json.loads(resolved.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
+def experiment_spec_from_dict(
+    raw: Mapping[str, Any], *, base_dir: Path | None = None
+) -> ExperimentSpec:
+    """Parse and validate an ``ExperimentSpec`` from a raw JSON mapping."""
+    if not isinstance(raw, Mapping):
         raise ValueError("experiment spec must be a JSON object")
 
+    anchor = base_dir if base_dir is not None else ROOT
     suite = str(raw.get("suite", "mini"))
     if raw.get("corpus_path") and raw.get("rubric_path"):
-        corpus_path = _resolve_path(str(raw["corpus_path"]), resolved.parent)
-        rubric_path = _resolve_path(str(raw["rubric_path"]), resolved.parent)
+        corpus_path = _resolve_path(str(raw["corpus_path"]), anchor)
+        rubric_path = _resolve_path(str(raw["rubric_path"]), anchor)
     elif suite in SUITE_PATHS:
         corpus_path, rubric_path = SUITE_PATHS[suite]
     else:
@@ -409,7 +410,7 @@ def load_experiment_spec(path: Path) -> ExperimentSpec:
 
     arms = tuple(ArmSpec.from_dict(item) for item in raw.get("arms", []))
     return ExperimentSpec(
-        name=str(raw.get("name", resolved.stem)),
+        name=str(raw.get("name") or "experiment"),
         suite=suite,
         corpus_path=corpus_path,
         rubric_path=rubric_path,
@@ -422,3 +423,28 @@ def load_experiment_spec(path: Path) -> ExperimentSpec:
         arms=arms,
         reference_pricing=PricingSpec.from_dict(raw.get("reference_pricing")),
     )
+
+
+def load_experiment_spec(path: Path) -> ExperimentSpec:
+    """Load and validate an ``ExperimentSpec`` JSON file."""
+    resolved = path.resolve()
+    raw = json.loads(resolved.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("experiment spec must be a JSON object")
+    spec = experiment_spec_from_dict(raw, base_dir=resolved.parent)
+    if not raw.get("name"):
+        return ExperimentSpec(
+            name=resolved.stem,
+            suite=spec.suite,
+            corpus_path=spec.corpus_path,
+            rubric_path=spec.rubric_path,
+            scenario_filter=spec.scenario_filter,
+            probe_filter=spec.probe_filter,
+            agent_llm=spec.agent_llm,
+            memory_llm=spec.memory_llm,
+            embedding=spec.embedding,
+            execution=spec.execution,
+            arms=spec.arms,
+            reference_pricing=spec.reference_pricing,
+        )
+    return spec

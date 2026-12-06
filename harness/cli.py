@@ -494,6 +494,31 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    import time
+    import webbrowser
+    from .ui import MemROIWebUI
+
+    ui = MemROIWebUI(
+        host=args.host,
+        port=args.port,
+        output_root=args.output,
+        extra_dirs=args.results_dir or (),
+    )
+    url = ui.start()
+    print(f"MemROI workstation listening at {url}")
+    if args.open:
+        webbrowser.open(url)
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        print("\nShutting down MemROI workstation.")
+    finally:
+        ui.stop()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="memroi",
@@ -558,6 +583,22 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--output", type=Path, default=None)
     cmp_p.add_argument("--no-verify", action="store_true")
     cmp_p.add_argument("--json", action="store_true")
+
+    ui_p = sub.add_parser(
+        "ui",
+        help="Launch the local browser GUI for building specs, running, and charting",
+    )
+    ui_p.add_argument("--host", default="127.0.0.1")
+    ui_p.add_argument("--port", type=int, default=8787)
+    ui_p.add_argument("--output", type=Path, default=ROOT / "out")
+    ui_p.add_argument(
+        "--results-dir",
+        action="append",
+        type=Path,
+        default=None,
+        help="Additional bundle directories to preload in Results & Charts",
+    )
+    ui_p.add_argument("--open", action="store_true", help="Open browser automatically")
     return parser
 
 
@@ -582,6 +623,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_verify_bundle(args)
     if args.command == "compare":
         return _cmd_compare(args)
+    if args.command == "ui":
+        return _cmd_ui(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 

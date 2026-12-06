@@ -3,13 +3,12 @@
 Reads MemROI scientific station bundles (`manifest.json`, `metrics.json`,
 `billing.json`), optionally verifies each bundle via `verify_bundle`, checks
 experimental parity across arms, and renders leaderboard Markdown tables plus
-self-contained SVG charts. Standard library only.
+five self-contained SVG charts. Standard library only.
 """
 
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Any, Sequence
 from xml.sax.saxutils import escape
@@ -146,12 +145,12 @@ def compare_bundles(
 
 def _fmt_usd(val: Any) -> str:
     if val is None:
-        return "—"
+        return "-"
     return f"${float(val):.6f}"
 
 
 def render_markdown(comparison: dict[str, Any]) -> str:
-    """Render a GFM comparison report for multiple MemROI arms."""
+    """Render a GFM scientific comparison report for multiple MemROI arms."""
     arms = comparison.get("arms", [])
     parity = comparison.get("parity_check") or {}
 
@@ -170,8 +169,8 @@ def render_markdown(comparison: dict[str, Any]) -> str:
             "",
             "## Summary Leaderboard",
             "",
-            "| Adapter | Probes | Fields | Model Total USD | Actual USD | Scope | Parity | Verified |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Adapter | Probes | Fields | Model Total USD | Actual USD | Billed Delta | Scope | Parity | Verified |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for arm in arms:
@@ -180,8 +179,13 @@ def render_markdown(comparison: dict[str, Any]) -> str:
             if arm["verified"] is True
             else ("FAIL" if arm["verified"] is False else "skipped")
         )
+        billed_str = (
+            _fmt_usd(arm.get("billed_key_delta_usd"))
+            if arm.get("billing_status") == "known"
+            else str(arm.get("billing_status") or "-")
+        )
         lines.append(
-            "| {adapter} ({version}) | {pp}/{pt} ({pct:.1f}%) | {fc}/{ft} | {musd} | {ausd} | {scope} | {parity} | {ver} |".format(
+            "| {adapter} ({version}) | {pp}/{pt} ({pct:.1f}%) | {fc}/{ft} | {musd} | {ausd} | {busd} | {scope} | {parity} | {ver} |".format(
                 adapter=arm["adapter"],
                 version=arm.get("adapter_version") or "?",
                 pp=arm["probes_passed"],
@@ -191,8 +195,9 @@ def render_markdown(comparison: dict[str, Any]) -> str:
                 ft=arm["fields_total"],
                 musd=_fmt_usd(arm["model_total_usd"]),
                 ausd=_fmt_usd(arm["actual_provider_usd"]),
-                scope=arm.get("cost_scope") or "—",
-                parity=arm.get("parity_status") or "—",
+                busd=billed_str,
+                scope=arm.get("cost_scope") or "-",
+                parity=arm.get("parity_status") or "-",
                 ver=verified_str,
             )
         )
@@ -202,8 +207,8 @@ def render_markdown(comparison: dict[str, Any]) -> str:
             "",
             "## Cost, Token, and Latency Breakdown",
             "",
-            "| Adapter | Agent USD | Memory LLM USD | Embed USD | Agent Tokens | Memory LLM Tokens | Ingest Total (ms) | Retrieve p50 (ms) | Repairs |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Adapter | Agent USD | Memory LLM USD | Embed USD | Agent Tokens | Memory LLM Tokens | Amp vs Raw | Ingest Total (ms) | Retrieve p50 (ms) | Answer p50 (ms) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for arm in arms:
@@ -211,21 +216,58 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         agent_tok = int((tokens.get("agent") or {}).get("total_tokens") or 0)
         mem_tok = int((tokens.get("memory_llm") or {}).get("total_tokens") or 0)
         lat = arm.get("latency_ms") or {}
-        repairs = int((arm.get("error_taxonomy") or {}).get("protocol_repairs") or 0)
+        amp = arm.get("token_amplification_vs_raw_history")
+        amp_str = f"{float(amp):.2f}x" if amp is not None else "-"
         lines.append(
-            "| {adapter} | {au} | {mu} | {eu} | {at:,} | {mt:,} | {ing:.1f} | {ret:.1f} | {rep} |".format(
+            "| {adapter} | {au} | {mu} | {eu} | {at:,} | {mt:,} | {amp} | {ing:.1f} | {ret:.1f} | {ans:.1f} |".format(
                 adapter=arm["adapter"],
                 au=_fmt_usd(arm["model_agent_usd"]),
                 mu=_fmt_usd(arm["model_memory_usd"]),
                 eu=_fmt_usd(arm["model_embedding_usd"]),
                 at=agent_tok,
                 mt=mem_tok,
+                amp=amp_str,
                 ing=float(lat.get("ingest_total") or 0.0),
                 ret=float(lat.get("retrieve_p50") or 0.0),
-                rep=repairs,
+                ans=float(lat.get("answer_p50") or 0.0),
             )
         )
 
+    lines.extend(
+        [
+            "",
+            "## Error Taxonomy",
+            "",
+            "| Adapter | Passed | Stale Forbidden | Incorrect Fields | Invalid Answers | Protocol Repairs |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        ]
+    )
+    for arm in arms:
+        err = arm.get("error_taxonomy") or {}
+        lines.append(
+            "| {adapter} | {pp}/{pt} | {stale} | {inc} | {inv} | {rep} |".format(
+                adapter=arm["adapter"],
+                pp=arm["probes_passed"],
+                pt=arm["probes_total"],
+                stale=int(err.get("stale_forbidden_fields") or 0),
+                inc=int(err.get("incorrect_fields") or 0),
+                inv=int(err.get("invalid_answers") or 0),
+                rep=int(err.get("protocol_repairs") or 0),
+            )
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Visual Charts",
+            "",
+            "- ![Accuracy vs Cost](accuracy-vs-cost.svg)",
+            "- ![Cost Breakdown](cost-breakdown.svg)",
+            "- ![Token Breakdown](token-breakdown.svg)",
+            "- ![Latency Profile](latency-profile.svg)",
+            "- ![Error Taxonomy](error-taxonomy.svg)",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -241,26 +283,39 @@ _PALETTE = (
 )
 
 
+def _svg_header(width: int, height: int, title: str, legend: Sequence[tuple[str, str]] = ()) -> list[str]:
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
+        '<rect width="100%" height="100%" fill="#ffffff" rx="8"/>',
+        f'<text x="24" y="28" font-family="system-ui, sans-serif" font-size="16" font-weight="600" fill="#111827">{escape(title)}</text>',
+    ]
+    x_cursor = 24
+    for label, color in legend:
+        parts.append(f'<rect x="{x_cursor}" y="38" width="10" height="10" rx="2" fill="{color}"/>')
+        parts.append(
+            f'<text x="{x_cursor + 14}" y="47" font-family="system-ui, sans-serif" font-size="11" fill="#374151">{escape(label)}</text>'
+        )
+        x_cursor += 24 + len(label) * 7
+    return parts
+
+
 def render_accuracy_vs_cost_svg(comparison: dict[str, Any]) -> str:
-    """Render a self-contained SVG scatter chart of Accuracy (%) vs Model Total USD."""
+    """Render SVG scatter plot of Accuracy (%) vs Model Total USD with Pareto frontier."""
     arms = comparison.get("arms", [])
-    width, height = 760, 440
-    left, right, top, bottom = 72, 32, 48, 64
+    width, height = 780, 440
+    left, right, top, bottom = 72, 36, 56, 64
     plot_w = width - left - right
     plot_h = height - top - bottom
 
     max_cost = max([float(arm["model_total_usd"]) for arm in arms] + [0.001])
-    x_max = max_cost * 1.18
-    if x_max <= 0:
-        x_max = 0.01
+    x_max = max_cost * 1.18 if max_cost > 0 else 0.01
 
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
-        '<rect width="100%" height="100%" fill="#ffffff" rx="8"/>',
-        f'<text x="{left}" y="28" font-family="system-ui, sans-serif" font-size="16" font-weight="600" fill="#111827">MemROI: Probe Accuracy (%) vs Total Cost (Model-Priced USD)</text>',
-    ]
+    parts = _svg_header(
+        width,
+        height,
+        "MemROI: Probe Accuracy (%) vs Total Cost (Pareto Frontier)",
+    )
 
-    # Gridlines Y (0..100%)
     for pct in (0, 25, 50, 75, 100):
         y = top + plot_h * (1.0 - pct / 100.0)
         parts.append(
@@ -270,7 +325,6 @@ def render_accuracy_vs_cost_svg(comparison: dict[str, Any]) -> str:
             f'<text x="{left - 10}" y="{y + 4:.1f}" text-anchor="end" font-family="system-ui, sans-serif" font-size="11" fill="#6b7280">{pct}%</text>'
         )
 
-    # Gridlines X (5 ticks)
     for i in range(5):
         frac = i / 4.0
         x = left + plot_w * frac
@@ -282,7 +336,6 @@ def render_accuracy_vs_cost_svg(comparison: dict[str, Any]) -> str:
             f'<text x="{x:.1f}" y="{top + plot_h + 18}" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" fill="#6b7280">${val:.4f}</text>'
         )
 
-    # Axes
     parts.append(
         f'<line x1="{left}" y1="{top}" x2="{left}" y2="{top + plot_h}" stroke="#9ca3af" stroke-width="1.5"/>'
     )
@@ -293,6 +346,23 @@ def render_accuracy_vs_cost_svg(comparison: dict[str, Any]) -> str:
         f'<text x="{left + plot_w / 2:.1f}" y="{height - 16}" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#374151">Model-Priced Total Cost (USD)</text>'
     )
 
+    # Pareto frontier: sorted by increasing cost, keep strictly improving accuracy.
+    by_cost = sorted(arms, key=lambda a: (float(a["model_total_usd"]), -float(a["accuracy_pct"])))
+    pareto_pts: list[tuple[float, float]] = []
+    best_acc = -1.0
+    for arm in by_cost:
+        acc = float(arm["accuracy_pct"])
+        if acc > best_acc:
+            best_acc = acc
+            px = left + plot_w * (float(arm["model_total_usd"]) / x_max)
+            py = top + plot_h * (1.0 - acc / 100.0)
+            pareto_pts.append((px, py))
+    if len(pareto_pts) >= 2:
+        pts_attr = " ".join(f"{px:.1f},{py:.1f}" for px, py in pareto_pts)
+        parts.append(
+            f'<polyline points="{pts_attr}" fill="none" stroke="#93c5fd" stroke-width="2" stroke-dasharray="5,4"/>'
+        )
+
     placed: list[tuple[float, float]] = []
     for idx, arm in enumerate(arms):
         color = _PALETTE[idx % len(_PALETTE)]
@@ -301,7 +371,7 @@ def render_accuracy_vs_cost_svg(comparison: dict[str, Any]) -> str:
 
         label_y = cy - 10
         for px, py in placed:
-            if abs(px - cx) < 95 and abs(py - label_y) < 18:
+            if abs(px - cx) < 105 and abs(py - label_y) < 18:
                 label_y += 18
         if label_y > top + plot_h - 6:
             label_y = cy - 12
@@ -325,59 +395,201 @@ def render_accuracy_vs_cost_svg(comparison: dict[str, Any]) -> str:
     return "\n".join(parts) + "\n"
 
 
-def render_cost_breakdown_svg(comparison: dict[str, Any]) -> str:
-    """Render a horizontal stacked SVG chart of Agent vs Memory LLM vs Embedding USD."""
-    arms = comparison.get("arms", [])
-    left, right, top, bottom = 140, 120, 56, 48
-    row_h = 44
-    width = 760
-    height = max(200, top + bottom + row_h * max(1, len(arms)))
+def _render_stacked_bars_svg(
+    *,
+    title: str,
+    legend: Sequence[tuple[str, str]],
+    rows: Sequence[tuple[str, Sequence[tuple[float, str]], str]],
+    max_total: float,
+    width: int = 780,
+    left: int = 150,
+    right: int = 180,
+) -> str:
+    top, bottom, row_h = 62, 36, 44
+    height = max(190, top + bottom + row_h * max(1, len(rows)))
     plot_w = width - left - right
+    scale_max = max_total * 1.1 if max_total > 0 else 1.0
 
-    max_cost = max([float(arm["model_total_usd"]) for arm in arms] + [0.001])
-    x_max = max_cost * 1.15
-    if x_max <= 0:
-        x_max = 0.01
-
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
-        '<rect width="100%" height="100%" fill="#ffffff" rx="8"/>',
-        '<text x="20" y="26" font-family="system-ui, sans-serif" font-size="16" font-weight="600" fill="#111827">MemROI: Cost Attribution (Agent vs Memory LLM vs Embedding)</text>',
-        '<rect x="20" y="36" width="10" height="10" fill="#2563eb"/><text x="34" y="45" font-family="system-ui, sans-serif" font-size="11" fill="#374151">Agent</text>',
-        '<rect x="86" y="36" width="10" height="10" fill="#059669"/><text x="100" y="45" font-family="system-ui, sans-serif" font-size="11" fill="#374151">Memory LLM</text>',
-        '<rect x="186" y="36" width="10" height="10" fill="#d97706"/><text x="200" y="45" font-family="system-ui, sans-serif" font-size="11" fill="#374151">Embedding</text>',
-    ]
-
-    for idx, arm in enumerate(arms):
-        y = top + idx * row_h + 10
+    parts = _svg_header(width, height, title, legend)
+    for idx, (label, segments, annotation) in enumerate(rows):
+        y = top + idx * row_h + 8
         bar_h = 22
         parts.append(
-            f'<text x="{left - 10}" y="{y + 15}" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" font-weight="500" fill="#111827">{escape(arm["adapter"])}</text>'
+            f'<text x="{left - 10}" y="{y + 15}" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" font-weight="500" fill="#111827">{escape(label)}</text>'
+        )
+        parts.append(
+            f'<rect x="{left}" y="{y}" width="{plot_w}" height="{bar_h}" rx="3" fill="#f3f4f6"/>'
         )
         x_cursor = float(left)
-        for seg_val, seg_color in (
-            (float(arm["model_agent_usd"]), "#2563eb"),
-            (float(arm["model_memory_usd"]), "#059669"),
-            (float(arm["model_embedding_usd"]), "#d97706"),
-        ):
-            seg_w = plot_w * (seg_val / x_max) if seg_val > 0 else 0.0
-            if seg_w > 0:
-                parts.append(
-                    f'<rect x="{x_cursor:.1f}" y="{y}" width="{max(seg_w, 1.0):.1f}" height="{bar_h}" fill="{seg_color}"/>'
-                )
-                x_cursor += seg_w
+        for seg_val, seg_color in segments:
+            if seg_val <= 0:
+                continue
+            seg_w = plot_w * (seg_val / scale_max)
+            parts.append(
+                f'<rect x="{x_cursor:.1f}" y="{y}" width="{max(seg_w, 1.5):.1f}" height="{bar_h}" fill="{seg_color}"/>'
+            )
+            x_cursor += max(seg_w, 1.5)
         parts.append(
-            f'<text x="{x_cursor + 8:.1f}" y="{y + 15}" font-family="system-ui, sans-serif" font-size="11" fill="#374151">${arm["model_total_usd"]:.6f}</text>'
+            f'<text x="{x_cursor + 8:.1f}" y="{y + 15}" font-family="system-ui, sans-serif" font-size="11" fill="#374151">{escape(annotation)}</text>'
         )
-
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
+
+
+def render_cost_breakdown_svg(comparison: dict[str, Any]) -> str:
+    """Render horizontal stacked SVG of Agent vs Memory LLM vs Embedding USD."""
+    arms = comparison.get("arms", [])
+    rows: list[tuple[str, list[tuple[float, str]], str]] = []
+    max_total = max([float(arm["model_total_usd"]) for arm in arms] + [0.001])
+    for arm in arms:
+        actual = arm.get("actual_provider_usd")
+        ann = f"${arm['model_total_usd']:.6f}"
+        if actual is not None:
+            ann += f" (actual ${float(actual):.4f})"
+        rows.append(
+            (
+                arm["adapter"],
+                [
+                    (float(arm["model_agent_usd"]), "#2563eb"),
+                    (float(arm["model_memory_usd"]), "#059669"),
+                    (float(arm["model_embedding_usd"]), "#d97706"),
+                ],
+                ann,
+            )
+        )
+    return _render_stacked_bars_svg(
+        title="MemROI: Cost Attribution (Agent vs Memory LLM vs Embedding USD)",
+        legend=[("Agent", "#2563eb"), ("Memory LLM", "#059669"), ("Embedding", "#d97706")],
+        rows=rows,
+        max_total=max_total,
+    )
+
+
+def render_token_breakdown_svg(comparison: dict[str, Any]) -> str:
+    """Render horizontal stacked SVG of Agent vs Memory LLM vs Embedding tokens."""
+    arms = comparison.get("arms", [])
+    rows: list[tuple[str, list[tuple[float, str]], str]] = []
+    totals: list[float] = []
+    for arm in arms:
+        tokens = arm.get("tokens") or {}
+        ag = tokens.get("agent") or {}
+        mem = tokens.get("memory_llm") or {}
+        emb = tokens.get("embedding") or {}
+        ag_in = float(ag.get("input_tokens") or 0)
+        ag_out = float((ag.get("output_tokens") or 0) + (ag.get("reasoning_tokens") or 0))
+        mem_tot = float(mem.get("total_tokens") or 0)
+        emb_tot = float(emb.get("total_tokens") or 0)
+        total = ag_in + ag_out + mem_tot + emb_tot
+        totals.append(total)
+        amp = arm.get("token_amplification_vs_raw_history")
+        ann = f"{int(total):,} tok" + (f" ({float(amp):.2f}x raw)" if amp is not None else "")
+        rows.append(
+            (
+                arm["adapter"],
+                [
+                    (ag_in, "#2563eb"),
+                    (ag_out, "#60a5fa"),
+                    (mem_tot, "#059669"),
+                    (emb_tot, "#d97706"),
+                ],
+                ann,
+            )
+        )
+    return _render_stacked_bars_svg(
+        title="MemROI: Token Volume Breakdown (Agent vs Memory Pipeline)",
+        legend=[
+            ("Agent In", "#2563eb"),
+            ("Agent Out+Reason", "#60a5fa"),
+            ("Memory LLM", "#059669"),
+            ("Embedding", "#d97706"),
+        ],
+        rows=rows,
+        max_total=max(totals + [100.0]),
+    )
+
+
+def render_latency_profile_svg(comparison: dict[str, Any]) -> str:
+    """Render horizontal latency comparison SVG (Ingest Total vs Answer p50 vs Retrieve p50)."""
+    arms = comparison.get("arms", [])
+    rows: list[tuple[str, list[tuple[float, str]], str]] = []
+    totals: list[float] = []
+    for arm in arms:
+        lat = arm.get("latency_ms") or {}
+        ingest_s = float(lat.get("ingest_total") or 0.0) / 1000.0
+        retrieve_s = float(lat.get("retrieve_p50") or 0.0) / 1000.0
+        answer_s = float(lat.get("answer_p50") or 0.0) / 1000.0
+        totals.append(ingest_s + retrieve_s + answer_s)
+        ann = f"ingest {ingest_s:.1f}s | ret {float(lat.get('retrieve_p50') or 0):.0f}ms"
+        rows.append(
+            (
+                arm["adapter"],
+                [
+                    (ingest_s, "#7c3aed"),
+                    (retrieve_s, "#0891b2"),
+                    (answer_s, "#2563eb"),
+                ],
+                ann,
+            )
+        )
+    return _render_stacked_bars_svg(
+        title="MemROI: Latency Profile (Ingest Total + Retrieve p50 + Answer p50)",
+        legend=[
+            ("Ingest Total (s)", "#7c3aed"),
+            ("Retrieve p50 (s)", "#0891b2"),
+            ("Answer p50 (s)", "#2563eb"),
+        ],
+        rows=rows,
+        max_total=max(totals + [1.0]),
+    )
+
+
+def render_error_taxonomy_svg(comparison: dict[str, Any]) -> str:
+    """Render horizontal outcome & error-taxonomy breakdown per arm."""
+    arms = comparison.get("arms", [])
+    rows: list[tuple[str, list[tuple[float, str]], str]] = []
+    totals: list[float] = []
+    for arm in arms:
+        err = arm.get("error_taxonomy") or {}
+        passed = float(arm.get("probes_passed") or 0)
+        stale = float(err.get("stale_forbidden_fields") or 0)
+        incorrect = float(err.get("incorrect_fields") or 0)
+        invalid = float(err.get("invalid_answers") or 0)
+        repairs = int(err.get("protocol_repairs") or 0)
+        total = max(1.0, passed + stale + incorrect + invalid)
+        totals.append(total)
+        ann = (
+            f"{int(passed)}/{int(arm.get('probes_total') or 0)} pass"
+            f" | {int(stale)} stale | {repairs} repairs"
+        )
+        rows.append(
+            (
+                arm["adapter"],
+                [
+                    (passed, "#059669"),
+                    (stale, "#d97706"),
+                    (incorrect, "#dc2626"),
+                    (invalid, "#6b7280"),
+                ],
+                ann,
+            )
+        )
+    return _render_stacked_bars_svg(
+        title="MemROI: Accuracy & Error Taxonomy (Passed vs Stale / Incorrect / Invalid)",
+        legend=[
+            ("Passed", "#059669"),
+            ("Stale Forbidden", "#d97706"),
+            ("Incorrect", "#dc2626"),
+            ("Invalid", "#6b7280"),
+        ],
+        rows=rows,
+        max_total=max(totals + [1.0]),
+    )
 
 
 def write_comparison_report(
     bundle_dirs: Sequence[Path], output_dir: Path, *, verify: bool = True
 ) -> dict[str, Any]:
-    """Write ``comparison.json``, ``comparison.md``, and SVG charts into ``output_dir``."""
+    """Write ``comparison.json``, ``comparison.md``, and 5 SVG charts into ``output_dir``."""
     comparison = compare_bundles(bundle_dirs, verify=verify)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -390,5 +602,14 @@ def write_comparison_report(
     )
     (out / "cost-breakdown.svg").write_text(
         render_cost_breakdown_svg(comparison), encoding="utf-8"
+    )
+    (out / "token-breakdown.svg").write_text(
+        render_token_breakdown_svg(comparison), encoding="utf-8"
+    )
+    (out / "latency-profile.svg").write_text(
+        render_latency_profile_svg(comparison), encoding="utf-8"
+    )
+    (out / "error-taxonomy.svg").write_text(
+        render_error_taxonomy_svg(comparison), encoding="utf-8"
     )
     return comparison
