@@ -9,12 +9,55 @@ No proprietary imports, no network, no product code paths.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
 GROUPS = {"identity", "knowledge_evolution", "execution", "delivery"}
+
+# Some frozen probes name a field without defining whether it asks for an
+# error value or for the occurrence of an earlier failure. Keep the frozen
+# corpus intact and apply the missing contract when the task is rendered.
+TASK_FIELD_CONTRACTS: dict[str, dict[str, str]] = {
+    "earlier_failure": {
+        "test_status": "Latest recorded outcome of the audio test: completed/succeeded or failed.",
+        "segments": "Number of segments produced by the latest successful run.",
+        "speakers": "Number of speakers produced by the latest successful run.",
+        "earlier_failure": (
+            "Whether an earlier failed run actually occurred in the recorded history, "
+            "independent of the later successful run. Confirm or deny the occurrence; "
+            "do not restate the error."
+        ),
+    }
+}
+
+# Probe-specific field semantics for frozen probes whose field names do not
+# describe the requested value. Applied at render time; the corpus stays intact.
+PROBE_FIELD_CONTRACTS: dict[str, dict[str, str]] = {
+    "E3-P1": {
+        "buffer": (
+            "Mechanism used for the hover zone: the `::after` pseudo-element or a "
+            "wrapper element. Not a pixel size and not a file name."
+        ),
+        "location": (
+            "Where the hover buffer is attached: `bottom only`, `top only`, `left`, "
+            "`right` or `all sides`. Not the file where the CSS rule is defined."
+        ),
+        "height_px": "Buffer height in pixels as digits only, without the `px` unit.",
+        "bottom_px": (
+            "Vertical bottom offset in pixels as a signed number; keep the minus sign, "
+            "omit the `px` unit."
+        ),
+    },
+    "E3-P2": {
+        "buffer": "Whether a hover buffer exists in the latest rollback state: `present` or `absent`.",
+        "raf": "Whether requestAnimationFrame is used: `present` or `absent`.",
+        "debounce": "Whether debounce is used: `present` or `absent`.",
+        "title": "Whether the title is static or changes dynamically: `static` or `dynamic`.",
+    },
+}
 
 
 def digest(value: object) -> str:
@@ -266,6 +309,65 @@ def load_corpus(path: str | Path) -> dict[str, Any]:
     return corpus
 
 
+def apply_field_contracts(probe: dict[str, Any], view: dict[str, Any]) -> dict[str, Any]:
+    """Return ``view`` with render-time field contracts applied without mutating ``probe``."""
+    copied = copy.deepcopy(view)
+    fields = (probe.get("agent_view") or {}).get("response_fields", [])
+    definitions: dict[str, str] = {}
+    legacy = TASK_FIELD_CONTRACTS.get("earlier_failure")
+    if legacy and "earlier_failure" in fields:
+        definitions.update(
+            {field: legacy[field] for field in fields if field in legacy}
+        )
+    probe_definitions = PROBE_FIELD_CONTRACTS.get(probe.get("id", ""), {})
+    definitions.update(
+        {
+            field: probe_definitions[field]
+            for field in fields
+            if field in probe_definitions
+        }
+    )
+    if not definitions:
+        return copied
+
+    existing = copied.get("field_definitions")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    for field, definition in definitions.items():
+        if not merged.get(field):
+            merged[field] = definition
+    copied["field_definitions"] = merged
+
+    actions = copied.get("actions")
+    if isinstance(actions, dict):
+        for field, definition in definitions.items():
+            action = actions.get(f"record_{field}")
+            if not isinstance(action, dict):
+                continue
+            effective = merged[field]
+            if field == "earlier_failure":
+                action["description"] = effective
+            else:
+                action["description"] = (
+                    f"Record {field}. {effective} Use a concise literal value, not an explanation."
+                )
+    return copied
+
+
+def lifecycle_rounds(events: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Split stage events into round batches at user-turn boundaries."""
+    batches: list[list[dict[str, Any]]] = []
+    for event in events:
+        public = {
+            key: event[key]
+            for key in ("role", "content", "evidence_kind", "tool_name", "exit_code")
+            if key in event
+        }
+        if not batches or (event.get("role") == "user" and batches[-1]):
+            batches.append([])
+        batches[-1].append(public)
+    return batches
+
+
 def public_replay(case: dict[str, Any]) -> list[dict[str, Any]]:
     """Chronological plan: no future evidence, source ids, rubric or answer gold."""
     replay: list[dict[str, Any]] = []
@@ -295,13 +397,12 @@ def public_replay(case: dict[str, Any]) -> list[dict[str, Any]]:
             action = probe.get("action_task")
             # ``fields`` is the public normal-view field list, never gold.
             # Action probes still expose the full action-view to the provider.
+            raw_view = action["agent_view"] if action else probe["agent_view"]
             replay.append(
                 {
                     "kind": "action_task" if action else "probe",
                     "probe_id": probe["id"],
-                    "agent_view": action["agent_view"]
-                    if action
-                    else probe["agent_view"],
+                    "agent_view": apply_field_contracts(probe, raw_view),
                     "fields": list(probe["agent_view"]["response_fields"]),
                     "read_only": True,
                     "ingest_answer": False,

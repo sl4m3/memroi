@@ -10,6 +10,10 @@ requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = []
 
+[project.scripts]
+memroi = "harness.cli:main"
+memroi-proxy = "harness.proxy:main"
+
 [project.optional-dependencies]
 # The Mem0 adapter uses only the standard library; no Python client is needed.
 mem0 = []

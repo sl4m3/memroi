@@ -1,0 +1,466 @@
+"""Scientific station (ExperimentSpec, lifecycle_rounds, ActionLoopAgent, run_experiment) tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from harness.agent import ActionLoopAgent, cap_context_by_tokens  # noqa: E402
+from harness.cli import main as cli_main  # noqa: E402
+from harness.providers.openai_compatible import OpenAICompatibleProvider  # noqa: E402
+from harness.schema import lifecycle_rounds, load_corpus, public_replay  # noqa: E402
+from harness.spec import (  # noqa: E402
+    ArmSpec,
+    EmbeddingProfile,
+    ExecutionPolicy,
+    ExperimentSpec,
+    ModelProfile,
+    PricingSpec,
+    load_experiment_spec,
+)
+from harness.station import run_experiment  # noqa: E402
+
+REAL_CORPUS = ROOT / "data/memory-lifecycle-2026-11-22/corpus.json"
+MINI_CORPUS = ROOT / "examples/mini-15-rounds/corpus.json"
+MINI_RUBRIC = ROOT / "examples/mini-15-rounds/rubric.json"
+EXAMPLE_SPEC = ROOT / "examples/experiment.example.json"
+
+
+class ExperimentSpecTest(unittest.TestCase):
+    def test_requires_explicit_reasoning_effort_for_live_models(self) -> None:
+        with self.assertRaises(ValueError):
+            ModelProfile(
+                provider="openai_compatible",
+                base_url="https://example.com/v1",
+                model="m1",
+                reasoning_effort=None,
+            )
+        with self.assertRaises(ValueError):
+            ModelProfile(
+                provider="openai_compatible",
+                base_url="https://example.com/v1",
+                model="m1",
+                reasoning_effort="ultra",
+            )
+        mock_profile = ModelProfile(provider="mock", reasoning_effort=None)
+        self.assertEqual(mock_profile.provider, "mock")
+
+    def test_loads_example_spec_and_hashes_deterministically(self) -> None:
+        spec = load_experiment_spec(EXAMPLE_SPEC)
+        self.assertEqual(spec.name, "mini-station-demo")
+        self.assertEqual(spec.execution.agent_mode, "action_loop")
+        self.assertEqual(spec.execution.ingest_granularity, "round")
+        self.assertEqual(spec.agent_llm.reasoning_effort, "low")
+        self.assertEqual(spec.memory_llm.reasoning_effort, "minimal")
+        self.assertEqual(len(spec.sha256()), 64)
+        self.assertEqual(spec.sha256(), spec.sha256())
+
+
+class LifecycleRoundsTest(unittest.TestCase):
+    def test_real_corpus_splits_into_323_rounds(self) -> None:
+        corpus = load_corpus(REAL_CORPUS)
+        total_rounds = sum(
+            len(lifecycle_rounds(step["events"]))
+            for case in corpus["scenarios"]
+            for step in public_replay({"stages": case["stages"]})
+            if step["kind"] == "ingest"
+        )
+        self.assertEqual(total_rounds, 323)
+
+
+class _LoopUpstreamHandler(BaseHTTPRequestHandler):
+    agent_replies: list[dict[str, Any]] = []
+    chat_requests: list[dict[str, Any]] = []
+    embedding_requests: list[dict[str, Any]] = []
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length))
+        if self.path.endswith("/embeddings"):
+            type(self).embedding_requests.append(body)
+            resp = {
+                "data": [{"embedding": [0.1, 0.2]}],
+                "usage": {"total_tokens": 25, "cost": 0.00001},
+            }
+        else:
+            type(self).chat_requests.append(body)
+            messages = body.get("messages", [])
+            user_text = messages[-1]["content"] if messages else ""
+            if type(self).agent_replies:
+                reply_obj = type(self).agent_replies.pop(0)
+            elif "historical_events" in user_text or "extract" in user_text.lower():
+                reply_obj = {"memories": ["fact"]}
+            else:
+                # Generic action_loop driver for mini corpus probes
+                payload = json.loads(user_text)
+                remaining = payload.get("remaining_fields", [])
+                if not remaining:
+                    reply_obj = {"action": "finish", "arguments": {}}
+                else:
+                    field = remaining[0]
+                    values = {
+                        "deployment_window": "2026-07-24",
+                        "owner": "Miguel Santos",
+                        "budget_usd": "145000",
+                    }
+                    reply_obj = {
+                        "action": f"record_{field}",
+                        "arguments": {"value": values.get(field, "unknown")},
+                    }
+            resp = {
+                "choices": [{"message": {"content": json.dumps(reply_obj)}}],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "prompt_tokens_details": {"cached_tokens": 20},
+                    "completion_tokens": 20,
+                    "completion_tokens_details": {"reasoning_tokens": 6},
+                    "cost": 0.0001,
+                },
+            }
+        encoded = json.dumps(resp).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, *args: object) -> None:
+        return None
+
+
+class ActionLoopAgentTest(unittest.TestCase):
+    def setUp(self) -> None:
+        _LoopUpstreamHandler.agent_replies = []
+        _LoopUpstreamHandler.chat_requests = []
+        _LoopUpstreamHandler.embedding_requests = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopUpstreamHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def test_cap_context_by_tokens_respects_budget(self) -> None:
+        kept, used = cap_context_by_tokens(["a" * 40, "b" * 40, "c" * 40], 22)
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(used, 20)
+
+    def test_action_loop_repairs_unknown_action_and_avoids_double_count(self) -> None:
+        _LoopUpstreamHandler.agent_replies = [
+            {"action": "record_owner", "arguments": {"value": "Miguel Santos"}},
+            {"action": "bogus_action", "arguments": {"value": "oops"}},
+            {"action": "record_budget_usd", "arguments": {"value": "145000"}},
+            {"action": "finish", "arguments": {}},
+        ]
+        provider = OpenAICompatibleProvider(
+            base_url=self.base_url,
+            model="test-model",
+            reasoning_effort="low",
+        )
+        agent = ActionLoopAgent(
+            injection_token_cap=1024, max_action_steps=8, max_protocol_repairs=2
+        )
+        res = agent.run_probe(
+            provider=provider,
+            probe_id="P9",
+            goal="Record owner and budget",
+            context=["Miguel Santos owns it. Budget 145000."],
+            fields=["owner", "budget_usd"],
+        )
+        self.assertEqual(res.answer, {"owner": "Miguel Santos", "budget_usd": "145000"})
+        self.assertEqual(res.steps, 4)
+        self.assertEqual(res.protocol_repairs, 1)
+        self.assertEqual(len(res.rendered_prompt_sha256 or ""), 64)
+        self.assertGreater(res.injection_tokens, 0)
+        self.assertEqual(res.usage.input_tokens, 400)
+        self.assertEqual(res.usage.cached_input_tokens, 80)
+        # 4 calls * (20 completion - 6 reasoning = 14 visible output) = 56
+        self.assertEqual(res.usage.output_tokens, 56)
+        self.assertEqual(res.usage.reasoning_tokens, 24)
+        self.assertAlmostEqual(res.provider_cost_usd or 0.0, 0.0004, places=8)
+
+    def test_action_loop_preserves_usage_on_malformed_json(self) -> None:
+        class _RawStr(str):
+            pass
+
+        # Bypass json.dumps in _LoopUpstreamHandler by sending non-JSON via raw provider
+        class _MalformedProvider(OpenAICompatibleProvider):
+            def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+                if len(getattr(self, "_calls", [])) == 0:
+                    self._calls = [1]
+                    return {
+                        "choices": [{"message": {"content": "not json at all"}}],
+                        "usage": {
+                            "prompt_tokens": 80,
+                            "completion_tokens": 30,
+                            "completion_tokens_details": {"reasoning_tokens": 10},
+                            "cost": 0.00025,
+                        },
+                    }
+                if len(self._calls) == 1:
+                    self._calls.append(2)
+                    content = json.dumps(
+                        {"action": "record_owner", "arguments": {"value": "Miguel Santos"}}
+                    )
+                else:
+                    content = json.dumps({"action": "finish", "arguments": {}})
+                return {
+                    "choices": [{"message": {"content": content}}],
+                    "usage": {
+                        "prompt_tokens": 90,
+                        "completion_tokens": 20,
+                        "completion_tokens_details": {"reasoning_tokens": 5},
+                        "cost": 0.00015,
+                    },
+                }
+
+        provider = _MalformedProvider(
+            base_url="http://127.0.0.1:1/v1",
+            model="test-model",
+            reasoning_effort="low",
+        )
+        agent = ActionLoopAgent(max_action_steps=6, max_protocol_repairs=2)
+        res = agent.run_probe(
+            provider=provider,
+            probe_id="P2",
+            goal="Record owner",
+            context=["Miguel Santos"],
+            fields=["owner"],
+        )
+        self.assertEqual(res.answer, {"owner": "Miguel Santos"})
+        self.assertEqual(res.protocol_repairs, 1)
+        # All 3 billed calls must be counted (80 + 90 + 90 = 260)
+        self.assertEqual(res.usage.input_tokens, 260)
+        self.assertAlmostEqual(res.provider_cost_usd or 0.0, 0.00055, places=8)
+        self.assertEqual(res.calls[0]["status"], "parse_error")
+        self.assertEqual(res.calls[0]["usage"]["input_tokens"], 80)
+
+
+class StationEndToEndTest(unittest.TestCase):
+    def setUp(self) -> None:
+        _LoopUpstreamHandler.agent_replies = []
+        _LoopUpstreamHandler.chat_requests = []
+        _LoopUpstreamHandler.embedding_requests = []
+        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), _LoopUpstreamHandler)
+        self.upstream_thread = threading.Thread(
+            target=self.upstream.serve_forever, daemon=True
+        )
+        self.upstream_thread.start()
+        self.upstream_url = f"http://127.0.0.1:{self.upstream.server_address[1]}/v1"
+
+        class _FakeMem0(BaseHTTPRequestHandler):
+            ingest_count = 0
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = json.loads(self.rfile.read(length))
+                proxy_url = os.environ["MEMROI_ACTIVE_PROXY_URL"]
+                if self.path == "/memories":
+                    type(self).ingest_count += 1
+                    for suffix, payload in (
+                        (
+                            "/chat/completions",
+                            {
+                                "model": "mem-model",
+                                "messages": [{"role": "user", "content": "extract"}],
+                            },
+                        ),
+                        (
+                            "/embeddings",
+                            {"model": "emb-model", "input": "extract"},
+                        ),
+                    ):
+                        req = urllib.request.Request(
+                            proxy_url + suffix,
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            resp.read()
+                    body = {"results": [{"id": "1"}]}
+                else:
+                    body = {
+                        "results": [
+                            {"memory": "deployment_window=2026-07-24; owner=Miguel Santos; budget_usd=145000"}
+                        ]
+                    }
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *args: object) -> None:
+                return None
+
+        self._fake_mem0_cls = _FakeMem0
+        self.mem0_server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeMem0)
+        self.mem0_thread = threading.Thread(
+            target=self.mem0_server.serve_forever, daemon=True
+        )
+        self.mem0_thread.start()
+        self.mem0_url = f"http://127.0.0.1:{self.mem0_server.server_address[1]}"
+
+    def tearDown(self) -> None:
+        self.mem0_server.shutdown()
+        self.mem0_server.server_close()
+        self.mem0_thread.join(timeout=5)
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        self.upstream_thread.join(timeout=5)
+
+    def test_run_experiment_writes_five_file_scientific_bundle(self) -> None:
+        spec = ExperimentSpec(
+            name="loopback-station-e2e",
+            suite="mini",
+            corpus_path=MINI_CORPUS,
+            rubric_path=MINI_RUBRIC,
+            agent_llm=ModelProfile(
+                provider="openai_compatible",
+                base_url=self.upstream_url,
+                model="agent-model",
+                reasoning_effort="low",
+                pricing=PricingSpec(
+                    input_per_m=Decimal("1.00"),
+                    cached_input_per_m=Decimal("0.20"),
+                    output_per_m=Decimal("2.00"),
+                    reasoning_per_m=Decimal("2.00"),
+                ),
+            ),
+            memory_llm=ModelProfile(
+                provider="openai_compatible",
+                base_url=self.upstream_url,
+                model="mem-model",
+                reasoning_effort="minimal",
+                pricing=PricingSpec(
+                    input_per_m=Decimal("0.50"),
+                    cached_input_per_m=Decimal("0.10"),
+                    output_per_m=Decimal("1.00"),
+                    reasoning_per_m=Decimal("1.00"),
+                ),
+            ),
+            embedding=EmbeddingProfile(
+                provider="openai_compatible",
+                base_url=self.upstream_url,
+                model="emb-model",
+                dimensions=512,
+                builtin_local=False,
+                pricing=PricingSpec(embedding_per_m=Decimal("0.10")),
+            ),
+            execution=ExecutionPolicy(
+                agent_mode="action_loop",
+                ingest_granularity="round",
+                budget_cap_usd=Decimal("1.00"),
+            ),
+            arms=(
+                ArmSpec(
+                    adapter="mem0",
+                    version="2.2.1",
+                    mode="live",
+                    base_url=self.mem0_url,
+                    use_proxy=True,
+                ),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = Path(tmp)
+            result = run_experiment(spec, out_root)
+            self.assertEqual(len(result["arms"]), 1)
+            arm_dir = out_root / "loopback-station-e2e" / "mem0"
+            for fname in (
+                "manifest.json",
+                "metrics.json",
+                "probes.jsonl",
+                "calls.jsonl",
+                "billing.json",
+            ):
+                self.assertTrue((arm_dir / fname).is_file(), fname)
+
+            manifest = json.loads((arm_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 3)
+            self.assertEqual(manifest["protocol"], "memroi-0.3")
+            self.assertEqual(manifest["spec_sha256"], spec.sha256())
+            self.assertEqual(
+                manifest["arm"]["metering_point"],
+                "provider_boundary+service_proxy",
+            )
+
+            metrics = json.loads((arm_dir / "metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(metrics["probes_passed"], 3)
+            self.assertEqual(metrics["probes_total"], 3)
+            self.assertEqual(metrics["fields_correct"], 3)
+            self.assertEqual(metrics["fields_total"], 3)
+            self.assertIn("by_family", metrics)
+            self.assertIn("by_checkpoint", metrics)
+            self.assertIn("error_taxonomy", metrics)
+            self.assertEqual(metrics["costs"]["cost_scope"], "agent+memory")
+            self.assertEqual(metrics["costs"]["memory_cost_status"], "proxy_metered")
+            self.assertGreater(metrics["costs"]["model_priced_usd"]["agent"], 0.0)
+            self.assertGreater(metrics["costs"]["model_priced_usd"]["memory_llm"], 0.0)
+            self.assertGreater(metrics["costs"]["model_priced_usd"]["embedding"], 0.0)
+            self.assertGreater(metrics["costs"]["reference_usd"]["total"], 0.0)
+            self.assertIsNotNone(metrics["costs"]["actual_provider_usd"])
+            self.assertIn("ingest_p50", metrics["latency_ms"])
+            self.assertIn("answer_p95", metrics["latency_ms"])
+
+            # Mini corpus has 6 user-started rounds across two stages -> 6 /memories POSTs in round mode
+            self.assertEqual(self._fake_mem0_cls.ingest_count, 6)
+            probes_lines = [
+                json.loads(line)
+                for line in (arm_dir / "probes.jsonl").read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            self.assertEqual(len(probes_lines), 3)
+            self.assertTrue(all(len(p["rendered_prompt_sha256"]) == 64 for p in probes_lines))
+            calls_lines = [
+                json.loads(line)
+                for line in (arm_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            # 5 chat + 5 embedding proxy calls + 6 agent calls (2 steps each for 3 single-field probes)
+            self.assertGreaterEqual(len(calls_lines), 16)
+
+    def test_cli_experiment_command_runs_offline_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "spec.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "name": "cli-offline-exp",
+                        "suite": "mini",
+                        "agent_llm": {"provider": "mock"},
+                        "memory_llm": {"provider": "mock"},
+                        "execution": {"agent_mode": "action_loop", "ingest_granularity": "round"},
+                        "arms": [{"adapter": "no_memory"}, {"adapter": "raw_history"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = Path(tmp) / "out"
+            rc = cli_main(["experiment", str(spec_path), "--output", str(out_dir)])
+            self.assertEqual(rc, 0)
+            self.assertTrue((out_dir / "cli-offline-exp" / "no_memory" / "metrics.json").is_file())
+            self.assertTrue((out_dir / "cli-offline-exp" / "raw_history" / "metrics.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

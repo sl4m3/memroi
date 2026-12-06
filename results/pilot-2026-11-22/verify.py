@@ -113,8 +113,9 @@ def collect_keys(node, found: set[str], trail: str = "") -> None:
 
 
 def public_files() -> list[Path]:
+    # Root README.md documents current harness adapters (including no_memory);
+    # archived pilot files remain checked for removed pilot terms.
     paths = [
-        REPO / "README.md",
         REPO / "results" / "README.md",
         ROOT / "README.md",
         ROOT / "summary.json",

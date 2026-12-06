@@ -42,6 +42,7 @@ def _build_provider(name: str, config: Config, answer_key: dict[str, dict[str, s
             model=config.agent_model,
             api_key=config.agent_api_key,
             timeout_s=config.timeout_s,
+            reasoning_effort=config.reasoning_effort,
         )
     raise ValueError(f"unknown provider: {name}")
 
@@ -132,6 +133,7 @@ def run(
     config: Config | None = None,
     provider_name: str | None = None,
     record_usage: bool = False,
+    memory_proxy: Any | None = None,
 ) -> dict[str, Any]:
     config = config or Config.from_env()
     corpus = load_corpus(corpus_path)
@@ -168,6 +170,7 @@ def run(
     baseline_tokens = 0
     memory_usage = Usage()
     memory_usage_reported = False
+    proxy_usage_reported = False
 
     try:
         for case in corpus["scenarios"]:
@@ -180,6 +183,11 @@ def run(
                     adapter.ingest(step["events"])
                     memory_usage, reported = _drain_adapter_usage(adapter, memory_usage)
                     memory_usage_reported = memory_usage_reported or reported
+                    if memory_proxy is not None:
+                        memory_usage, proxy_reported = _drain_adapter_usage(
+                            memory_proxy, memory_usage
+                        )
+                        proxy_usage_reported = proxy_usage_reported or proxy_reported
                     for event in step["events"]:
                         history_contents.append(str(event.get("content", "")))
                     continue
@@ -197,6 +205,11 @@ def run(
                 context = adapter.retrieve(goal, top_k=config.top_k)
                 memory_usage, reported = _drain_adapter_usage(adapter, memory_usage)
                 memory_usage_reported = memory_usage_reported or reported
+                if memory_proxy is not None:
+                    memory_usage, proxy_reported = _drain_adapter_usage(
+                        memory_proxy, memory_usage
+                    )
+                    proxy_usage_reported = proxy_usage_reported or proxy_reported
 
                 usage_before = metering.usage
                 before_cost = usage_cost(metering.usage, prices)
@@ -234,12 +247,18 @@ def run(
 
     passed = sum(1 for record in records if record["verdict"]["success"])
     failed = len(records) - passed
-    is_baseline = adapter_name == "raw_history"
+    is_baseline = adapter_name in {"raw_history", "no_memory"}
     if is_baseline:
         memory_kwargs: dict[str, Any] = {
             "cost_scope": "agent_only",
             "memory_cost_status": "not_applicable",
             "memory_cost_usd": 0.0,
+        }
+    elif proxy_usage_reported:
+        memory_kwargs = {
+            "memory_usage": memory_usage,
+            "cost_scope": "agent+memory",
+            "memory_cost_status": "proxy_metered",
         }
     elif memory_usage_reported:
         memory_kwargs = {"memory_usage": memory_usage}
@@ -247,6 +266,11 @@ def run(
         memory_kwargs = {"cost_scope": "agent_only", "memory_cost_status": "unmetered"}
     parity_status = (
         "non-parity" if adapter_mode in {"fallback", "mock"} or deviations else "parity"
+    )
+    metering_point = (
+        "provider_boundary+service_proxy"
+        if proxy_usage_reported
+        else config.parity()["metering_point"]
     )
     manifest = {
         "protocol": "memroi-0.1",
@@ -260,7 +284,7 @@ def run(
         "parity_status": parity_status,
         "deviations": deviations,
         "limits": limits,
-        "metering_point": config.parity()["metering_point"],
+        "metering_point": metering_point,
     }
     report = {
         "schema_version": 1,

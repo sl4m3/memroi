@@ -13,15 +13,26 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from harness.config import adapter_mode
 from harness.cost import Usage
 
 from ._http import UsageMeter, extract_texts
+
+
+def _rfc3339_utc_now() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 class LedgerMindAdapter:
@@ -37,6 +48,8 @@ class LedgerMindAdapter:
         api_token: str | None = None,
         mode: str | None = None,
         timeout_s: float = 30.0,
+        wait_seconds: float | None = None,
+        wait_ready: bool | None = None,
     ) -> None:
         self.base_url = (
             base_url
@@ -46,10 +59,25 @@ class LedgerMindAdapter:
         self.api_token = (
             api_token or os.environ.get("MEMROI_LEDGERMIND_API_TOKEN") or None
         )
+        self._fixed_memory_space_id = (
+            os.environ.get("MEMROI_LEDGERMIND_MEMORY_SPACE_ID") or None
+        )
         configured = mode or adapter_mode("ledgermind")
         # Any non-live configuration is an honest in-process fallback.
         self.mode = "live" if configured == "live" else "fallback"
         self.timeout_s = timeout_s
+        if wait_seconds is None:
+            raw_wait = os.environ.get("MEMROI_LEDGERMIND_WAIT_SECONDS", "")
+            self.wait_seconds = float(raw_wait) if raw_wait.strip() else 0.0
+        else:
+            self.wait_seconds = float(wait_seconds)
+        if wait_ready is None:
+            self.wait_ready = (
+                os.environ.get("MEMROI_LEDGERMIND_WAIT_READY", "").strip().lower()
+                in {"1", "true", "yes", "on"}
+            )
+        else:
+            self.wait_ready = bool(wait_ready)
         self._meter = UsageMeter()
         self._store: dict[str, list[str]] = {}
         self.memory_space_id = ""
@@ -85,6 +113,7 @@ class LedgerMindAdapter:
             "limit_min": 1,
             "limit_max": 50,
             "schema_version": 2,
+            "retrieval_schema_version": 5,
             "health_endpoint": "/health/live",
             "capture": "asynchronous RawRound delivery",
             "retrieval_usage": "outbox-based, queued is not confirmed",
@@ -92,15 +121,125 @@ class LedgerMindAdapter:
 
     def reset(self) -> None:
         """Fresh memory space and idempotency namespace per scenario."""
-        self.memory_space_id = f"memroi-{uuid.uuid4().hex[:12]}"
+        self.memory_space_id = (
+            self._fixed_memory_space_id or f"memroi-{uuid.uuid4().hex[:12]}"
+        )
         seed = uuid.uuid4().hex
         self.idempotency_key = "sha256:" + hashlib.sha256(seed.encode()).hexdigest()
         self._round = 0
         self._store = {}
 
-    def _round_key(self, number: int) -> str:
-        material = f"{self.idempotency_key}:{number}"
-        return "sha256:" + hashlib.sha256(material.encode()).hexdigest()
+    def _build_raw_round(self, events: list[dict[str, Any]]) -> dict[str, Any]:
+        round_num = self._round
+        converted: list[dict[str, Any]] = []
+        has_user = any(str(ev.get("role", "user")) == "user" for ev in events)
+        if not has_user:
+            converted.append(
+                {
+                    "event_id": f"memroi-{round_num}-user-boundary",
+                    "sequence": 0,
+                    "kind": "message",
+                    "role": "user",
+                    "content": [],
+                    "final": False,
+                }
+            )
+
+        last_assistant_idx: int | None = None
+        for idx, event in enumerate(events):
+            role = str(event.get("role", "user"))
+            content = str(event.get("content", ""))
+            if role == "tool":
+                call_id = f"call-{round_num}-{idx}"
+                tool_name = str(event.get("tool_name") or "tool")
+                converted.append(
+                    {
+                        "event_id": f"memroi-{round_num}-call-{idx}",
+                        "sequence": len(converted),
+                        "kind": "tool_call",
+                        "tool_call_id": call_id,
+                        "tool_name": tool_name,
+                        "content": [],
+                        "final": False,
+                    }
+                )
+                exit_code = event.get("exit_code")
+                status = "error" if exit_code not in (None, 0) else "success"
+                converted.append(
+                    {
+                        "event_id": f"memroi-{round_num}-res-{idx}",
+                        "sequence": len(converted),
+                        "kind": "tool_result",
+                        "tool_call_id": call_id,
+                        "status": status,
+                        "content": [{"type": "text", "text": content}],
+                        "final": False,
+                    }
+                )
+            else:
+                norm_role = (
+                    role if role in {"user", "assistant", "system"} else "user"
+                )
+                if norm_role == "assistant":
+                    last_assistant_idx = len(converted)
+                converted.append(
+                    {
+                        "event_id": f"memroi-{round_num}-msg-{idx}",
+                        "sequence": len(converted),
+                        "kind": "message",
+                        "role": norm_role,
+                        "content": [{"type": "text", "text": content}],
+                        "final": False,
+                    }
+                )
+
+        if last_assistant_idx is not None:
+            converted[last_assistant_idx]["final"] = True
+        else:
+            converted.append(
+                {
+                    "event_id": f"memroi-{round_num}-final",
+                    "sequence": len(converted),
+                    "kind": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "final": True,
+                }
+            )
+
+        now_z = _rfc3339_utc_now()
+        source = {
+            "system": "memroi",
+            "instance_id": self.memory_space_id,
+            "profile_id": "benchmark",
+            "session_id": self.memory_space_id,
+            "round_id": f"round-{round_num}",
+            "first_event_id": converted[0]["event_id"],
+            "final_event_id": converted[-1]["event_id"],
+            "event_ids": [item["event_id"] for item in converted],
+            "source_schema_version": 1,
+            "adapter_version": "0.3.0",
+        }
+        round_obj = {
+            "started_at": now_z,
+            "completed_at": now_z,
+            "events": converted,
+        }
+        canonical = json.dumps(
+            {"source": source, "round": round_obj},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        payload_digest = "sha256:" + hashlib.sha256(canonical).hexdigest()
+        return {
+            "schema_version": 2,
+            "idempotency_key": payload_digest,
+            "memory_space_id": self.memory_space_id,
+            "source": source,
+            "round": round_obj,
+            "payload_digest": payload_digest,
+        }
 
     def _request(
         self, method: str, path: str, payload: dict[str, Any] | None = None
@@ -129,28 +268,80 @@ class LedgerMindAdapter:
             self._meter.record(body)
         return body
 
+    @staticmethod
+    def _is_activity_quiescent(activity: Any) -> bool:
+        if not isinstance(activity, dict):
+            return False
+        if activity.get("quiescent") is not True:
+            return False
+        if int(activity.get("pending_writes") or 0) > 0:
+            return False
+        if int(activity.get("leased_tasks") or 0) > 0:
+            return False
+        local = activity.get("local")
+        if isinstance(local, dict):
+            if int(local.get("pending_commands") or 0) > 0:
+                return False
+            if int(local.get("delivering_commands") or 0) > 0:
+                return False
+        core = activity.get("core")
+        if isinstance(core, dict):
+            if int(core.get("operational_backlog") or 0) > 0:
+                return False
+            if int(core.get("embedding_backlog") or 0) > 0:
+                return False
+        return True
+
+    def _probe_ready(self) -> bool:
+        try:
+            activity = self._request("GET", "/runtime/activity")
+        except RuntimeError as exc:
+            if "HTTP 404" not in str(exc):
+                return False
+        else:
+            if not self._is_activity_quiescent(activity):
+                return False
+        try:
+            details = self._request("GET", "/health/details")
+        except RuntimeError:
+            return False
+        return isinstance(details, dict) and details.get("full_ready") is True
+
+    def _wait_full_ready(self) -> None:
+        deadline = time.monotonic() + max(self.timeout_s, 120.0)
+        last_control = 0.0
+        while time.monotonic() < deadline:
+            if self._probe_ready():
+                return
+            now = time.monotonic()
+            if now - last_control >= 2.0:
+                last_control = now
+                try:
+                    self._request("POST", "/maintenance/control", {})
+                except RuntimeError:
+                    pass
+                if self._probe_ready():
+                    return
+            time.sleep(0.5)
+        raise RuntimeError("ledgermind did not reach full_ready before timeout")
+
     def ingest(self, events: list[dict[str, Any]]) -> None:
-        for event in events:
-            self._round += 1
-            content = str(event.get("content", ""))
-            if self.fallback:
-                self._store.setdefault(self.memory_space_id, []).append(content)
-                continue
-            digest = hashlib.sha256(
-                json.dumps(event, sort_keys=True, default=str).encode("utf-8")
-            ).hexdigest()
-            self._request(
-                "POST",
-                "/rounds",
-                {
-                    "schema_version": 2,
-                    "idempotency_key": self._round_key(self._round),
-                    "memory_space_id": self.memory_space_id,
-                    "source": "memroi",
-                    "round": self._round,
-                    "payload_digest": "sha256:" + digest,
-                },
-            )
+        if not events:
+            return
+        if self.fallback:
+            for event in events:
+                self._round += 1
+                self._store.setdefault(self.memory_space_id, []).append(
+                    str(event.get("content", ""))
+                )
+            return
+        self._round += 1
+        payload = self._build_raw_round(events)
+        self._request("POST", "/rounds", payload)
+        if self.wait_ready:
+            self._wait_full_ready()
+        elif self.wait_seconds > 0:
+            time.sleep(self.wait_seconds)
 
     def retrieve(self, query: str, top_k: int = 8) -> list[str]:
         if self.fallback:
@@ -166,12 +357,18 @@ class LedgerMindAdapter:
             "POST",
             "/context/retrieve",
             {
-                "schema_version": 2,
+                "schema_version": 5,
                 "memory_space_id": self.memory_space_id,
                 "query": query,
                 "limit": top_k,
             },
         )
+        if isinstance(response, dict):
+            injection = response.get("memory_injection")
+            if isinstance(injection, dict):
+                text = injection.get("text")
+                if isinstance(text, str) and text.strip():
+                    return [text]
         return extract_texts(response)
 
     def healthcheck(self) -> bool:

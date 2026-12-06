@@ -66,20 +66,30 @@ class Mem0Adapter:
             raise RuntimeError(f"mem0 request to {path} failed") from exc
 
     def ingest(self, events: list[dict[str, Any]]) -> None:
-        for event in events:
-            content = str(event.get("content", ""))
-            if self.mock:
-                self._store.setdefault(self._user_id, []).append(content)
-                continue
-            self._post(
-                "/memories",
-                {
-                    "messages": [
-                        {"role": event.get("role", "user"), "content": content}
-                    ],
-                    "user_id": self._user_id,
-                },
-            )
+        if not events:
+            return
+        if self.mock:
+            for event in events:
+                self._store.setdefault(self._user_id, []).append(
+                    str(event.get("content", ""))
+                )
+            return
+        # Mem0's native parse_messages drops role=tool; wrap the round in an
+        # explicit historical_events envelope so one round is one /memories call.
+        self._post(
+            "/memories",
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {"historical_events": events}, ensure_ascii=False
+                        ),
+                    }
+                ],
+                "user_id": self._user_id,
+            },
+        )
 
     def retrieve(self, query: str, top_k: int = 8) -> list[str]:
         if self.mock:

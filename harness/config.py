@@ -80,6 +80,7 @@ class Config:
     agent_base_url: str | None = None
     agent_model: str | None = None
     agent_api_key: str | None = None
+    reasoning_effort: str | None = None
     ledger_path: str | None = None
 
     @classmethod
@@ -105,12 +106,13 @@ class Config:
             agent_base_url=os.environ.get("MEMROI_AGENT_BASE_URL") or None,
             agent_model=os.environ.get("MEMROI_AGENT_MODEL") or None,
             agent_api_key=os.environ.get("MEMROI_AGENT_API_KEY") or None,
+            reasoning_effort=os.environ.get("MEMROI_REASONING_EFFORT") or None,
             ledger_path=os.environ.get("MEMROI_LEDGER_PATH") or None,
         )
 
     def parity(self) -> dict[str, object]:
         """Public parity settings recorded in every run manifest."""
-        return {
+        data: dict[str, object] = {
             "top_k": self.top_k,
             "max_attempts": self.max_attempts,
             "timeout_s": self.timeout_s,
@@ -119,3 +121,6 @@ class Config:
             "agent_model": self.agent_model,
             "metering_point": "provider_boundary",
         }
+        if self.reasoning_effort is not None:
+            data["reasoning_effort"] = self.reasoning_effort
+        return data

@@ -51,6 +51,37 @@ class PublicReplayTest(unittest.TestCase):
         self.assertNotIn("expected", view)
         self.assertNotIn("forbidden", view)
 
+    def test_field_contracts_attached_for_e2_p2_e3_p1_and_e3_p2(self):
+        e2_p2 = self._step("E2-P2")["agent_view"]
+        self.assertEqual(
+            set(e2_p2["field_definitions"]),
+            {"test_status", "segments", "speakers", "earlier_failure"},
+        )
+        self.assertIn("Confirm or deny the occurrence", e2_p2["actions"]["record_earlier_failure"]["description"])
+
+        e3_p1 = self._step("E3-P1")["agent_view"]
+        self.assertEqual(
+            set(e3_p1["field_definitions"]),
+            {"buffer", "location", "height_px", "bottom_px"},
+        )
+        self.assertIn("::after", e3_p1["actions"]["record_buffer"]["description"])
+        self.assertIn("without the `px` unit", e3_p1["actions"]["record_height_px"]["description"])
+
+        e3_p2 = self._step("E3-P2")["agent_view"]
+        self.assertEqual(
+            set(e3_p2["field_definitions"]),
+            {"buffer", "raf", "debounce", "title"},
+        )
+        self.assertIn("`present` or `absent`", e3_p2["actions"]["record_raf"]["description"])
+        self.assertIn("`static` or `dynamic`", e3_p2["actions"]["record_title"]["description"])
+
+    def test_public_replay_does_not_mutate_corpus(self):
+        before = json.dumps(self.corpus, sort_keys=True)
+        for pid in ("E2-P2", "E3-P1", "E3-P2"):
+            self._step(pid)
+        after = json.dumps(self.corpus, sort_keys=True)
+        self.assertEqual(before, after)
+
 
 class NormalizeProviderAnswerTest(unittest.TestCase):
     def setUp(self):

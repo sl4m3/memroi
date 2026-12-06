@@ -5,12 +5,15 @@ from __future__ import annotations
 from typing import Any
 
 from .base import Adapter
+from .no_memory import NoMemoryAdapter
 from .raw_history import RawHistoryAdapter
 
 
 def get_adapter(name: str, config: Any) -> Adapter:
     if name == "raw_history":
         return RawHistoryAdapter()
+    if name == "no_memory":
+        return NoMemoryAdapter()
     if name == "mem0":
         from .mem0 import Mem0Adapter
 
@@ -32,6 +35,10 @@ def get_adapter(name: str, config: Any) -> Adapter:
         from .hindsight import HindsightAdapter
 
         return HindsightAdapter(timeout_s=config.timeout_s)
+    if name == "zep":
+        from .zep import ZepAdapter
+
+        return ZepAdapter(timeout_s=config.timeout_s)
     if name == "supermemory_local":
         from .supermemory import SupermemoryAdapter
 
@@ -47,4 +54,4 @@ def get_adapter(name: str, config: Any) -> Adapter:
     raise ValueError(f"unknown adapter: {name}")
 
 
-__all__ = ["Adapter", "RawHistoryAdapter", "get_adapter"]
+__all__ = ["Adapter", "NoMemoryAdapter", "RawHistoryAdapter", "get_adapter"]

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Added render-time field contracts (`apply_field_contracts()` in
+  `harness/schema.py`) for `E2-P2` (`earlier_failure`), `E3-P1`, and `E3-P2`
+  without mutating the published corpus.
+- Added `no_memory` lower-bound control baseline (`adapters/no_memory.py`).
+- Hardened `OpenAICompatibleProvider` with reasoning-block/code-fence stripping
+  (`parse_json_object_response()`), `response_format: {"type": "json_object"}`
+  with HTTP `400`/`422` fallback, and HTTP `429`/`5xx` retries respecting
+  `Retry-After`.
+- Added `ServiceMeteringProxy` with Identity Firewall (`harness/proxy.py` and
+  `memroi-proxy` CLI) and wired `memory_proxy` into `harness/runner.py`
+  (`cost_scope: "agent+memory"`, `memory_cost_status: "proxy_metered"`,
+  `metering_point: "provider_boundary+service_proxy"`).
+- Added OpenRouter key-usage billing reconciliation (`harness/billing.py`).
+- Added `zep` HTTP adapter (`adapters/zep.py`) supporting Zep CE `v1` and `v2`
+  plus deterministic offline fallback (`MEMROI_ZEP_MOCK=1`).
+- Added `memroi` and `memroi-proxy` console script entrypoints in
+  `pyproject.toml` and restored `.github/workflows/ci.yml`.
+
 ## 0.2.0 — 2026-12-06
 
 Adapter preview release. No live service, key, image pull or network was used.

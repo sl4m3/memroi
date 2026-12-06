@@ -32,6 +32,7 @@ FORBIDDEN = ["core_" + "ipc", "LocalProduct" + "Harness", "ledgermind" + "_"]
 
 class _Capture(BaseHTTPRequestHandler):
     received: list[dict] = []
+    activity_sequence: list[dict] = []
 
     def _reply(self, body: dict) -> None:
         encoded = json.dumps(body).encode("utf-8")
@@ -67,6 +68,14 @@ class _Capture(BaseHTTPRequestHandler):
         type(self).received.append(
             {"method": "GET", "path": self.path, "headers": dict(self.headers)}
         )
+        if self.path == "/runtime/activity":
+            seq = type(self).activity_sequence
+            body = seq.pop(0) if len(seq) > 1 else (seq[0] if seq else {"quiescent": True})
+            self._reply(body)
+            return
+        if self.path == "/health/details":
+            self._reply({"status": "ready", "full_ready": True})
+            return
         self._reply({"status": "ok", "live": True})
 
     def log_message(self, *args):
@@ -76,6 +85,7 @@ class _Capture(BaseHTTPRequestHandler):
 class LedgerMindPayloadTest(unittest.TestCase):
     def setUp(self):
         _Capture.received = []
+        _Capture.activity_sequence = []
         self.server = HTTPServer(("127.0.0.1", 0), _Capture)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -114,24 +124,31 @@ class LedgerMindPayloadTest(unittest.TestCase):
                     {"role": "tool", "content": "beta"},
                 ]
             )
-            self.assertEqual(
-                len([e for e in _Capture.received if e["path"] == "/rounds"]), 2
-            )
-            for index, entry in enumerate(
-                [e for e in _Capture.received if e["path"] == "/rounds"], start=1
-            ):
-                headers = {
-                    key.lower(): value for key, value in entry["headers"].items()
-                }
-                self.assertEqual(headers["authorization"], "Bearer local-token")
-                payload = entry["payload"]
-                self.assertEqual(payload["schema_version"], 2)
-                self.assertEqual(payload["memory_space_id"], old_space)
-                self.assertEqual(payload["round"], index)
-                self.assertEqual(payload["source"], "memroi")
-                self.assertTrue(payload["idempotency_key"].startswith("sha256:"))
-                self.assertTrue(payload["payload_digest"].startswith("sha256:"))
-                self.assertNotEqual(payload["idempotency_key"], old_key)
+            round_reqs = [e for e in _Capture.received if e["path"] == "/rounds"]
+            self.assertEqual(len(round_reqs), 1)
+            entry = round_reqs[0]
+            headers = {key.lower(): value for key, value in entry["headers"].items()}
+            self.assertEqual(headers["authorization"], "Bearer local-token")
+            payload = entry["payload"]
+            self.assertEqual(payload["schema_version"], 2)
+            self.assertEqual(payload["memory_space_id"], old_space)
+            self.assertTrue(payload["idempotency_key"].startswith("sha256:"))
+            self.assertEqual(payload["idempotency_key"], payload["payload_digest"])
+            self.assertNotEqual(payload["idempotency_key"], old_key)
+            self.assertEqual(payload["source"]["system"], "memroi")
+            self.assertEqual(payload["source"]["round_id"], "round-1")
+            self.assertEqual(len(payload["source"]["event_ids"]), 4)
+            ev0, ev1, ev2, ev3 = payload["round"]["events"]
+            self.assertEqual(ev0["kind"], "message")
+            self.assertEqual(ev0["role"], "user")
+            self.assertEqual(ev1["kind"], "tool_call")
+            self.assertEqual(ev2["kind"], "tool_result")
+            self.assertEqual(ev2["tool_call_id"], ev1["tool_call_id"])
+            self.assertEqual(ev2["status"], "success")
+            self.assertNotIn("role", ev2)
+            self.assertEqual(ev3["kind"], "message")
+            self.assertEqual(ev3["role"], "assistant")
+            self.assertTrue(ev3["final"])
 
             result = adapter.retrieve("current owner", top_k=8)
             search = _Capture.received[-1]
@@ -139,7 +156,7 @@ class LedgerMindPayloadTest(unittest.TestCase):
             self.assertEqual(
                 search["payload"],
                 {
-                    "schema_version": 2,
+                    "schema_version": 5,
                     "memory_space_id": old_space,
                     "query": "current owner",
                     "limit": 8,
@@ -149,7 +166,7 @@ class LedgerMindPayloadTest(unittest.TestCase):
             self.assertEqual(result, ["found memory"])
 
             usage = adapter.drain_usage()
-            self.assertEqual((usage.input_tokens, usage.output_tokens), (14, 2))
+            self.assertEqual((usage.input_tokens, usage.output_tokens), (7, 1))
             self.assertIsNone(adapter.drain_usage())
 
             self.assertTrue(adapter.healthcheck())
@@ -171,6 +188,35 @@ class LedgerMindPayloadTest(unittest.TestCase):
         source = ADAPTER_SOURCE.read_text(encoding="utf-8")
         for forbidden in FORBIDDEN:
             self.assertNotIn(forbidden, source)
+
+    def test_wait_ready_waits_for_runtime_activity_quiescent(self):
+        _Capture.activity_sequence = [
+            {
+                "quiescent": False,
+                "pending_writes": 1,
+                "leased_tasks": 0,
+                "local": {"pending_commands": 1, "delivering_commands": 0},
+                "core": {"operational_backlog": 0, "embedding_backlog": 0},
+            },
+            {
+                "quiescent": True,
+                "pending_writes": 0,
+                "leased_tasks": 0,
+                "local": {"pending_commands": 0, "delivering_commands": 0},
+                "core": {"operational_backlog": 0, "embedding_backlog": 0},
+            },
+        ]
+        with patch.dict(os.environ, {}, clear=True):
+            adapter = LedgerMindAdapter(
+                base_url=self.base_url,
+                api_token="tok",
+                mode="live",
+                wait_ready=True,
+            )
+            adapter.ingest([{"role": "user", "content": "remember alpha"}])
+        get_paths = [entry["path"] for entry in _Capture.received if entry["method"] == "GET"]
+        self.assertGreaterEqual(get_paths.count("/runtime/activity"), 2)
+        self.assertIn("/health/details", get_paths)
 
 
 class LedgerMindFallbackTest(unittest.TestCase):

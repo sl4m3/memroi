@@ -17,7 +17,11 @@ Chronological plan per scenario (see `harness.schema.public_replay`):
 Gold (`expected`, `forbidden`, evidence source ids, action review) stays in
 the scorer. The retrieval limit `top_k=8` (memory adapters only), timeout and
 retry policy are fixed by `harness/config.py`; the raw-history baseline sees
-the full history and ignores `top_k`.
+the full history and ignores `top_k`. For frozen probes whose field names do
+not specify their exact format (`E2-P2` with `earlier_failure`, `E3-P1`, and
+`E3-P2`), `apply_field_contracts()` in `harness/schema.py` attaches explicit
+render-time field definitions into `agent_view` inside `public_replay()` without
+mutating the published corpus or changing its SHA-256.
 
 ## Scoring
 
@@ -76,14 +80,28 @@ covers agent-side `input`, `cached`, `uncached`, `output` and `reasoning`
 tokens. Failed but billed calls are included; v0.1 uses one attempt
 (`max_attempts=1`), so retry accounting is not exercised.
 
-Memory formation and retrieval are not metered through the provider boundary.
-If an adapter exposes `drain_usage()` and actually returns explicit token
-usage, the harness accumulates it, sets `cost_scope: "agent+memory"` and
-`memory_cost_status: "adapter_reported"`, and computes `memory_cost_usd` with
-the pinned table. Without a report the status is `unmetered` and
-`memory_cost_usd` is `null`; for `raw_history` it is `not_applicable` and
-`0.0`. Failed but billed calls count in usage. An adapter never supplies USD
-as a primary field; a vendor figure would be diagnostic only.
+Memory formation and retrieval are not metered through the agent provider
+boundary alone. Two complementary paths capture memory-side token usage:
+
+1. **Adapter-reported (`drain_usage()`)** — if an adapter exposes
+   `drain_usage()` and returns explicit token usage, the harness accumulates it,
+   sets `cost_scope: "agent+memory"` and `memory_cost_status:
+   "adapter_reported"`, and computes `memory_cost_usd` with the pinned table.
+2. **Service-side proxy (`ServiceMeteringProxy`)** — `harness/proxy.py`
+   (`memroi-proxy`) runs a loopback HTTP proxy and Identity Firewall for
+   external memory services' `/chat/completions` and `/embeddings` traffic,
+   pinning model/dimension/route identity and capturing token usage at the
+   upstream boundary. When `run(..., memory_proxy=proxy)` drains proxy usage,
+   the harness sets `cost_scope: "agent+memory"`, `memory_cost_status:
+   "proxy_metered"`, and `metering_point: "provider_boundary+service_proxy"`.
+
+Without reported or proxy-metered usage, the status is `unmetered` and
+`memory_cost_usd` is `null`; for the control baselines (`raw_history` and the
+lower-bound `no_memory`) it is `not_applicable` and `0.0`. Failed but billed
+calls count in usage. An adapter never supplies USD as a primary field; a
+vendor figure would be diagnostic only. Optional OpenRouter key-usage
+reconciliation (`harness/billing.py`) can also capture cumulative key-level
+spend deltas across a run.
 
 `total_usd` is always the agent-side cost and is never silently mixed with
 memory cost. All v0.2 preview bundles are offline self-tests with no reported

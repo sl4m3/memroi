@@ -1,0 +1,623 @@
+"""Scientific station runner for MemROI experiments.
+
+Drives declarative ``ExperimentSpec`` runs with round-granularity ingestion,
+multi-step ``action_loop`` (or ``single_shot``) agent evaluation, optional
+service-side ``ServiceMeteringProxy`` + Identity Firewall, three-layer cost
+accounting, latency percentiles, and structured 5-file scientific bundles.
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from adapters import get_adapter
+
+from .agent import ActionLoopAgent, AgentProbeResult, run_single_shot_probe
+from .billing import capture_key_usage, openrouter_keys, reconcile_key_usage
+from .config import Config
+from .cost import Usage
+from .evaluator import evaluate_answer
+from .guards import AttemptGuard, BudgetGuard, JsonlLedger
+from .providers import MockProvider, OpenAICompatibleProvider
+from .proxy import ServiceMeteringProxy, UpstreamConfig
+from .runner import normalize_provider_answer
+from .schema import lifecycle_rounds, load_corpus, public_replay
+from .spec import ArmSpec, ExperimentSpec
+
+
+def _money(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.00000001")))
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(
+        len(ordered) - 1,
+        max(0, int(round((pct / 100.0) * (len(ordered) - 1)))),
+    )
+    return round(ordered[idx], 2)
+
+
+def _checkpoint_label(probe_id: str) -> str:
+    if "-" in probe_id:
+        suffix = probe_id.rsplit("-", 1)[-1]
+        if suffix.startswith("P") and suffix[1:].isdigit():
+            return suffix
+    return "P1"
+
+
+def _build_agent_provider(
+    spec: ExperimentSpec, answer_key: dict[str, dict[str, str]]
+) -> Any:
+    profile = spec.agent_llm
+    if profile.provider == "mock":
+        return MockProvider(answer_key)
+    api_key = os.environ.get(profile.api_key_env) if profile.api_key_env else None
+    return OpenAICompatibleProvider(
+        base_url=str(profile.base_url),
+        model=str(profile.model),
+        api_key=api_key,
+        timeout_s=profile.timeout_s,
+        use_response_format=profile.structured_output_mode != "prompt_only",
+        reasoning_effort=profile.reasoning_effort,
+        temperature=profile.temperature,
+        route=profile.route,
+        allow_fallbacks=profile.allow_fallbacks,
+    )
+
+
+def _build_proxy_for_arm(
+    spec: ExperimentSpec, arm: ArmSpec, calls_ledger: Path
+) -> ServiceMeteringProxy | None:
+    if not arm.use_proxy:
+        return None
+    mem_llm = spec.memory_llm
+    if mem_llm.provider == "mock" or not mem_llm.base_url:
+        return None
+    chat_key = os.environ.get(mem_llm.api_key_env) if mem_llm.api_key_env else None
+    chat_upstream = UpstreamConfig(
+        base_url=mem_llm.base_url,
+        api_key=chat_key,
+        model=mem_llm.model,
+        provider_route=mem_llm.route,
+        reasoning_effort=mem_llm.reasoning_effort,
+        timeout_s=mem_llm.timeout_s,
+    )
+    emb = spec.embedding
+    embedding_upstream: UpstreamConfig | None = None
+    if emb.base_url:
+        emb_key = os.environ.get(emb.api_key_env) if emb.api_key_env else chat_key
+        embedding_upstream = UpstreamConfig(
+            base_url=emb.base_url,
+            api_key=emb_key,
+            model=emb.model,
+            dimensions=emb.dimensions,
+            model_aliases=emb.model_aliases,
+        )
+    return ServiceMeteringProxy(
+        chat_upstream=chat_upstream,
+        embedding_upstream=embedding_upstream,
+        port=arm.proxy_port,
+        ledger_path=calls_ledger,
+        operation_prefix=f"{arm.adapter}_memory",
+    )
+
+
+def _arm_env_overrides(arm: ArmSpec) -> dict[str, str]:
+    upper = arm.adapter.upper()
+    overrides: dict[str, str] = {}
+    if arm.mode:
+        overrides[f"MEMROI_{upper}_MODE"] = arm.mode
+        if arm.adapter == "mem0" and arm.mode in {"mock", "fallback"}:
+            overrides["MEMROI_MEM0_MOCK"] = "1"
+    if arm.base_url:
+        overrides[f"MEMROI_{upper}_BASE_URL"] = arm.base_url
+    if arm.api_key_env and os.environ.get(arm.api_key_env):
+        overrides[f"MEMROI_{upper}_API_KEY"] = os.environ[arm.api_key_env]
+    return overrides
+
+
+def _drain_adapter_usage(adapter: Any, total: Usage) -> tuple[Usage, bool]:
+    drain = getattr(adapter, "drain_usage", None)
+    if not callable(drain):
+        return total, False
+    chunk = drain()
+    if chunk is None:
+        return total, False
+    if not isinstance(chunk, Usage):
+        raise TypeError("drain_usage() must return Usage or None")
+    return total.add(chunk), True
+
+
+def _drain_proxy_usage(proxy: ServiceMeteringProxy | None, total: Usage) -> tuple[Usage, bool]:
+    if proxy is None:
+        return total, False
+    chunk = proxy.drain_usage()
+    if chunk is None:
+        return total, False
+    return total.add(chunk), True
+
+
+def _run_single_arm(
+    spec: ExperimentSpec,
+    arm: ArmSpec,
+    corpus: dict[str, Any],
+    rubric_by_id: dict[str, dict[str, Any]],
+    gold_by_id: dict[str, dict[str, Any]],
+    answer_key: dict[str, dict[str, str]],
+    arm_dir: Path,
+) -> dict[str, Any]:
+    arm_dir.mkdir(parents=True, exist_ok=True)
+    calls_path = arm_dir / "calls.jsonl"
+    calls_path.write_text("", encoding="utf-8")
+
+    saved_env = dict(os.environ)
+    os.environ.update(_arm_env_overrides(arm))
+    proxy: ServiceMeteringProxy | None = None
+    provider = _build_agent_provider(spec, answer_key)
+    cfg = Config.from_env()
+    adapter = get_adapter(arm.adapter, cfg)
+    ledger = JsonlLedger(None)
+    attempts = AttemptGuard(spec.execution.max_attempts, ledger)
+    budget = BudgetGuard(spec.execution.budget_cap_usd, ledger)
+
+    key_profiles: list[tuple[str, str, str]] = []
+    for role, profile in (("agent", spec.agent_llm), ("memory", spec.memory_llm)):
+        if profile.api_key_env and os.environ.get(profile.api_key_env):
+            if profile.provider == "openrouter" or (
+                profile.base_url and "openrouter.ai" in profile.base_url
+            ):
+                key_profiles.append((role, "openrouter", os.environ[profile.api_key_env]))
+    keys = openrouter_keys(*key_profiles)
+    billing_before = capture_key_usage(keys) if keys else None
+
+    probe_records: list[dict[str, Any]] = []
+    call_records: list[dict[str, Any]] = []
+    ingest_latencies: list[float] = []
+    retrieve_latencies: list[float] = []
+    answer_latencies: list[float] = []
+
+    agent_usage = Usage()
+    adapter_memory_usage = Usage()
+    adapter_reported = False
+    proxy_reported = False
+    actual_agent_cost: float | None = None
+    baseline_tokens = 0
+
+    scenario_filter = set(spec.scenario_filter)
+    probe_filter = set(spec.probe_filter)
+
+    action_agent = ActionLoopAgent(
+        injection_token_cap=spec.execution.injection_token_cap,
+        max_action_steps=spec.execution.max_action_steps,
+        max_protocol_repairs=spec.execution.max_protocol_repairs,
+        max_tokens=spec.agent_llm.max_tokens,
+    )
+
+    try:
+        proxy = _build_proxy_for_arm(spec, arm, calls_path)
+        if proxy is not None:
+            proxy_url = proxy.start()
+            os.environ["MEMROI_ACTIVE_PROXY_URL"] = proxy_url
+
+        for case in corpus["scenarios"]:
+            if scenario_filter and case["id"] not in scenario_filter:
+                continue
+            plan = public_replay({"stages": case["stages"]})
+            if probe_filter:
+                matching = [
+                    step["probe_id"]
+                    for step in plan
+                    if step["kind"] != "ingest" and step["probe_id"] in probe_filter
+                ]
+                if not matching:
+                    continue
+
+            adapter.reset()
+            history_contents: list[str] = []
+
+            for step in plan:
+                if step["kind"] == "ingest":
+                    batches = (
+                        lifecycle_rounds(step["events"])
+                        if spec.execution.ingest_granularity == "round"
+                        else [[event] for event in step["events"]]
+                    )
+                    for batch in batches:
+                        t0 = time.monotonic()
+                        adapter.ingest(batch)
+                        ingest_latencies.append((time.monotonic() - t0) * 1000.0)
+                        adapter_memory_usage, rep = _drain_adapter_usage(
+                            adapter, adapter_memory_usage
+                        )
+                        adapter_reported = adapter_reported or rep
+                        _, prep = _drain_proxy_usage(proxy, Usage())
+                        proxy_reported = proxy_reported or prep
+                    for event in step["events"]:
+                        history_contents.append(str(event.get("content", "")))
+                    continue
+
+                pid = step["probe_id"]
+                if probe_filter and pid not in probe_filter:
+                    continue
+                attempts.start(pid)
+                view = step["agent_view"]
+                goal = str(view["goal"])
+                fields = step["fields"]
+                baseline_tokens += (
+                    len(goal) // 4
+                    + sum(len(content) for content in history_contents) // 4
+                )
+
+                t0 = time.monotonic()
+                context = adapter.retrieve(goal, top_k=spec.execution.top_k)
+                retrieve_latencies.append((time.monotonic() - t0) * 1000.0)
+                adapter_memory_usage, rep = _drain_adapter_usage(
+                    adapter, adapter_memory_usage
+                )
+                adapter_reported = adapter_reported or rep
+                _, prep = _drain_proxy_usage(proxy, Usage())
+                proxy_reported = proxy_reported or prep
+
+                if spec.execution.agent_mode == "action_loop":
+                    probe_res: AgentProbeResult = action_agent.run_probe(
+                        provider=provider,
+                        probe_id=pid,
+                        goal=goal,
+                        context=context,
+                        fields=fields,
+                        agent_view=view,
+                    )
+                else:
+                    probe_res = run_single_shot_probe(
+                        provider=provider,
+                        probe_id=pid,
+                        goal=goal,
+                        context=context,
+                        fields=fields,
+                        agent_view=view,
+                        injection_token_cap=spec.execution.injection_token_cap,
+                    )
+
+                answer_latencies.append(probe_res.latency_ms)
+                agent_usage = agent_usage.add(probe_res.usage)
+                if probe_res.provider_cost_usd is not None:
+                    actual_agent_cost = (
+                        (actual_agent_cost or 0.0) + probe_res.provider_cost_usd
+                    )
+                call_records.extend(probe_res.calls)
+
+                normalized = normalize_provider_answer(probe_res.answer, fields, view)
+                verdict = evaluate_answer(
+                    gold_by_id[pid], normalized, rubric_probe=rubric_by_id[pid]
+                )
+
+                agent_usd_so_far = spec.agent_llm.pricing.cost_usd(agent_usage)
+                mem_llm_so_far = (
+                    spec.memory_llm.pricing.cost_usd(proxy.chat_usage)
+                    if proxy is not None
+                    else Decimal(0)
+                )
+                emb_so_far = (
+                    spec.embedding.pricing.cost_usd(
+                        proxy.embedding_usage, is_embedding=True
+                    )
+                    if proxy is not None
+                    else Decimal(0)
+                )
+                projected = agent_usd_so_far + mem_llm_so_far + emb_so_far
+                budget.check(projected)
+
+                probe_records.append(
+                    {
+                        "probe_id": pid,
+                        "scenario_id": case["id"],
+                        "group": case["group"],
+                        "checkpoint": _checkpoint_label(pid),
+                        "context_items": probe_res.context_items,
+                        "injection_tokens": probe_res.injection_tokens,
+                        "rendered_prompt_sha256": probe_res.rendered_prompt_sha256,
+                        "steps": probe_res.steps,
+                        "protocol_repairs": probe_res.protocol_repairs,
+                        "answer": normalized,
+                        "verdict": verdict,
+                        "usage": probe_res.usage.as_dict(),
+                        "latency_ms": probe_res.latency_ms,
+                    }
+                )
+    finally:
+        proxy_chat_usage = proxy.chat_usage if proxy is not None else Usage()
+        proxy_embedding_usage = proxy.embedding_usage if proxy is not None else Usage()
+        proxy_provider_cost = proxy.provider_cost_usd if proxy is not None else None
+        if proxy is not None:
+            proxy.stop()
+        adapter.close()
+        provider.close()
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+    billing_summary: dict[str, Any]
+    if billing_before is not None and keys:
+        billing_after = capture_key_usage(keys)
+        billing_summary = reconcile_key_usage(billing_before, billing_after)
+    else:
+        billing_summary = {"status": "not_applicable"}
+
+    # Combine metrics across probes
+    probes_passed = sum(1 for r in probe_records if r["verdict"]["success"])
+    probes_total = len(probe_records)
+    fields_total = 0
+    fields_correct = 0
+    stale_forbidden = 0
+    incorrect_fields = 0
+    invalid_answers = 0
+    total_repairs = 0
+
+    by_family: dict[str, dict[str, int]] = {}
+    by_checkpoint: dict[str, dict[str, int]] = {}
+
+    for rec in probe_records:
+        pid = rec["probe_id"]
+        n_fields = len(gold_by_id[pid]["expected"])
+        fields_total += n_fields
+        verdict = rec["verdict"]
+        total_repairs += rec["protocol_repairs"]
+
+        if verdict.get("status") != "completed":
+            invalid_answers += 1
+            n_correct = 0
+        else:
+            bad_set = set(verdict.get("incorrect_fields", [])) | set(
+                verdict.get("forbidden_current_fields", [])
+            )
+            n_correct = max(0, n_fields - len(bad_set))
+            incorrect_fields += len(verdict.get("incorrect_fields", []))
+            stale_forbidden += len(verdict.get("forbidden_current_fields", []))
+        fields_correct += n_correct
+
+        for bucket_map, key in (
+            (by_family, rec["group"]),
+            (by_checkpoint, rec["checkpoint"]),
+        ):
+            bucket = bucket_map.setdefault(
+                key,
+                {"passed": 0, "total": 0, "fields_correct": 0, "fields_total": 0},
+            )
+            bucket["total"] += 1
+            if verdict["success"]:
+                bucket["passed"] += 1
+            bucket["fields_correct"] += n_correct
+            bucket["fields_total"] += n_fields
+
+    is_baseline = arm.adapter in {"raw_history", "no_memory"}
+    if is_baseline:
+        cost_scope = "agent_only"
+        memory_cost_status = "not_applicable"
+        mem_llm_usage_out: dict[str, int] | None = None
+        emb_usage_out: dict[str, int] | None = None
+        mem_llm_for_cost = Usage()
+        emb_for_cost = Usage()
+    elif proxy_reported:
+        cost_scope = "agent+memory"
+        memory_cost_status = "proxy_metered"
+        mem_llm_usage_out = proxy_chat_usage.as_dict()
+        emb_usage_out = proxy_embedding_usage.as_dict()
+        mem_llm_for_cost = proxy_chat_usage
+        emb_for_cost = proxy_embedding_usage
+    elif adapter_reported:
+        cost_scope = "agent+memory"
+        memory_cost_status = "adapter_reported"
+        mem_llm_usage_out = adapter_memory_usage.as_dict()
+        emb_usage_out = None
+        mem_llm_for_cost = adapter_memory_usage
+        emb_for_cost = Usage()
+    else:
+        cost_scope = "agent_only"
+        memory_cost_status = "unmetered"
+        mem_llm_usage_out = None
+        emb_usage_out = None
+        mem_llm_for_cost = Usage()
+        emb_for_cost = Usage()
+
+    # Three-layer cost accounting
+    model_agent_usd = spec.agent_llm.pricing.cost_usd(agent_usage)
+    model_mem_usd = (
+        spec.memory_llm.pricing.cost_usd(mem_llm_for_cost)
+        if not is_baseline and (proxy_reported or adapter_reported)
+        else Decimal(0)
+    )
+    model_emb_usd = (
+        spec.embedding.pricing.cost_usd(emb_for_cost, is_embedding=True)
+        if not is_baseline and proxy_reported
+        else Decimal(0)
+    )
+    model_total_usd = model_agent_usd + model_mem_usd + model_emb_usd
+
+    ref_agent_usd = spec.reference_pricing.cost_usd(agent_usage)
+    ref_mem_usd = (
+        spec.reference_pricing.cost_usd(mem_llm_for_cost)
+        if not is_baseline and (proxy_reported or adapter_reported)
+        else Decimal(0)
+    )
+    ref_emb_usd = (
+        spec.reference_pricing.cost_usd(emb_for_cost, is_embedding=True)
+        if not is_baseline and proxy_reported
+        else Decimal(0)
+    )
+    ref_total_usd = ref_agent_usd + ref_mem_usd + ref_emb_usd
+
+    actual_total: float | None = None
+    if actual_agent_cost is not None or proxy_provider_cost is not None:
+        actual_total = round(
+            (actual_agent_cost or 0.0) + (proxy_provider_cost or 0.0), 10
+        )
+
+    adapter_mode = getattr(adapter, "mode", "live")
+    adapter_version = arm.version or getattr(adapter, "version", None)
+    deviations = list(getattr(adapter, "deviations", None) or [])
+    limits = dict(getattr(adapter, "limits", None) or {})
+    parity_status = (
+        "non-parity" if adapter_mode in {"fallback", "mock"} or deviations else "parity"
+    )
+    metering_point = (
+        "provider_boundary+service_proxy" if proxy_reported else "provider_boundary"
+    )
+
+    manifest = {
+        "schema_version": 3,
+        "protocol": "memroi-0.3",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "self_test": spec.agent_llm.provider == "mock",
+        "spec": spec.to_dict(),
+        "spec_sha256": spec.sha256(),
+        "corpus_sha256": hashlib.sha256(
+            spec.corpus_path.read_bytes()
+        ).hexdigest(),
+        "rubric_sha256": hashlib.sha256(
+            spec.rubric_path.read_bytes()
+        ).hexdigest(),
+        "arm": {
+            "adapter": arm.adapter,
+            "adapter_version": adapter_version,
+            "adapter_mode": adapter_mode,
+            "deviations": deviations,
+            "limits": limits,
+            "parity_status": parity_status,
+            "metering_point": metering_point,
+            "notes": arm.notes,
+        },
+    }
+
+    metrics = {
+        "adapter": arm.adapter,
+        "probes_passed": probes_passed,
+        "probes_total": probes_total,
+        "fields_correct": fields_correct,
+        "fields_total": fields_total,
+        "by_family": by_family,
+        "by_checkpoint": by_checkpoint,
+        "error_taxonomy": {
+            "stale_forbidden_fields": stale_forbidden,
+            "incorrect_fields": incorrect_fields,
+            "invalid_answers": invalid_answers,
+            "protocol_repairs": total_repairs,
+        },
+        "tokens": {
+            "agent": agent_usage.as_dict(),
+            "memory_llm": mem_llm_usage_out,
+            "embedding": emb_usage_out,
+            "cache_hit_rate": (
+                round(agent_usage.cached_input_tokens / agent_usage.input_tokens, 6)
+                if agent_usage.input_tokens
+                else 0.0
+            ),
+        },
+        "costs": {
+            "cost_scope": cost_scope,
+            "memory_cost_status": memory_cost_status,
+            "actual_provider_usd": actual_total,
+            "model_priced_usd": {
+                "agent": _money(model_agent_usd),
+                "memory_llm": _money(model_mem_usd),
+                "embedding": _money(model_emb_usd),
+                "total": _money(model_total_usd),
+            },
+            "reference_usd": {
+                "agent": _money(ref_agent_usd),
+                "memory_llm": _money(ref_mem_usd),
+                "embedding": _money(ref_emb_usd),
+                "total": _money(ref_total_usd),
+            },
+            "cost_per_correct_probe": (
+                _money(model_total_usd / Decimal(probes_passed))
+                if probes_passed
+                else None
+            ),
+            "cost_per_correct_field": (
+                _money(model_total_usd / Decimal(fields_correct))
+                if fields_correct
+                else None
+            ),
+            "baseline_input_tokens": baseline_tokens,
+            "token_amplification_vs_raw_history": (
+                round(agent_usage.input_tokens / baseline_tokens, 6)
+                if baseline_tokens
+                else 0.0
+            ),
+        },
+        "latency_ms": {
+            "ingest_total": round(sum(ingest_latencies), 2),
+            "ingest_p50": _percentile(ingest_latencies, 50.0),
+            "ingest_p95": _percentile(ingest_latencies, 95.0),
+            "retrieve_p50": _percentile(retrieve_latencies, 50.0),
+            "retrieve_p95": _percentile(retrieve_latencies, 95.0),
+            "answer_p50": _percentile(answer_latencies, 50.0),
+            "answer_p95": _percentile(answer_latencies, 95.0),
+        },
+    }
+
+    (arm_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (arm_dir / "metrics.json").write_text(
+        json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (arm_dir / "probes.jsonl").write_text(
+        "".join(
+            json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n"
+            for rec in probe_records
+        ),
+        encoding="utf-8",
+    )
+    if call_records:
+        with calls_path.open("a", encoding="utf-8") as handle:
+            for item in call_records:
+                handle.write(
+                    json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n"
+                )
+    (arm_dir / "billing.json").write_text(
+        json.dumps(billing_summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return metrics
+
+
+def run_experiment(spec: ExperimentSpec, output_dir: Path) -> dict[str, Any]:
+    """Execute every arm in ``spec`` and write scientific bundles to ``output_dir``."""
+    corpus = load_corpus(spec.corpus_path)
+    rubric = json.loads(spec.rubric_path.read_text(encoding="utf-8"))
+    rubric_by_id = {probe["id"]: probe for probe in rubric["probes"]}
+    gold_by_id: dict[str, dict[str, Any]] = {}
+    for case in corpus["scenarios"]:
+        for stage in case["stages"]:
+            for probe in stage.get("probes", []):
+                gold_by_id[probe["id"]] = probe
+    if set(gold_by_id) != set(rubric_by_id):
+        raise ValueError("rubric probe ids differ from corpus probe ids")
+    answer_key = {pid: dict(probe["expected"]) for pid, probe in rubric_by_id.items()}
+
+    exp_dir = output_dir / spec.name
+    arm_metrics: list[dict[str, Any]] = []
+    for arm in spec.arms:
+        metrics = _run_single_arm(
+            spec,
+            arm,
+            corpus,
+            rubric_by_id,
+            gold_by_id,
+            answer_key,
+            exp_dir / arm.adapter,
+        )
+        arm_metrics.append(metrics)
+
+    return {"experiment": spec.name, "output_dir": str(exp_dir), "arms": arm_metrics}
