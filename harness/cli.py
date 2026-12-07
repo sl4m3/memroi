@@ -494,6 +494,93 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _scaffold_template(adapter_name: str, class_name: str) -> str:
+    return f'''"""Custom MemROI adapter template for {adapter_name}."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+
+class {class_name}:
+    """Custom memory adapter implementing the MemROI Adapter protocol."""
+
+    name = "{adapter_name}"
+    version = "0.1.0"
+    license = "Apache-2.0"
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        mode: str | None = None,
+        timeout_s: float = 30.0,
+    ) -> None:
+        self.base_url = (base_url or "http://127.0.0.1:8000").rstrip("/")
+        self.api_key = api_key
+        self.mode = "live" if (mode or "fallback") == "live" else "fallback"
+        self.timeout_s = float(timeout_s)
+        self._store: dict[str, list[str]] = {{}}
+        self.namespace = ""
+        self.reset()
+
+    @property
+    def deviations(self) -> list[str]:
+        return ["fallback_retrieval"] if self.mode != "live" else []
+
+    @property
+    def limits(self) -> dict[str, Any]:
+        return {{"top_k": 8}}
+
+    def reset(self) -> None:
+        self.namespace = f"{adapter_name}-{{uuid.uuid4().hex[:12]}}"
+        self._store = {{}}
+
+    def ingest(self, events: list[dict[str, Any]]) -> None:
+        # TODO: replace fallback branch with HTTP call to your memory ingest endpoint.
+        self._store.setdefault(self.namespace, []).extend(
+            str(event.get("content", "")) for event in events
+        )
+
+    def retrieve(self, query: str, top_k: int = 8) -> list[str]:
+        # TODO: replace fallback branch with HTTP call to your memory retrieve endpoint.
+        stored = self._store.get(self.namespace, [])
+        terms = {{t for t in query.lower().split() if len(t) > 3}}
+        scored = [
+            (sum(t in item.lower() for t in terms), idx, item)
+            for idx, item in enumerate(stored)
+        ]
+        scored.sort(key=lambda row: (-row[0], row[1]))
+        return [item for _, _, item in scored[: max(0, top_k)]]
+
+    def healthcheck(self) -> bool:
+        return True
+
+    def drain_usage(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self._store.clear()
+'''
+
+
+def _cmd_scaffold_adapter(args: argparse.Namespace) -> int:
+    import re
+
+    raw_name = re.sub(r"[^A-Za-z0-9_]+", "_", args.name.strip()).strip("_").lower()
+    if not raw_name:
+        raise ValueError("adapter name must contain alphanumeric characters")
+    class_name = "".join(part.capitalize() for part in raw_name.split("_") if part) + "Adapter"
+    dest = Path(args.output) if args.output is not None else Path(f"{raw_name}_adapter.py")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(_scaffold_template(raw_name, class_name), encoding="utf-8")
+    print(f"Created custom adapter template: {dest}")
+    print(f'Use in ExperimentSpec arms as: "adapter": "{dest.resolve()}:{class_name}"')
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     import time
     import webbrowser
@@ -599,6 +686,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Additional bundle directories to preload in Results & Charts",
     )
     ui_p.add_argument("--open", action="store_true", help="Open browser automatically")
+
+    sc_p = sub.add_parser(
+        "scaffold-adapter",
+        help="Generate a standalone Python adapter template usable without forking MemROI",
+    )
+    sc_p.add_argument("name", help="Short identifier for your memory system (e.g. my_memory)")
+    sc_p.add_argument("--output", type=Path, default=None, help="Target Python file path")
     return parser
 
 
@@ -625,6 +719,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_compare(args)
     if args.command == "ui":
         return _cmd_ui(args)
+    if args.command == "scaffold-adapter":
+        return _cmd_scaffold_adapter(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -109,12 +110,26 @@ def _build_proxy_for_arm(
         embedding_upstream=embedding_upstream,
         port=arm.proxy_port,
         ledger_path=calls_ledger,
-        operation_prefix=f"{arm.adapter}_memory",
+        operation_prefix=f"{_safe_env_prefix(arm.adapter).lower()}_memory",
     )
 
 
+def _safe_env_prefix(adapter_name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", adapter_name).upper().strip("_") or "CUSTOM"
+
+
+def _safe_arm_dirname(adapter_name: str) -> str:
+    if ":" in adapter_name:
+        mod_part, _, cls_part = adapter_name.rpartition(":")
+        stem = Path(mod_part).stem if mod_part.endswith(".py") else mod_part.split(".")[-1]
+        raw = f"{stem}_{cls_part}"
+    else:
+        raw = adapter_name
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-") or "arm"
+
+
 def _arm_env_overrides(arm: ArmSpec) -> dict[str, str]:
-    upper = arm.adapter.upper()
+    upper = _safe_env_prefix(arm.adapter)
     overrides: dict[str, str] = {}
     if arm.mode:
         overrides[f"MEMROI_{upper}_MODE"] = arm.mode
@@ -166,7 +181,19 @@ def _run_single_arm(
     proxy: ServiceMeteringProxy | None = None
     provider = _build_agent_provider(spec, answer_key)
     cfg = Config.from_env()
-    adapter = get_adapter(arm.adapter, cfg)
+    adapter_opts = dict(arm.adapter_options)
+    if arm.base_url and "base_url" not in adapter_opts:
+        adapter_opts["base_url"] = arm.base_url
+    if arm.mode and "mode" not in adapter_opts:
+        adapter_opts["mode"] = arm.mode
+    if arm.api_key_env and os.environ.get(arm.api_key_env) and "api_key" not in adapter_opts:
+        adapter_opts["api_key"] = os.environ[arm.api_key_env]
+    adapter = get_adapter(arm.adapter, cfg, options=adapter_opts)
+    adapter_label = (
+        str(getattr(adapter, "name", "") or arm.adapter)
+        if ":" in arm.adapter
+        else arm.adapter
+    )
     ledger = JsonlLedger(None)
     attempts = AttemptGuard(spec.execution.max_attempts, ledger)
     budget = BudgetGuard(spec.execution.budget_cap_usd, ledger)
@@ -487,7 +514,7 @@ def _run_single_arm(
             spec.rubric_path.read_bytes()
         ).hexdigest(),
         "arm": {
-            "adapter": arm.adapter,
+            "adapter": adapter_label,
             "adapter_version": adapter_version,
             "adapter_mode": adapter_mode,
             "deviations": deviations,
@@ -499,7 +526,7 @@ def _run_single_arm(
     }
 
     metrics = {
-        "adapter": arm.adapter,
+        "adapter": adapter_label,
         "probes_passed": probes_passed,
         "probes_total": probes_total,
         "fields_correct": fields_correct,
@@ -616,7 +643,7 @@ def run_experiment(spec: ExperimentSpec, output_dir: Path) -> dict[str, Any]:
             rubric_by_id,
             gold_by_id,
             answer_key,
-            exp_dir / arm.adapter,
+            exp_dir / _safe_arm_dirname(arm.adapter),
         )
         arm_metrics.append(metrics)
 

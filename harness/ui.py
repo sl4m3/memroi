@@ -424,7 +424,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 </main>
 
 <script>
-const ADAPTERS = ["no_memory","raw_history","mem0","ledgermind","cognee","hindsight","reme","supermemory_local","claude_mem","zep"];
+const ADAPTERS = ["no_memory","raw_history","mem0","ledgermind","cognee","hindsight","reme","supermemory_local","claude_mem","zep","http_generic"];
 let presets = [];
 let currentSpec = null;
 let pollTimer = null;
@@ -576,8 +576,12 @@ function renderArmsTable(arms) {
   tbody.innerHTML = "";
   arms.forEach((arm, idx) => {
     const tr = document.createElement("tr");
+    if (arm.adapter_options && Object.keys(arm.adapter_options).length) {
+      tr.dataset.options = JSON.stringify(arm.adapter_options);
+    }
     const sel = document.createElement("select");
-    ADAPTERS.forEach(a => {
+    const adapterChoices = ADAPTERS.includes(arm.adapter) ? ADAPTERS : [...ADAPTERS, arm.adapter];
+    adapterChoices.forEach(a => {
       const opt = el("option", { value: a }, a);
       if (arm.adapter === a) opt.selected = true;
       sel.appendChild(opt);
@@ -619,7 +623,7 @@ function readArmsTable() {
   const rows = [];
   document.querySelectorAll("#arms-tbody tr").forEach(tr => {
     const tds = tr.querySelectorAll("td");
-    rows.push({
+    const row = {
       adapter: tds[0].querySelector("select").value,
       mode: tds[1].querySelector("select").value,
       base_url: tds[2].querySelector("input").value.trim() || null,
@@ -627,7 +631,13 @@ function readArmsTable() {
       use_proxy: tds[4].querySelector("input").checked,
       proxy_port: parseInt(tds[5].querySelector("input").value || "0", 10),
       notes: tds[6].querySelector("input").value.trim(),
-    });
+    };
+    if (tr.dataset.options) {
+      try {
+        row.adapter_options = JSON.parse(tr.dataset.options);
+      } catch (_) {}
+    }
+    rows.push(row);
   });
   return rows;
 }

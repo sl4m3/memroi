@@ -306,12 +306,16 @@ class ArmSpec:
     use_proxy: bool = False
     proxy_port: int = 0
     notes: str = ""
+    adapter_options: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "ArmSpec":
         adapter = str(raw.get("adapter", "")).strip()
         if not adapter:
             raise ValueError("arm adapter name is required")
+        opts_raw = raw.get("adapter_options")
+        if opts_raw is not None and not isinstance(opts_raw, Mapping):
+            raise ValueError("arm adapter_options must be a JSON object")
         return cls(
             adapter=adapter,
             version=str(raw["version"]) if raw.get("version") else None,
@@ -321,10 +325,11 @@ class ArmSpec:
             use_proxy=bool(raw.get("use_proxy", False)),
             proxy_port=int(raw.get("proxy_port", 0)),
             notes=str(raw.get("notes", "")),
+            adapter_options=dict(opts_raw) if opts_raw else {},
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "adapter": self.adapter,
             "version": self.version,
             "mode": self.mode,
@@ -334,6 +339,9 @@ class ArmSpec:
             "proxy_port": self.proxy_port,
             "notes": self.notes,
         }
+        if self.adapter_options:
+            out["adapter_options"] = dict(self.adapter_options)
+        return out
 
 
 @dataclass(frozen=True)
