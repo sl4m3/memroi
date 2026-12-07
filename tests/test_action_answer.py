@@ -64,16 +64,18 @@ class PublicReplayTest(unittest.TestCase):
             set(e3_p1["field_definitions"]),
             {"buffer", "location", "height_px", "bottom_px"},
         )
-        self.assertIn("::after", e3_p1["actions"]["record_buffer"]["description"])
-        self.assertIn("without the `px` unit", e3_p1["actions"]["record_height_px"]["description"])
+        self.assertNotIn("::after", e3_p1["actions"]["record_buffer"]["description"])
+        self.assertNotIn("bottom only", e3_p1["actions"]["record_location"]["description"])
+        self.assertIn("without the px unit", e3_p1["actions"]["record_height_px"]["description"])
 
         e3_p2 = self._step("E3-P2")["agent_view"]
         self.assertEqual(
             set(e3_p2["field_definitions"]),
             {"buffer", "raf", "debounce", "title"},
         )
-        self.assertIn("`present` or `absent`", e3_p2["actions"]["record_raf"]["description"])
-        self.assertIn("`static` or `dynamic`", e3_p2["actions"]["record_title"]["description"])
+        self.assertNotIn("rollback", e3_p2["actions"]["record_buffer"]["description"])
+        self.assertIn("present or absent", e3_p2["actions"]["record_raf"]["description"])
+        self.assertIn("static or dynamic", e3_p2["actions"]["record_title"]["description"])
 
     def test_public_replay_does_not_mutate_corpus(self):
         before = json.dumps(self.corpus, sort_keys=True)

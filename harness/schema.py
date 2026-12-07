@@ -38,24 +38,24 @@ TASK_FIELD_CONTRACTS: dict[str, dict[str, str]] = {
 PROBE_FIELD_CONTRACTS: dict[str, dict[str, str]] = {
     "E3-P1": {
         "buffer": (
-            "Mechanism used for the hover zone: the `::after` pseudo-element or a "
-            "wrapper element. Not a pixel size and not a file name."
+            "CSS mechanism or element kind used for the hover zone "
+            "(not a pixel size and not a file name)."
         ),
         "location": (
-            "Where the hover buffer is attached: `bottom only`, `top only`, `left`, "
-            "`right` or `all sides`. Not the file where the CSS rule is defined."
+            "Which edge(s) or side(s) the hover buffer is attached to "
+            "(not a file name)."
         ),
-        "height_px": "Buffer height in pixels as digits only, without the `px` unit.",
+        "height_px": "Buffer height in pixels as a number only, without the px unit.",
         "bottom_px": (
-            "Vertical bottom offset in pixels as a signed number; keep the minus sign, "
-            "omit the `px` unit."
+            "Vertical bottom offset in pixels as a signed integer, "
+            "without the px unit."
         ),
     },
     "E3-P2": {
-        "buffer": "Whether a hover buffer exists in the latest rollback state: `present` or `absent`.",
-        "raf": "Whether requestAnimationFrame is used: `present` or `absent`.",
-        "debounce": "Whether debounce is used: `present` or `absent`.",
-        "title": "Whether the title is static or changes dynamically: `static` or `dynamic`.",
+        "buffer": "State of the hover buffer in the current UI: present or absent.",
+        "raf": "State of requestAnimationFrame in the current UI: present or absent.",
+        "debounce": "State of debounce in the current UI: present or absent.",
+        "title": "Behavior of the card title in the current UI: static or dynamic.",
     },
 }
 

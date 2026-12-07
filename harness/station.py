@@ -586,8 +586,11 @@ def _run_single_arm(
     scenario_filter = set(spec.scenario_filter)
     probe_filter = set(spec.probe_filter)
 
+    effective_token_cap = (
+        None if arm.adapter == "raw_history" else spec.execution.injection_token_cap
+    )
     action_agent = ActionLoopAgent(
-        injection_token_cap=spec.execution.injection_token_cap,
+        injection_token_cap=effective_token_cap,
         max_action_steps=spec.execution.max_action_steps,
         max_protocol_repairs=spec.execution.max_protocol_repairs,
         max_tokens=spec.agent_llm.max_tokens,
@@ -720,7 +723,7 @@ def _run_single_arm(
                         context=context,
                         fields=fields,
                         agent_view=view,
-                        injection_token_cap=spec.execution.injection_token_cap,
+                        injection_token_cap=effective_token_cap,
                     )
 
                 answer_latencies.append(probe_res.latency_ms)

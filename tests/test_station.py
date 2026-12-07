@@ -160,6 +160,9 @@ class ActionLoopAgentTest(unittest.TestCase):
         kept, used = cap_context_by_tokens(["a" * 40, "b" * 40, "c" * 40], 22)
         self.assertEqual(len(kept), 2)
         self.assertEqual(used, 20)
+        kept_all, used_all = cap_context_by_tokens(["a" * 40, "b" * 40, "c" * 40], None)
+        self.assertEqual(len(kept_all), 3)
+        self.assertEqual(used_all, 30)
 
     def test_action_loop_repairs_unknown_action_and_avoids_double_count(self) -> None:
         _LoopUpstreamHandler.agent_replies = [
@@ -188,6 +191,18 @@ class ActionLoopAgentTest(unittest.TestCase):
         self.assertEqual(res.protocol_repairs, 1)
         self.assertEqual(len(res.rendered_prompt_sha256 or ""), 64)
         self.assertGreater(res.injection_tokens, 0)
+        # Append-only CLI conversation: 4 calls -> messages grow 2, 4, 6, 8 with immutable prefix
+        self.assertEqual(len(_LoopUpstreamHandler.chat_requests), 4)
+        msg_counts = [len(req["messages"]) for req in _LoopUpstreamHandler.chat_requests]
+        self.assertEqual(msg_counts, [2, 4, 6, 8])
+        prefix_user = _LoopUpstreamHandler.chat_requests[0]["messages"][1]["content"]
+        for req in _LoopUpstreamHandler.chat_requests[1:]:
+            self.assertEqual(req["messages"][1]["content"], prefix_user)
+        last_roles = [m["role"] for m in _LoopUpstreamHandler.chat_requests[-1]["messages"]]
+        self.assertEqual(
+            last_roles,
+            ["system", "user", "assistant", "user", "assistant", "user", "assistant", "user"],
+        )
         self.assertEqual(res.usage.input_tokens, 400)
         self.assertEqual(res.usage.cached_input_tokens, 80)
         # 4 calls * (20 completion - 6 reasoning = 14 visible output) = 56

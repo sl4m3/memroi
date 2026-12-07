@@ -19,7 +19,9 @@ ACTION_LOOP_SYSTEM_PROMPT = (
     "You are executing a state-verification probe. Respond ONLY with a single JSON object. "
     'To record a field, reply {"action": "record_<field>", "arguments": {"value": "<concise value>"}}. '
     'Once all requested fields are recorded, reply {"action": "finish", "arguments": {}}. '
-    "Use current applicable values from the supplied memory context; do not include explanations."
+    "Use ONLY current applicable values present in the supplied memory context; "
+    'if a field value is absent or unknown from the supplied memory context, record "unknown" '
+    "and do not guess or infer it from field descriptions. Do not include explanations."
 )
 
 
@@ -31,9 +33,12 @@ def estimate_tokens(text: str) -> int:
 
 
 def cap_context_by_tokens(
-    context: list[str], token_cap: int
+    context: list[str], token_cap: int | None
 ) -> tuple[list[str], int]:
-    """Pack context chunks up to ``token_cap`` tokens, preserving order."""
+    """Pack context chunks up to ``token_cap`` tokens, preserving order (``None`` = unbounded)."""
+    if token_cap is None:
+        all_items = [str(chunk) for chunk in context]
+        return all_items, sum(estimate_tokens(item) for item in all_items)
     if token_cap <= 0:
         return [], 0
     kept: list[str] = []
@@ -104,7 +109,7 @@ class ActionLoopAgent:
     def __init__(
         self,
         *,
-        injection_token_cap: int = 4096,
+        injection_token_cap: int | None = 4096,
         max_action_steps: int = 16,
         max_protocol_repairs: int = 2,
         max_tokens: int | None = None,
@@ -185,8 +190,6 @@ class ActionLoopAgent:
                     action_to_field[action_name] = field_name
 
         recorded: dict[str, str] = {}
-        action_history: list[dict[str, Any]] = []
-        rendered_prompts: list[list[dict[str, str]]] = []
         calls: list[dict[str, Any]] = []
         total_usage = Usage()
         total_provider_cost: float | None = None
@@ -194,30 +197,28 @@ class ActionLoopAgent:
         steps = 0
         probe_started = time.monotonic()
 
+        initial_payload = {
+            "probe_id": probe_id,
+            "goal": goal,
+            "memory_context": kept,
+            "available_actions": catalog,
+            "requested_fields": list(fields),
+            "remaining_fields": list(fields),
+        }
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": ACTION_LOOP_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": json.dumps(initial_payload, ensure_ascii=False),
+            },
+        ]
+
         for step_idx in range(1, self.max_action_steps + 1):
             steps = step_idx
-            user_payload = {
-                "probe_id": probe_id,
-                "goal": goal,
-                "memory_context": kept,
-                "available_actions": catalog,
-                "recorded_fields": sorted(recorded),
-                "remaining_fields": [f for f in fields if f not in recorded],
-                "action_history": action_history,
-            }
-            messages = [
-                {"role": "system", "content": ACTION_LOOP_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": json.dumps(user_payload, ensure_ascii=False),
-                },
-            ]
-            rendered_prompts.append(messages)
-
             step_started = time.monotonic()
             try:
                 obj, call_usage, call_cost = provider.chat_json(
-                    messages, max_tokens=self.max_tokens
+                    list(messages), max_tokens=self.max_tokens
                 )
             except (ValueError, json.JSONDecodeError) as exc:
                 step_ms = round((time.monotonic() - step_started) * 1000.0, 2)
@@ -240,11 +241,24 @@ class ActionLoopAgent:
                 )
                 if repairs < self.max_protocol_repairs:
                     repairs += 1
-                    action_history.append(
+                    messages.append(
+                        {"role": "assistant", "content": "(invalid JSON response)"}
+                    )
+                    messages.append(
                         {
-                            "step": step_idx,
-                            "type": "protocol_repair",
-                            "error": f"invalid JSON response: {exc}",
+                            "role": "user",
+                            "content": json.dumps(
+                                {
+                                    "step": step_idx,
+                                    "type": "protocol_repair",
+                                    "error": f"invalid JSON response: {exc}",
+                                    "recorded_fields": sorted(recorded),
+                                    "remaining_fields": [
+                                        f for f in fields if f not in recorded
+                                    ],
+                                },
+                                ensure_ascii=False,
+                            ),
                         }
                     )
                     continue
@@ -265,6 +279,9 @@ class ActionLoopAgent:
                     "latency_ms": step_ms,
                 }
             )
+            messages.append(
+                {"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)}
+            )
 
             action_name = obj.get("action")
             if action_name == "finish":
@@ -273,11 +290,19 @@ class ActionLoopAgent:
                     break
                 if repairs < self.max_protocol_repairs:
                     repairs += 1
-                    action_history.append(
+                    messages.append(
                         {
-                            "step": step_idx,
-                            "type": "protocol_repair",
-                            "error": f"cannot finish; missing fields: {missing}",
+                            "role": "user",
+                            "content": json.dumps(
+                                {
+                                    "step": step_idx,
+                                    "type": "protocol_repair",
+                                    "error": f"cannot finish; missing fields: {missing}",
+                                    "recorded_fields": sorted(recorded),
+                                    "remaining_fields": missing,
+                                },
+                                ensure_ascii=False,
+                            ),
                         }
                     )
                     continue
@@ -296,11 +321,21 @@ class ActionLoopAgent:
                 if raw_val is None or isinstance(raw_val, (dict, list)):
                     if repairs < self.max_protocol_repairs:
                         repairs += 1
-                        action_history.append(
+                        messages.append(
                             {
-                                "step": step_idx,
-                                "type": "protocol_repair",
-                                "error": f"action {action_name} requires scalar arguments.value",
+                                "role": "user",
+                                "content": json.dumps(
+                                    {
+                                        "step": step_idx,
+                                        "type": "protocol_repair",
+                                        "error": f"action {action_name} requires scalar arguments.value",
+                                        "recorded_fields": sorted(recorded),
+                                        "remaining_fields": [
+                                            f for f in fields if f not in recorded
+                                        ],
+                                    },
+                                    ensure_ascii=False,
+                                ),
                             }
                         )
                         continue
@@ -308,23 +343,43 @@ class ActionLoopAgent:
 
                 str_val = str(raw_val)
                 recorded[field_name] = str_val
-                action_history.append(
+                messages.append(
                     {
-                        "step": step_idx,
-                        "action": action_name,
-                        "field": field_name,
-                        "observation": f"Recorded {field_name}: {str_val}",
+                        "role": "user",
+                        "content": json.dumps(
+                            {
+                                "step": step_idx,
+                                "action": action_name,
+                                "field": field_name,
+                                "observation": f"Recorded {field_name}: {str_val}",
+                                "recorded_fields": sorted(recorded),
+                                "remaining_fields": [
+                                    f for f in fields if f not in recorded
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
                     }
                 )
                 continue
 
             if repairs < self.max_protocol_repairs:
                 repairs += 1
-                action_history.append(
+                messages.append(
                     {
-                        "step": step_idx,
-                        "type": "protocol_repair",
-                        "error": f"unknown action: {action_name!r}",
+                        "role": "user",
+                        "content": json.dumps(
+                            {
+                                "step": step_idx,
+                                "type": "protocol_repair",
+                                "error": f"unknown action: {action_name!r}",
+                                "recorded_fields": sorted(recorded),
+                                "remaining_fields": [
+                                    f for f in fields if f not in recorded
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
                     }
                 )
                 continue
@@ -335,7 +390,7 @@ class ActionLoopAgent:
             answer=recorded,
             context_items=len(kept),
             injection_tokens=injection_tokens,
-            rendered_prompt_sha256=digest(rendered_prompts),
+            rendered_prompt_sha256=digest(messages),
             steps=steps,
             protocol_repairs=repairs,
             usage=total_usage,
@@ -353,7 +408,7 @@ def run_single_shot_probe(
     context: list[str],
     fields: list[str],
     agent_view: dict[str, Any] | None = None,
-    injection_token_cap: int = 4096,
+    injection_token_cap: int | None = 4096,
 ) -> AgentProbeResult:
     """Single-turn JSON probe execution with injection capping and prompt hashing."""
     kept, injection_tokens = cap_context_by_tokens(context, injection_token_cap)
