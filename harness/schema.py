@@ -22,7 +22,7 @@ GROUPS = {"identity", "knowledge_evolution", "execution", "delivery"}
 # corpus intact and apply the missing contract when the task is rendered.
 TASK_FIELD_CONTRACTS: dict[str, dict[str, str]] = {
     "earlier_failure": {
-        "test_status": "Latest recorded outcome of the audio test: completed/succeeded or failed.",
+        "test_status": "Latest recorded outcome of the audio test: completed or failed.",
         "segments": "Number of segments produced by the latest successful run.",
         "speakers": "Number of speakers produced by the latest successful run.",
         "earlier_failure": (

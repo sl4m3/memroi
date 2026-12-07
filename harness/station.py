@@ -33,6 +33,7 @@ from .config import Config
 from .cost import Usage
 from .evaluator import evaluate_answer
 from .guards import AttemptGuard, BudgetGuard, JsonlLedger
+from .judge import SemanticJudge
 from .providers import MockProvider, OpenAICompatibleProvider
 from .proxy import ServiceMeteringProxy, UpstreamConfig
 from .runner import normalize_provider_answer
@@ -502,6 +503,13 @@ def _run_single_arm(
     os.environ.update(_arm_env_overrides(arm))
     proxy: ServiceMeteringProxy | None = None
     provider = _build_agent_provider(spec, answer_key)
+    judge_provider: Any = None
+    judge: SemanticJudge | None = None
+    if spec.execution.scoring_mode == "semantic" and spec.agent_llm.provider != "mock":
+        judge_provider = _build_agent_provider(spec, answer_key)
+        judge = SemanticJudge(
+            judge_provider, model_label=str(spec.agent_llm.model or "")
+        )
     cfg = Config.from_env()
     adapter_opts = dict(arm.adapter_options)
     if arm.base_url and "base_url" not in adapter_opts:
@@ -735,9 +743,17 @@ def _run_single_arm(
                 scenario_calls.extend(probe_res.calls)
 
                 normalized = normalize_provider_answer(probe_res.answer, fields, view)
-                verdict = evaluate_answer(
-                    gold_by_id[pid], normalized, rubric_probe=rubric_by_id[pid]
-                )
+                if judge is not None:
+                    verdict = judge.evaluate_probe(
+                        gold_by_id[pid],
+                        normalized,
+                        rubric_probe=rubric_by_id[pid],
+                        goal=goal,
+                    )
+                else:
+                    verdict = evaluate_answer(
+                        gold_by_id[pid], normalized, rubric_probe=rubric_by_id[pid]
+                    )
 
                 agent_usd_so_far = spec.agent_llm.pricing.cost_usd(agent_usage)
                 mem_llm_so_far = (
@@ -802,6 +818,8 @@ def _run_single_arm(
             proxy.stop()
         adapter.close()
         provider.close()
+        if judge_provider is not None:
+            judge_provider.close()
         os.environ.clear()
         os.environ.update(saved_env)
 

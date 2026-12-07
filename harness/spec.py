@@ -23,6 +23,7 @@ VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"}
 VALID_AGENT_MODES = frozenset({"action_loop", "single_shot"})
 VALID_INGEST_GRANULARITIES = frozenset({"round", "event"})
 VALID_STRUCTURED_MODES = frozenset({"auto", "json_object", "prompt_only"})
+VALID_SCORING_MODES = frozenset({"semantic", "exact"})
 
 SUITE_PATHS: dict[str, tuple[Path, Path]] = {
     "mini": (
@@ -242,6 +243,7 @@ class ExecutionPolicy:
     max_protocol_repairs: int = 2
     budget_cap_usd: Decimal | None = None
     repeats: int = 1
+    scoring_mode: str = "semantic"
 
     def __post_init__(self) -> None:
         if self.agent_mode not in VALID_AGENT_MODES:
@@ -264,6 +266,10 @@ class ExecutionPolicy:
             raise ValueError("budget_cap_usd must be positive")
         if self.repeats < 1:
             raise ValueError("repeats must be >= 1")
+        if self.scoring_mode not in VALID_SCORING_MODES:
+            raise ValueError(
+                f"scoring_mode must be one of {sorted(VALID_SCORING_MODES)}"
+            )
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> "ExecutionPolicy":
@@ -281,6 +287,7 @@ class ExecutionPolicy:
             max_protocol_repairs=int(raw.get("max_protocol_repairs", 2)),
             budget_cap_usd=cap,
             repeats=int(raw.get("repeats", 1)),
+            scoring_mode=str(raw.get("scoring_mode", "semantic")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -298,6 +305,8 @@ class ExecutionPolicy:
         }
         if self.repeats != 1:
             out["repeats"] = self.repeats
+        if self.scoring_mode != "semantic":
+            out["scoring_mode"] = self.scoring_mode
         return out
 
 

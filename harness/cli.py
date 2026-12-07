@@ -22,6 +22,8 @@ from typing import Any
 from .bundle_verify import discover_bundles, verify_bundle
 from .compare import compare_bundles, write_comparison_report
 from .config import Config
+from .judge import SemanticJudge, rescore_bundle
+from .providers import OpenAICompatibleProvider
 from .proxy import ServiceMeteringProxy, UpstreamConfig
 from .runner import run as run_benchmark
 from .spec import load_experiment_spec
@@ -581,6 +583,45 @@ def _cmd_scaffold_adapter(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_rescore(args: argparse.Namespace) -> int:
+    bundles = discover_bundles(args.paths)
+    if not bundles:
+        print("no MemROI v0.3 bundles found", file=sys.stderr)
+        return 1
+    for bundle_dir in bundles:
+        manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+        llm = (manifest.get("spec") or {}).get("agent_llm") or {}
+        if llm.get("provider") == "mock":
+            raise ValueError(f"cannot run LLM rescore on mock bundle: {bundle_dir}")
+        api_key_env = llm.get("api_key_env")
+        api_key = os.environ.get(api_key_env) if api_key_env else None
+        provider = OpenAICompatibleProvider(
+            base_url=str(llm.get("base_url") or ""),
+            model=str(llm.get("model") or ""),
+            api_key=api_key,
+            timeout_s=float(llm.get("timeout_s") or 120.0),
+            use_response_format=llm.get("structured_output_mode", "auto") != "prompt_only",
+            reasoning_effort=llm.get("reasoning_effort"),
+            temperature=0.0,
+            route=llm.get("route"),
+            allow_fallbacks=bool(llm.get("allow_fallbacks", False)),
+            max_retries=6,
+        )
+        try:
+            judge = SemanticJudge(provider, model_label=str(llm.get("model") or ""))
+            summary = rescore_bundle(bundle_dir, judge)
+        finally:
+            provider.close()
+        print(
+            f"[RESCORED] {summary['adapter']}: "
+            f"probes {summary['old_probes_passed']}/{summary['probes_total']} -> "
+            f"{summary['new_probes_passed']}/{summary['probes_total']}, "
+            f"fields {summary['old_fields_correct']}/{summary['fields_total']} -> "
+            f"{summary['new_fields_correct']}/{summary['fields_total']}"
+        )
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     import time
     import webbrowser
@@ -698,6 +739,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sc_p.add_argument("name", help="Short identifier for your memory system (e.g. my_memory)")
     sc_p.add_argument("--output", type=Path, default=None, help="Target Python file path")
+
+    rs_p = sub.add_parser(
+        "rescore",
+        help="Re-evaluate existing memroi-0.3 bundles using the hybrid exact + LLM SemanticJudge",
+    )
+    rs_p.add_argument("paths", nargs="+", type=Path, help="Bundle or parent directories")
     return parser
 
 
@@ -726,6 +773,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_ui(args)
     if args.command == "scaffold-adapter":
         return _cmd_scaffold_adapter(args)
+    if args.command == "rescore":
+        return _cmd_rescore(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
