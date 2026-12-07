@@ -62,7 +62,7 @@ class Mem0SearchPayloadTest(unittest.TestCase):
         self.assertEqual(payload["filters"], {"user_id": adapter._user_id})
         self.assertEqual(adapter.version, "0.1.0")
 
-    def test_ingest_wraps_events_in_single_round_envelope(self):
+    def test_ingest_sends_native_messages_preserving_tool_role(self):
         adapter = Mem0Adapter(
             base_url=f"http://127.0.0.1:{self.server.server_address[1]}",
             mock=False,
@@ -70,15 +70,20 @@ class Mem0SearchPayloadTest(unittest.TestCase):
         events = [
             {"role": "user", "content": "run check"},
             {"role": "tool", "content": "exit=0", "evidence_kind": "observed"},
+            {"role": "assistant", "content": "check passed"},
         ]
         adapter.ingest(events)
         self.assertEqual(_Capture.captured["path"], "/memories")
         payload = _Capture.captured["payload"]
         self.assertEqual(payload["user_id"], adapter._user_id)
-        self.assertEqual(len(payload["messages"]), 1)
-        self.assertEqual(payload["messages"][0]["role"], "user")
-        envelope = json.loads(payload["messages"][0]["content"])
-        self.assertEqual(envelope, {"historical_events": events})
+        self.assertEqual(
+            payload["messages"],
+            [
+                {"role": "user", "content": "run check"},
+                {"role": "tool", "content": "exit=0"},
+                {"role": "assistant", "content": "check passed"},
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -120,6 +120,10 @@ def _extract_arm_summary(
         ),
         "tokens": tokens,
         "error_taxonomy": err_tax,
+        "ingest_health": metrics.get("ingest_health") or {},
+        "dropped_rounds_count": int(
+            (metrics.get("ingest_health") or {}).get("dropped_rounds_count") or 0
+        ),
         "latency_ms": latency,
     }
 
@@ -275,14 +279,14 @@ def render_markdown(comparison: dict[str, Any]) -> str:
             "",
             "## Error Taxonomy",
             "",
-            "| Adapter | Passed | Stale Forbidden | Incorrect Fields | Invalid Answers | Protocol Repairs |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: |",
+            "| Adapter | Passed | Stale Forbidden | Incorrect Fields | Invalid Answers | Protocol Repairs | Dropped Rounds |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for arm in arms:
         err = arm.get("error_taxonomy") or {}
         lines.append(
-            "| {adapter} | {pp}/{pt} | {stale} | {inc} | {inv} | {rep} |".format(
+            "| {adapter} | {pp}/{pt} | {stale} | {inc} | {inv} | {rep} | {drop} |".format(
                 adapter=arm["adapter"],
                 pp=arm["probes_passed"],
                 pt=arm["probes_total"],
@@ -290,6 +294,7 @@ def render_markdown(comparison: dict[str, Any]) -> str:
                 inc=int(err.get("incorrect_fields") or 0),
                 inv=int(err.get("invalid_answers") or 0),
                 rep=int(err.get("protocol_repairs") or 0),
+                drop=int(arm.get("dropped_rounds_count") or 0),
             )
         )
 

@@ -268,6 +268,25 @@ def _aggregate_repeat_bundles(
         "by_family": by_family,
         "by_checkpoint": by_checkpoint,
         "error_taxonomy": error_taxonomy,
+        "ingest_health": {
+            "rounds_total": sum(
+                int((m.get("ingest_health") or {}).get("rounds_total") or 0)
+                for m in repeat_metrics
+            ),
+            "rounds_succeeded": sum(
+                int((m.get("ingest_health") or {}).get("rounds_succeeded") or 0)
+                for m in repeat_metrics
+            ),
+            "dropped_rounds_count": sum(
+                int((m.get("ingest_health") or {}).get("dropped_rounds_count") or 0)
+                for m in repeat_metrics
+            ),
+            "dropped_rounds": [
+                dict(item, repeat=idx)
+                for idx, m in enumerate(repeat_metrics, start=1)
+                for item in ((m.get("ingest_health") or {}).get("dropped_rounds") or [])
+            ],
+        },
         "variance": variance,
         "tokens": {
             "agent": agent_usage,
@@ -560,6 +579,8 @@ def _run_single_arm(
     ingest_latencies: list[float] = []
     retrieve_latencies: list[float] = []
     answer_latencies: list[float] = []
+    rounds_total = 0
+    dropped_rounds: list[dict[str, Any]] = []
 
     agent_usage = Usage()
     adapter_memory_usage = Usage()
@@ -588,6 +609,8 @@ def _run_single_arm(
         ingest_latencies = [float(x) for x in (ckpt.get("ingest_latencies") or [])]
         retrieve_latencies = [float(x) for x in (ckpt.get("retrieve_latencies") or [])]
         answer_latencies = [float(x) for x in (ckpt.get("answer_latencies") or [])]
+        rounds_total = int(ckpt.get("rounds_total") or 0)
+        dropped_rounds = list(ckpt.get("dropped_rounds") or [])
         agent_usage = _usage_from_dict(ckpt.get("agent_usage"))
         adapter_memory_usage = _usage_from_dict(ckpt.get("adapter_memory_usage"))
         adapter_reported = bool(ckpt.get("adapter_reported", False))
@@ -643,6 +666,8 @@ def _run_single_arm(
             "ingest_latencies": list(ingest_latencies),
             "retrieve_latencies": list(retrieve_latencies),
             "answer_latencies": list(answer_latencies),
+            "rounds_total": rounds_total,
+            "dropped_rounds": list(dropped_rounds),
             "agent_usage": agent_usage.as_dict(),
             "adapter_memory_usage": adapter_memory_usage.as_dict(),
             "adapter_reported": adapter_reported,
@@ -686,6 +711,7 @@ def _run_single_arm(
             adapter.reset()
             history_contents: list[str] = []
             scenario_calls: list[dict[str, Any]] = []
+            round_ordinal = 0
 
             for step in plan:
                 if step["kind"] == "ingest":
@@ -695,8 +721,31 @@ def _run_single_arm(
                         else [[event] for event in step["events"]]
                     )
                     for batch in batches:
+                        round_ordinal += 1
+                        rounds_total += 1
                         t0 = time.monotonic()
-                        adapter.ingest(batch)
+                        try:
+                            adapter.ingest(batch)
+                        except Exception as exc:  # noqa: BLE001
+                            ingest_latencies.append((time.monotonic() - t0) * 1000.0)
+                            dropped_rounds.append(
+                                {
+                                    "scenario_id": case["id"],
+                                    "round_id": f"{case['id']}-R{round_ordinal}",
+                                    "events": len(batch),
+                                    "chars": sum(
+                                        len(str(ev.get("content", ""))) for ev in batch
+                                    ),
+                                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                                }
+                            )
+                            adapter_memory_usage, rep = _drain_adapter_usage(
+                                adapter, adapter_memory_usage
+                            )
+                            adapter_reported = adapter_reported or rep
+                            _, prep = _drain_proxy_usage(proxy, Usage())
+                            proxy_reported = proxy_reported or prep
+                            continue
                         ingest_latencies.append((time.monotonic() - t0) * 1000.0)
                         adapter_memory_usage, rep = _drain_adapter_usage(
                             adapter, adapter_memory_usage
@@ -1046,6 +1095,12 @@ def _run_single_arm(
             "incorrect_fields": incorrect_fields,
             "invalid_answers": invalid_answers,
             "protocol_repairs": total_repairs,
+        },
+        "ingest_health": {
+            "rounds_total": rounds_total,
+            "rounds_succeeded": rounds_total - len(dropped_rounds),
+            "dropped_rounds_count": len(dropped_rounds),
+            "dropped_rounds": dropped_rounds,
         },
         "tokens": {
             "agent": agent_usage.as_dict(),

@@ -624,6 +624,69 @@ class StationEndToEndTest(unittest.TestCase):
                 json.loads(state_path.read_text(encoding="utf-8"))["reset_count"], 3
             )
 
+    def test_dropped_rounds_recorded_without_aborting_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            plugin_path = tmp_path / "drop_one_round_plugin.py"
+            plugin_path.write_text(
+                "\n".join(
+                    [
+                        "class DropOneRoundAdapter:",
+                        "    name = 'drop_one'",
+                        "    version = '0.1.0'",
+                        "    mode = 'live'",
+                        "    def __init__(self, **kwargs):",
+                        "        self._items = []",
+                        "        self._n = 0",
+                        "    def reset(self):",
+                        "        self._items = []",
+                        "        self._n = 0",
+                        "    def ingest(self, events):",
+                        "        self._n += 1",
+                        "        if self._n == 2:",
+                        "            raise RuntimeError('HTTP 400: max_context_length exceeded')",
+                        "        for ev in events:",
+                        "            self._items.append(str(ev.get('content', '')))",
+                        "    def retrieve(self, query, top_k=8):",
+                        "        return list(self._items[:top_k])",
+                        "    def close(self):",
+                        "        return None",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            from harness.bundle_verify import verify_bundle
+            from harness.compare import compare_bundles, render_markdown
+            from harness.spec import experiment_spec_from_dict
+            from harness.station import run_experiment
+
+            spec = experiment_spec_from_dict(
+                {
+                    "name": "drop-exp",
+                    "suite": "mini",
+                    "agent_llm": {"provider": "mock"},
+                    "memory_llm": {"provider": "mock"},
+                    "execution": {"agent_mode": "action_loop", "ingest_granularity": "round"},
+                    "arms": [{"adapter": f"{plugin_path}:DropOneRoundAdapter"}],
+                }
+            )
+            out_dir = tmp_path / "runs"
+            res = run_experiment(spec, out_dir)
+            m = res["arms"][0]
+            self.assertEqual(m["probes_total"], 3)
+            self.assertEqual(m["ingest_health"]["rounds_total"], 6)
+            self.assertEqual(m["ingest_health"]["rounds_succeeded"], 5)
+            self.assertEqual(m["ingest_health"]["dropped_rounds_count"], 1)
+            dropped = m["ingest_health"]["dropped_rounds"][0]
+            self.assertEqual(dropped["round_id"], "LF-R2")
+            self.assertIn("max_context_length", dropped["error"])
+
+            arm_dir = out_dir / "drop-exp" / "drop_one_round_plugin_DropOneRoundAdapter"
+            self.assertTrue(verify_bundle(arm_dir).ok)
+            md = render_markdown(compare_bundles([arm_dir], verify=True))
+            self.assertIn("Dropped Rounds", md)
+
 
 if __name__ == "__main__":
     unittest.main()

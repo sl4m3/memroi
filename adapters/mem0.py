@@ -59,8 +59,15 @@ class Mem0Adapter:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace").strip()
+                if raw_err:
+                    detail = f": {' '.join(raw_err.split())[:240]}"
+            except OSError:
+                pass
             raise RuntimeError(
-                f"mem0 request to {path} failed with HTTP {exc.code}"
+                f"mem0 request to {path} failed with HTTP {exc.code}{detail}"
             ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise RuntimeError(f"mem0 request to {path} failed") from exc
@@ -74,19 +81,19 @@ class Mem0Adapter:
                     str(event.get("content", ""))
                 )
             return
-        # Mem0's native parse_messages drops role=tool; wrap the round in an
-        # explicit historical_events envelope so one round is one /memories call.
+        # Pass the native role/content array verbatim per Mem0 API docs (no
+        # envelope wrapping and no client-side role filtering).
+        native_messages = [
+            {
+                "role": str(event.get("role", "user")),
+                "content": str(event.get("content", "")),
+            }
+            for event in events
+        ]
         self._post(
             "/memories",
             {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": json.dumps(
-                            {"historical_events": events}, ensure_ascii=False
-                        ),
-                    }
-                ],
+                "messages": native_messages,
                 "user_id": self._user_id,
             },
         )
