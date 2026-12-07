@@ -506,7 +506,23 @@ def _run_single_arm(
     judge_provider: Any = None
     judge: SemanticJudge | None = None
     if spec.execution.scoring_mode == "semantic" and spec.agent_llm.provider != "mock":
-        judge_provider = _build_agent_provider(spec, answer_key)
+        judge_api_key = (
+            os.environ.get(spec.agent_llm.api_key_env)
+            if spec.agent_llm.api_key_env
+            else None
+        )
+        judge_provider = OpenAICompatibleProvider(
+            base_url=str(spec.agent_llm.base_url),
+            model=str(spec.agent_llm.model),
+            api_key=judge_api_key,
+            timeout_s=spec.agent_llm.timeout_s,
+            use_response_format=spec.agent_llm.structured_output_mode != "prompt_only",
+            reasoning_effort="minimal" if spec.agent_llm.reasoning_effort else None,
+            temperature=0.0,
+            route=spec.agent_llm.route,
+            allow_fallbacks=spec.agent_llm.allow_fallbacks,
+            max_retries=6,
+        )
         judge = SemanticJudge(
             judge_provider, model_label=str(spec.agent_llm.model or "")
         )

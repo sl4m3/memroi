@@ -601,7 +601,9 @@ def _cmd_rescore(args: argparse.Namespace) -> int:
             api_key=api_key,
             timeout_s=float(llm.get("timeout_s") or 120.0),
             use_response_format=llm.get("structured_output_mode", "auto") != "prompt_only",
-            reasoning_effort=llm.get("reasoning_effort"),
+            reasoning_effort=(
+                "minimal" if llm.get("reasoning_effort") else None
+            ),
             temperature=0.0,
             route=llm.get("route"),
             allow_fallbacks=bool(llm.get("allow_fallbacks", False)),

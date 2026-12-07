@@ -67,15 +67,37 @@ class SemanticJudge:
             {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
-        obj, _usage, _cost = self.provider.chat_json(messages, max_tokens=256)
+        last_exc: Exception | None = None
+        for attempt, budget in enumerate((1024, 2048, 2048)):
+            try:
+                obj, _usage, _cost = self.provider.chat_json(messages, max_tokens=budget)
+                return {
+                    "given": given,
+                    "expected": expected,
+                    "semantically_equivalent": bool(
+                        obj.get("semantically_equivalent", False)
+                    ),
+                    "asserts_forbidden_stale_value": bool(
+                        obj.get("asserts_forbidden_stale_value", False)
+                    ),
+                    "reason": str(obj.get("reason") or ""),
+                    "judge_model": self.model_label,
+                }
+            except (ValueError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    messages = list(messages) + [
+                        {
+                            "role": "user",
+                            "content": "Respond ONLY with valid compact JSON (<= 20 words in reason).",
+                        }
+                    ]
         return {
             "given": given,
             "expected": expected,
-            "semantically_equivalent": bool(obj.get("semantically_equivalent", False)),
-            "asserts_forbidden_stale_value": bool(
-                obj.get("asserts_forbidden_stale_value", False)
-            ),
-            "reason": str(obj.get("reason") or ""),
+            "semantically_equivalent": False,
+            "asserts_forbidden_stale_value": False,
+            "reason": f"judge parse fallback: {last_exc}",
             "judge_model": self.model_label,
         }
 
