@@ -31,5 +31,23 @@ python tools/make_preview_bundles.py --check
 
 Future live bundles must follow `../SUBMISSIONS.md`: same corpus, declared
 parity settings, metering at the provider boundary, and a machine-readable
-manifest. A public comparison requires independent runs and is deferred beyond
-this preview.
+manifest. A full real-corpus comparison across open memory services requires
+dedicated API budget and independent external runs (planned for v1.0).
+
+## v0.3.0 live smoke bundles (`mini-v0.3-smoke/`)
+
+`mini-v0.3-smoke/` holds verified `memroi-0.3` live runs of six memory systems
+(`ledgermind`, `cognee`, `mem0`, `reme`, `hindsight`, `supermemory_local`) on
+the CC0 synthetic suite (`examples/mini-15-rounds`, 6 rounds / 3 probes) with
+`ServiceMeteringProxy` + Identity Firewall enabled (`cost_scope: "agent+memory"`,
+`memory_cost_status: "proxy_metered"`) and OpenRouter key-usage reconciliation.
+
+It verifies end-to-end live lifecycle cost and metering across real services;
+it is **not** a full benchmark ranking (`mini` has 3 probes; full real-corpus
+323-round / 24-probe runs with `repeats >= 3` are planned next). Verify all
+bundles and inspect the 5-chart report via:
+
+```bash
+python3 -m harness.cli verify-bundle results/mini-v0.3-smoke/arms/
+python3 -m harness.cli compare results/mini-v0.3-smoke/arms/ --output /tmp/memroi-mini-cmp/
+```

@@ -1,0 +1,120 @@
+{
+  "schema_version": 3,
+  "protocol": "memroi-0.3",
+  "generated_at_utc": "2026-12-06T20:30:24.285570+00:00",
+  "self_test": false,
+  "spec": {
+    "name": "mini-live-mem0",
+    "suite": "mini",
+    "corpus_path": "examples/mini-15-rounds/corpus.json",
+    "rubric_path": "examples/mini-15-rounds/rubric.json",
+    "scenario_filter": [],
+    "probe_filter": [],
+    "agent_llm": {
+      "provider": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "meta/muse-ember",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "route": null,
+      "allow_fallbacks": false,
+      "reasoning_effort": "low",
+      "temperature": 0.0,
+      "max_tokens": 1024,
+      "structured_output_mode": "auto",
+      "timeout_s": 120.0,
+      "pricing": {
+        "as_of": "2026-12-06",
+        "pricing_source": "model-card-rate",
+        "input_per_m": "0.10",
+        "cached_input_per_m": "0.025",
+        "output_per_m": "0.40",
+        "reasoning_per_m": "0.40",
+        "embedding_per_m": "0.00"
+      }
+    },
+    "memory_llm": {
+      "provider": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "meta/muse-ember",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "route": null,
+      "allow_fallbacks": false,
+      "reasoning_effort": "minimal",
+      "temperature": 0.0,
+      "max_tokens": 2048,
+      "structured_output_mode": "auto",
+      "timeout_s": 120.0,
+      "pricing": {
+        "as_of": "2026-12-06",
+        "pricing_source": "model-card-rate",
+        "input_per_m": "0.10",
+        "cached_input_per_m": "0.025",
+        "output_per_m": "0.40",
+        "reasoning_per_m": "0.40",
+        "embedding_per_m": "0.00"
+      }
+    },
+    "embedding": {
+      "provider": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "openai/text-embedding-3-small",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "dimensions": 1536,
+      "model_aliases": [],
+      "pricing": {
+        "as_of": "2026-12-06",
+        "pricing_source": "openrouter-embed",
+        "input_per_m": "2.50",
+        "cached_input_per_m": "0.25",
+        "output_per_m": "10.00",
+        "reasoning_per_m": "10.00",
+        "embedding_per_m": "0.02"
+      },
+      "builtin_local": false
+    },
+    "execution": {
+      "agent_mode": "action_loop",
+      "ingest_granularity": "round",
+      "top_k": 8,
+      "injection_token_cap": 4096,
+      "max_attempts": 1,
+      "max_action_steps": 16,
+      "max_protocol_repairs": 2,
+      "budget_cap_usd": "0.10"
+    },
+    "arms": [
+      {
+        "adapter": "mem0",
+        "version": "2.0.18",
+        "mode": "live",
+        "base_url": "http://127.0.0.1:54979",
+        "api_key_env": null,
+        "use_proxy": true,
+        "proxy_port": 41889,
+        "notes": "Live Mem0 OSS via ServiceMeteringProxy"
+      }
+    ],
+    "reference_pricing": {
+      "as_of": "2026-12-01",
+      "pricing_source": "MemROI pinned reference price table, USD per 1M tokens; illustrative rates, not a vendor quote",
+      "input_per_m": "2.50",
+      "cached_input_per_m": "0.25",
+      "output_per_m": "10.00",
+      "reasoning_per_m": "10.00",
+      "embedding_per_m": "0.00"
+    }
+  },
+  "spec_sha256": "66d450544f64ee7bd34ae13b2f90ba40700e5e3c107622cf3938b743ce4d0486",
+  "corpus_sha256": "6d924078283abc1c8eea3f7bc0d905b617c4dfce0e8e216508809664912477e5",
+  "rubric_sha256": "3f037886bdc7af5c1f146be15edaa89bf2b788fdadfa7311759557c313605859",
+  "arm": {
+    "adapter": "mem0",
+    "adapter_version": "2.0.18",
+    "adapter_mode": "live",
+    "deviations": [],
+    "limits": {},
+    "parity_status": "parity",
+    "metering_point": "provider_boundary+service_proxy",
+    "notes": "Live Mem0 OSS via ServiceMeteringProxy"
+  }
+}

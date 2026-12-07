@@ -177,6 +177,24 @@ python -m harness.cli scaffold-adapter my_memory --output my_memory_adapter.py
 - Pass `--resume` to `memroi experiment` to continue an interrupted run from
   per-scenario `checkpoint.json` state while stitching OpenRouter key-usage billing
   segments cleanly via `combine_key_usage_segments()`.
+
+### Live v0.3.0 Smoke Showcase (`mini` suite)
+
+Six live memory systems (`ledgermind`, `cognee`, `mem0`, `reme`, `hindsight`,
+`supermemory_local`) were executed end-to-end on `examples/mini-15-rounds/`
+through `ServiceMeteringProxy` (`cost_scope: "agent+memory"`, `Cross-arm parity:
+PASS`, all bundles `[PASS]` under `memroi verify-bundle`):
+
+![Mini v0.3.0 Accuracy vs Cost](results/mini-v0.3-smoke/accuracy-vs-cost.svg)
+
+![Mini v0.3.0 Cost Breakdown](results/mini-v0.3-smoke/cost-breakdown.svg)
+
+- Full table & 5-chart bundle: [results/mini-v0.3-smoke/comparison.md](results/mini-v0.3-smoke/comparison.md)
+  *(operational & metering verification on the 3-probe CC0 suite; full
+  323-round real-corpus runs with `repeats >= 3` are planned next)*.
+- Technical architecture & findings: [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md)
+- Open-research & v1.0 grant proposal: [docs/GRANT_PROPOSAL.md](docs/GRANT_PROPOSAL.md)
+
 `raw_history` needs no keys. The `mem0` adapter is a thin standard-library
 HTTP client: it sends the runtime key as `X-API-Key`, read from
 `MEMROI_MEM0_API_KEY` (never committed). The compose stack sets

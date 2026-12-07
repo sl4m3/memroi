@@ -1,0 +1,20 @@
+{
+  "source": "openrouter_key_cumulative_usage",
+  "status": "known",
+  "billed_key_delta_usd": 0.002278676,
+  "attribution": "key_level_delta_includes_any_concurrent_usage",
+  "keys": [
+    {
+      "key_fingerprint": "bc85c3fd16156d55",
+      "roles": [
+        "agent",
+        "memory"
+      ],
+      "usage_before_usd": 59.41364587,
+      "usage_after_usd": 59.415924546,
+      "billed_key_delta_usd": 0.002278676,
+      "before_error_type": null,
+      "after_error_type": null
+    }
+  ]
+}

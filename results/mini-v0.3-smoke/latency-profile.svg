@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 362" width="780" height="362">
+<rect width="100%" height="100%" fill="#ffffff" rx="8"/>
+<text x="24" y="28" font-family="system-ui, sans-serif" font-size="16" font-weight="600" fill="#111827">MemROI: Latency Profile (Ingest Total + Retrieve p50 + Answer p50)</text>
+<rect x="24" y="38" width="10" height="10" rx="2" fill="#7c3aed"/>
+<text x="38" y="47" font-family="system-ui, sans-serif" font-size="11" fill="#374151">Ingest Total (s)</text>
+<rect x="160" y="38" width="10" height="10" rx="2" fill="#0891b2"/>
+<text x="174" y="47" font-family="system-ui, sans-serif" font-size="11" fill="#374151">Retrieve p50 (s)</text>
+<rect x="296" y="38" width="10" height="10" rx="2" fill="#2563eb"/>
+<text x="310" y="47" font-family="system-ui, sans-serif" font-size="11" fill="#374151">Answer p50 (s)</text>
+<text x="140" y="85" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" font-weight="500" fill="#111827">ledgermind</text>
+<rect x="150" y="70" width="450" height="22" rx="3" fill="#f3f4f6"/>
+<rect x="150.0" y="70" width="173.1" height="22" fill="#7c3aed"/>
+<rect x="323.1" y="70" width="1.5" height="22" fill="#0891b2"/>
+<rect x="324.6" y="70" width="19.5" height="22" fill="#2563eb"/>
+<text x="352.1" y="85" font-family="system-ui, sans-serif" font-size="11" fill="#374151">ingest 50.3s | ret 194ms</text>
+<text x="140" y="129" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" font-weight="500" fill="#111827">cognee</text>
+<rect x="150" y="114" width="450" height="22" rx="3" fill="#f3f4f6"/>
+<rect x="150.0" y="114" width="106.1" height="22" fill="#7c3aed"/>
+<rect x="256.1" y="114" width="1.5" height="22" fill="#0891b2"/>
+<rect x="257.6" y="114" width="8.8" height="22" fill="#2563eb"/>
+<text x="274.5" y="129" font-family="system-ui, sans-serif" font-size="11" fill="#374151">ingest 30.8s | ret 128ms</text>
+<text x="140" y="173" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" font-weight="500" fill="#111827">mem0</text>
+<rect x="150" y="158" width="450" height="22" rx="3" fill="#f3f4f6"/>
+<rect x="150.0" y="158" width="79.2" height="22" fill="#7c3aed"/>
+<rect x="229.2" y="158" width="3.5" height="22" fill="#0891b2"/>
+<rect x="232.7" y="158" width="9.9" height="22" fill="#2563eb"/>
+<text x="250.6" y="173" font-family="system-ui, sans-serif" font-size="11" fill="#374151">ingest 23.0s | ret 1014ms</text>
+<text x="140" y="217" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" font-weight="500" fill="#111827">reme</text>
+<rect x="150" y="202" width="450" height="22" rx="3" fill="#f3f4f6"/>
+<rect x="150.0" y="202" width="325.0" height="22" fill="#7c3aed"/>
+<rect x="475.0" y="202" width="1.5" height="22" fill="#0891b2"/>
+<rect x="476.5" y="202" width="16.6" height="22" fill="#2563eb"/>
+<text x="501.0" y="217" font-family="system-ui, sans-serif" font-size="11" fill="#374151">ingest 94.4s | ret 16ms</text>
+<text x="140" y="261" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" font-weight="500" fill="#111827">hindsight</text>
+<rect x="150" y="246" width="450" height="22" rx="3" fill="#f3f4f6"/>
+<rect x="150.0" y="246" width="176.3" height="22" fill="#7c3aed"/>
+<rect x="326.3" y="246" width="1.5" height="22" fill="#0891b2"/>
+<rect x="327.8" y="246" width="15.7" height="22" fill="#2563eb"/>
+<text x="351.4" y="261" font-family="system-ui, sans-serif" font-size="11" fill="#374151">ingest 51.2s | ret 28ms</text>
+<text x="140" y="305" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" font-weight="500" fill="#111827">supermemory_local</text>
+<rect x="150" y="290" width="450" height="22" rx="3" fill="#f3f4f6"/>
+<rect x="150.0" y="290" width="387.5" height="22" fill="#7c3aed"/>
+<rect x="537.5" y="290" width="1.5" height="22" fill="#0891b2"/>
+<rect x="539.0" y="290" width="21.5" height="22" fill="#2563eb"/>
+<text x="568.5" y="305" font-family="system-ui, sans-serif" font-size="11" fill="#374151">ingest 112.6s | ret 40ms</text>
+</svg>

@@ -1,0 +1,92 @@
+{
+  "adapter": "mem0",
+  "probes_passed": 3,
+  "probes_total": 3,
+  "fields_correct": 3,
+  "fields_total": 3,
+  "by_family": {
+    "knowledge_evolution": {
+      "passed": 3,
+      "total": 3,
+      "fields_correct": 3,
+      "fields_total": 3
+    }
+  },
+  "by_checkpoint": {
+    "P1": {
+      "passed": 3,
+      "total": 3,
+      "fields_correct": 3,
+      "fields_total": 3
+    }
+  },
+  "error_taxonomy": {
+    "stale_forbidden_fields": 0,
+    "incorrect_fields": 0,
+    "invalid_answers": 0,
+    "protocol_repairs": 0
+  },
+  "tokens": {
+    "agent": {
+      "input_tokens": 2569,
+      "cached_input_tokens": 0,
+      "uncached_input_tokens": 0,
+      "output_tokens": 146,
+      "reasoning_tokens": 1000,
+      "successful_calls": 6,
+      "failed_billed_calls": 0,
+      "total_tokens": 3715
+    },
+    "memory_llm": {
+      "input_tokens": 48825,
+      "cached_input_tokens": 11752,
+      "uncached_input_tokens": 0,
+      "output_tokens": 461,
+      "reasoning_tokens": 275,
+      "successful_calls": 6,
+      "failed_billed_calls": 0,
+      "total_tokens": 49561
+    },
+    "embedding": {
+      "input_tokens": 935,
+      "cached_input_tokens": 0,
+      "uncached_input_tokens": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "successful_calls": 15,
+      "failed_billed_calls": 0,
+      "total_tokens": 935
+    },
+    "cache_hit_rate": 0.0
+  },
+  "costs": {
+    "cost_scope": "agent+memory",
+    "memory_cost_status": "proxy_metered",
+    "actual_provider_usd": 0.004970908,
+    "model_priced_usd": {
+      "agent": 0.0007153,
+      "memory_llm": 0.0042955,
+      "embedding": 1.87e-05,
+      "total": 0.0050295
+    },
+    "reference_usd": {
+      "agent": 0.0178825,
+      "memory_llm": 0.1029805,
+      "embedding": 0.0,
+      "total": 0.120863
+    },
+    "cost_per_correct_probe": 0.0016765,
+    "cost_per_correct_field": 0.0016765,
+    "baseline_input_tokens": 800,
+    "token_amplification_vs_raw_history": 3.21125
+  },
+  "latency_ms": {
+    "ingest_total": 23019.39,
+    "ingest_p50": 3381.6,
+    "ingest_p95": 4717.85,
+    "retrieve_p50": 1013.54,
+    "retrieve_p95": 1529.82,
+    "answer_p50": 2872.11,
+    "answer_p95": 3333.79
+  }
+}

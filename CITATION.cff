@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use MemROI, please cite this software release."
 title: "MemROI: an open benchmark for current-state accuracy and lifecycle cost of agent memory"
-version: 0.2.0
+version: 0.3.0
 date-released: 2026-12-06
 license: Apache-2.0
 license-url: https://github.com/sl4m3/memroi/blob/main/LICENSING.md
@@ -9,12 +9,14 @@ authors:
   - name: "Stanislav"
 abstract: >-
   MemROI evaluates whether agent memory preserves the current applicable
-  state of work and whether it costs less than placing raw history in
-  context. v0.1 published a real redacted corpus, a reusable harness, a
-  raw-history baseline, a Mem0 HTTP adapter and a synthetic quick start.
-  v0.2 adds six adapters, an optional explicit-usage metering hook and
-  deterministic offline fallback preview bundles for all eight arms. No live
-  service run, leaderboard or full lifecycle cost claim is included.
+  state of work after supersession and rollbacks, and whether full lifecycle
+  cost is lower than keeping raw history in context. v0.3.0 delivers a
+  reproducible benchmark station (schema v3), a service-side ServiceMeteringProxy
+  and Identity Firewall, three-layer cost accounting, a local Browser UI
+  (`memroi ui`), an external adapter plug-in SDK (`http_generic` and
+  `module:Class`), multi-repeat variance estimation, crash-resilient `--resume`
+  checkpointing, automated verification (`memroi verify-bundle`), and 5-chart
+  scientific comparison reports (`memroi compare`).
 keywords:
   - agent-memory
   - benchmark
