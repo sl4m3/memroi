@@ -977,7 +977,7 @@ class MemROIWebUI:
             return [Path(part.strip()).expanduser() for part in raw_dirs.split(",") if part.strip()]
         return [Path(d) for d in self.default_dirs()]
 
-    def start_run(self, raw_spec: dict[str, Any]) -> dict[str, Any]:
+    def start_run(self, raw_spec: dict[str, Any], *, resume: bool = False) -> dict[str, Any]:
         spec = experiment_spec_from_dict(raw_spec)
         run_id = uuid.uuid4().hex[:8]
         started = time.monotonic()
@@ -997,7 +997,7 @@ class MemROIWebUI:
 
         def _worker() -> None:
             try:
-                res = run_experiment(spec, self.output_root)
+                res = run_experiment(spec, self.output_root, resume=resume)
                 with self._lock:
                     entry["status"] = "completed"
                     entry["result"] = res
@@ -1166,8 +1166,9 @@ class MemROIWebUI:
 
                 if path == "/api/run":
                     raw_spec = body.get("spec", body)
+                    resume_flag = bool(body.get("resume", False))
                     try:
-                        started = ui.start_run(raw_spec)
+                        started = ui.start_run(raw_spec, resume=resume_flag)
                     except (ValueError, TypeError) as exc:
                         self._send_json(400, {"ok": False, "error": str(exc)})
                         return

@@ -88,6 +88,32 @@ def _sum_usage_dicts(items: list[dict[str, Any]]) -> dict[str, int]:
     return {k: sum(int(item.get(k) or 0) for item in items) for k in keys}
 
 
+def _usage_from_dict(raw: dict[str, Any] | None) -> Usage:
+    if not raw:
+        return Usage()
+    return Usage(
+        input_tokens=int(raw.get("input_tokens") or 0),
+        cached_input_tokens=int(raw.get("cached_input_tokens") or 0),
+        uncached_input_tokens=int(raw.get("uncached_input_tokens") or 0),
+        output_tokens=int(raw.get("output_tokens") or 0),
+        reasoning_tokens=int(raw.get("reasoning_tokens") or 0),
+        successful_calls=int(raw.get("successful_calls") or 0),
+        failed_calls=int(
+            raw.get("failed_billed_calls")
+            if raw.get("failed_billed_calls") is not None
+            else (raw.get("failed_calls") or 0)
+        ),
+    )
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    os.replace(tmp_path, path)
+
+
 def _load_jsonl_list(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
@@ -446,11 +472,31 @@ def _run_single_arm(
     gold_by_id: dict[str, dict[str, Any]],
     answer_key: dict[str, dict[str, str]],
     arm_dir: Path,
+    *,
+    resume: bool = False,
 ) -> dict[str, Any]:
     arm_dir.mkdir(parents=True, exist_ok=True)
-    calls_path = arm_dir / "calls.jsonl"
-    calls_path.write_text("", encoding="utf-8")
+    checkpoint_path = arm_dir / "checkpoint.json"
+    manifest_path = arm_dir / "manifest.json"
+    metrics_path = arm_dir / "metrics.json"
+    expected_spec_sha = spec.sha256()
 
+    if resume and manifest_path.is_file() and metrics_path.is_file() and not checkpoint_path.is_file():
+        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if existing_manifest.get("spec_sha256") != expected_spec_sha:
+            raise ValueError(
+                f"cannot resume completed bundle in {arm_dir}: spec_sha256 mismatch"
+            )
+        return json.loads(metrics_path.read_text(encoding="utf-8"))
+
+    if resume and checkpoint_path.is_file():
+        pre_ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        if pre_ckpt.get("spec_sha256") != expected_spec_sha:
+            raise ValueError(
+                f"cannot resume checkpoint in {arm_dir}: spec_sha256 mismatch"
+            )
+
+    calls_path = arm_dir / "calls.jsonl"
     saved_env = dict(os.environ)
     os.environ.update(_arm_env_overrides(arm))
     proxy: ServiceMeteringProxy | None = None
@@ -483,8 +529,9 @@ def _run_single_arm(
     keys = openrouter_keys(*key_profiles)
     billing_before = capture_key_usage(keys) if keys else None
 
+    completed_scenarios: list[str] = []
+    completed_scenario_set: set[str] = set()
     probe_records: list[dict[str, Any]] = []
-    call_records: list[dict[str, Any]] = []
     ingest_latencies: list[float] = []
     retrieve_latencies: list[float] = []
     answer_latencies: list[float] = []
@@ -493,8 +540,47 @@ def _run_single_arm(
     adapter_memory_usage = Usage()
     adapter_reported = False
     proxy_reported = False
+    prior_proxy_chat_usage = Usage()
+    prior_proxy_embedding_usage = Usage()
+    prior_proxy_provider_cost: float | None = None
     actual_agent_cost: float | None = None
     baseline_tokens = 0
+    prior_billing_segments: list[dict[str, Any]] = []
+
+    if resume and checkpoint_path.is_file():
+        ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        if ckpt.get("adapter") != adapter_label:
+            adapter.close()
+            provider.close()
+            os.environ.clear()
+            os.environ.update(saved_env)
+            raise ValueError(
+                f"cannot resume checkpoint in {arm_dir}: adapter mismatch ({ckpt.get('adapter')} != {adapter_label})"
+            )
+        completed_scenarios = list(ckpt.get("completed_scenarios") or [])
+        completed_scenario_set = set(completed_scenarios)
+        probe_records = list(ckpt.get("probe_records") or [])
+        ingest_latencies = [float(x) for x in (ckpt.get("ingest_latencies") or [])]
+        retrieve_latencies = [float(x) for x in (ckpt.get("retrieve_latencies") or [])]
+        answer_latencies = [float(x) for x in (ckpt.get("answer_latencies") or [])]
+        agent_usage = _usage_from_dict(ckpt.get("agent_usage"))
+        adapter_memory_usage = _usage_from_dict(ckpt.get("adapter_memory_usage"))
+        adapter_reported = bool(ckpt.get("adapter_reported", False))
+        proxy_reported = bool(ckpt.get("proxy_reported", False))
+        prior_proxy_chat_usage = _usage_from_dict(ckpt.get("proxy_chat_usage"))
+        prior_proxy_embedding_usage = _usage_from_dict(ckpt.get("proxy_embedding_usage"))
+        if ckpt.get("proxy_provider_cost") is not None:
+            prior_proxy_provider_cost = float(ckpt["proxy_provider_cost"])
+        if ckpt.get("actual_agent_cost") is not None:
+            actual_agent_cost = float(ckpt["actual_agent_cost"])
+        baseline_tokens = int(ckpt.get("baseline_tokens") or 0)
+        prior_billing_segments = list(ckpt.get("billing_segments") or [])
+        if not calls_path.is_file():
+            calls_path.write_text("", encoding="utf-8")
+    else:
+        calls_path.write_text("", encoding="utf-8")
+        if checkpoint_path.exists():
+            checkpoint_path.unlink()
 
     scenario_filter = set(spec.scenario_filter)
     probe_filter = set(spec.probe_filter)
@@ -506,6 +592,41 @@ def _run_single_arm(
         max_tokens=spec.agent_llm.max_tokens,
     )
 
+    completed_cleanly = False
+
+    def _build_checkpoint_payload(
+        *,
+        p_chat: Usage,
+        p_emb: Usage,
+        p_cost: float | None,
+        billing_segments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        combined_proxy_cost: float | None = None
+        if prior_proxy_provider_cost is not None or p_cost is not None:
+            combined_proxy_cost = round(
+                (prior_proxy_provider_cost or 0.0) + (p_cost or 0.0), 10
+            )
+        return {
+            "schema_version": 1,
+            "spec_sha256": expected_spec_sha,
+            "adapter": adapter_label,
+            "completed_scenarios": completed_scenarios,
+            "probe_records": probe_records,
+            "ingest_latencies": ingest_latencies,
+            "retrieve_latencies": retrieve_latencies,
+            "answer_latencies": answer_latencies,
+            "agent_usage": agent_usage.as_dict(),
+            "adapter_memory_usage": adapter_memory_usage.as_dict(),
+            "adapter_reported": adapter_reported,
+            "proxy_reported": proxy_reported,
+            "proxy_chat_usage": prior_proxy_chat_usage.add(p_chat).as_dict(),
+            "proxy_embedding_usage": prior_proxy_embedding_usage.add(p_emb).as_dict(),
+            "proxy_provider_cost": combined_proxy_cost,
+            "actual_agent_cost": actual_agent_cost,
+            "baseline_tokens": baseline_tokens,
+            "billing_segments": billing_segments,
+        }
+
     try:
         proxy = _build_proxy_for_arm(spec, arm, calls_path)
         if proxy is not None:
@@ -514,6 +635,8 @@ def _run_single_arm(
 
         for case in corpus["scenarios"]:
             if scenario_filter and case["id"] not in scenario_filter:
+                continue
+            if case["id"] in completed_scenario_set:
                 continue
             plan = public_replay({"stages": case["stages"]})
             if probe_filter:
@@ -527,6 +650,7 @@ def _run_single_arm(
 
             adapter.reset()
             history_contents: list[str] = []
+            scenario_calls: list[dict[str, Any]] = []
 
             for step in plan:
                 if step["kind"] == "ingest":
@@ -597,7 +721,7 @@ def _run_single_arm(
                     actual_agent_cost = (
                         (actual_agent_cost or 0.0) + probe_res.provider_cost_usd
                     )
-                call_records.extend(probe_res.calls)
+                scenario_calls.extend(probe_res.calls)
 
                 normalized = normalize_provider_answer(probe_res.answer, fields, view)
                 verdict = evaluate_answer(
@@ -606,16 +730,21 @@ def _run_single_arm(
 
                 agent_usd_so_far = spec.agent_llm.pricing.cost_usd(agent_usage)
                 mem_llm_so_far = (
-                    spec.memory_llm.pricing.cost_usd(proxy.chat_usage)
+                    spec.memory_llm.pricing.cost_usd(
+                        prior_proxy_chat_usage.add(proxy.chat_usage)
+                    )
                     if proxy is not None
-                    else Decimal(0)
+                    else spec.memory_llm.pricing.cost_usd(prior_proxy_chat_usage)
                 )
                 emb_so_far = (
                     spec.embedding.pricing.cost_usd(
-                        proxy.embedding_usage, is_embedding=True
+                        prior_proxy_embedding_usage.add(proxy.embedding_usage),
+                        is_embedding=True,
                     )
                     if proxy is not None
-                    else Decimal(0)
+                    else spec.embedding.pricing.cost_usd(
+                        prior_proxy_embedding_usage, is_embedding=True
+                    )
                 )
                 projected = agent_usd_so_far + mem_llm_so_far + emb_so_far
                 budget.check(projected)
@@ -637,10 +766,29 @@ def _run_single_arm(
                         "latency_ms": probe_res.latency_ms,
                     }
                 )
+
+            if scenario_calls:
+                with calls_path.open("a", encoding="utf-8") as handle:
+                    for item in scenario_calls:
+                        handle.write(
+                            json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n"
+                        )
+            completed_scenarios.append(case["id"])
+            completed_scenario_set.add(case["id"])
+            _write_json_atomic(
+                checkpoint_path,
+                _build_checkpoint_payload(
+                    p_chat=proxy.chat_usage if proxy is not None else Usage(),
+                    p_emb=proxy.embedding_usage if proxy is not None else Usage(),
+                    p_cost=proxy.provider_cost_usd if proxy is not None else None,
+                    billing_segments=prior_billing_segments,
+                ),
+            )
+        completed_cleanly = True
     finally:
-        proxy_chat_usage = proxy.chat_usage if proxy is not None else Usage()
-        proxy_embedding_usage = proxy.embedding_usage if proxy is not None else Usage()
-        proxy_provider_cost = proxy.provider_cost_usd if proxy is not None else None
+        seg_proxy_chat = proxy.chat_usage if proxy is not None else Usage()
+        seg_proxy_embedding = proxy.embedding_usage if proxy is not None else Usage()
+        seg_proxy_cost = proxy.provider_cost_usd if proxy is not None else None
         if proxy is not None:
             proxy.stop()
         adapter.close()
@@ -648,12 +796,49 @@ def _run_single_arm(
         os.environ.clear()
         os.environ.update(saved_env)
 
+        current_segment_billing: dict[str, Any]
+        if billing_before is not None and keys:
+            billing_after = capture_key_usage(keys)
+            current_segment_billing = reconcile_key_usage(billing_before, billing_after)
+        else:
+            current_segment_billing = {"status": "not_applicable"}
+
+        if not completed_cleanly and (
+            completed_scenarios or (billing_before is not None and keys)
+        ):
+            updated_segments = list(prior_billing_segments)
+            if billing_before is not None and keys:
+                updated_segments.append(current_segment_billing)
+            _write_json_atomic(
+                checkpoint_path,
+                _build_checkpoint_payload(
+                    p_chat=seg_proxy_chat,
+                    p_emb=seg_proxy_embedding,
+                    p_cost=seg_proxy_cost,
+                    billing_segments=updated_segments,
+                ),
+            )
+
+    proxy_chat_usage = prior_proxy_chat_usage.add(seg_proxy_chat)
+    proxy_embedding_usage = prior_proxy_embedding_usage.add(seg_proxy_embedding)
+    proxy_provider_cost: float | None = None
+    if prior_proxy_provider_cost is not None or seg_proxy_cost is not None:
+        proxy_provider_cost = round(
+            (prior_proxy_provider_cost or 0.0) + (seg_proxy_cost or 0.0), 10
+        )
+
     billing_summary: dict[str, Any]
-    if billing_before is not None and keys:
-        billing_after = capture_key_usage(keys)
-        billing_summary = reconcile_key_usage(billing_before, billing_after)
+    if prior_billing_segments:
+        segments = list(prior_billing_segments)
+        if billing_before is not None and keys:
+            segments.append(current_segment_billing)
+        billing_summary = (
+            combine_key_usage_segments(segments)
+            if segments
+            else {"status": "not_applicable"}
+        )
     else:
-        billing_summary = {"status": "not_applicable"}
+        billing_summary = current_segment_billing
 
     # Combine metrics across probes
     probes_passed = sum(1 for r in probe_records if r["verdict"]["success"])
@@ -881,20 +1066,18 @@ def _run_single_arm(
         ),
         encoding="utf-8",
     )
-    if call_records:
-        with calls_path.open("a", encoding="utf-8") as handle:
-            for item in call_records:
-                handle.write(
-                    json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n"
-                )
     (arm_dir / "billing.json").write_text(
         json.dumps(billing_summary, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    if checkpoint_path.exists():
+        checkpoint_path.unlink()
     return metrics
 
 
-def run_experiment(spec: ExperimentSpec, output_dir: Path) -> dict[str, Any]:
+def run_experiment(
+    spec: ExperimentSpec, output_dir: Path, *, resume: bool = False
+) -> dict[str, Any]:
     """Execute every arm in ``spec`` and write scientific bundles to ``output_dir``."""
     corpus = load_corpus(spec.corpus_path)
     rubric = json.loads(spec.rubric_path.read_text(encoding="utf-8"))
@@ -922,6 +1105,7 @@ def run_experiment(spec: ExperimentSpec, output_dir: Path) -> dict[str, Any]:
                 gold_by_id,
                 answer_key,
                 arm_dir,
+                resume=resume,
             )
         else:
             repeat_dirs: list[Path] = []
@@ -936,6 +1120,7 @@ def run_experiment(spec: ExperimentSpec, output_dir: Path) -> dict[str, Any]:
                     gold_by_id,
                     answer_key,
                     rep_dir,
+                    resume=resume,
                 )
                 repeat_dirs.append(rep_dir)
                 per_repeat.append(rep_metrics)

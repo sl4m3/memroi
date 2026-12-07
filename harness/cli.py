@@ -397,7 +397,7 @@ def _cmd_verify() -> int:
 
 def _cmd_experiment(args: argparse.Namespace) -> int:
     spec = load_experiment_spec(Path(args.spec))
-    result = run_experiment(spec, Path(args.output))
+    result = run_experiment(spec, Path(args.output), resume=bool(args.resume))
     print("")
     print(
         f"{'Adapter':<18} {'Probes':<9} {'Fields':<9} {'Model USD':<12} "
@@ -653,6 +653,11 @@ def build_parser() -> argparse.ArgumentParser:
     exp_p = sub.add_parser("experiment", help="Run a declarative ExperimentSpec JSON")
     exp_p.add_argument("spec", type=Path, help="Path to experiment JSON spec")
     exp_p.add_argument("--output", type=Path, default=ROOT / "out")
+    exp_p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume interrupted runs from scenario checkpoints without re-running completed scenarios",
+    )
 
     vb_p = sub.add_parser(
         "verify-bundle",

@@ -501,6 +501,106 @@ class StationEndToEndTest(unittest.TestCase):
             self.assertTrue(verify_bundle(arm_dir).ok)
             self.assertTrue(verify_bundle(arm_dir / "rep-1").ok)
 
+    def test_resume_skips_completed_scenarios_and_passes_verify_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_path = tmp_path / "adapter_state.json"
+            state_path.write_text(
+                json.dumps({"crash_armed": True, "reset_count": 0, "ingest_batches": 0}),
+                encoding="utf-8",
+            )
+            plugin_path = tmp_path / "crash_once_plugin.py"
+            plugin_path.write_text(
+                "\n".join(
+                    [
+                        "import json",
+                        "from pathlib import Path",
+                        f"STATE = Path({str(state_path)!r})",
+                        "class CrashOnceAdapter:",
+                        "    name = 'crash_once'",
+                        "    version = '0.1.0'",
+                        "    mode = 'live'",
+                        "    def __init__(self, **kwargs):",
+                        "        self._items = []",
+                        "    def _bump(self, key):",
+                        "        d = json.loads(STATE.read_text(encoding='utf-8'))",
+                        "        d[key] = int(d.get(key, 0)) + 1",
+                        "        STATE.write_text(json.dumps(d), encoding='utf-8')",
+                        "        return d",
+                        "    def reset(self):",
+                        "        self._items = []",
+                        "        self._bump('reset_count')",
+                        "    def ingest(self, events):",
+                        "        self._bump('ingest_batches')",
+                        "        for ev in events:",
+                        "            self._items.append(str(ev.get('content', '')))",
+                        "    def retrieve(self, query, top_k=8):",
+                        "        d = json.loads(STATE.read_text(encoding='utf-8'))",
+                        "        if d.get('crash_armed') and d.get('reset_count', 0) >= 2:",
+                        "            d['crash_armed'] = False",
+                        "            STATE.write_text(json.dumps(d), encoding='utf-8')",
+                        "            raise RuntimeError('simulated crash on scenario 2')",
+                        "        return list(self._items[:top_k])",
+                        "    def health(self):",
+                        "        return {'ok': True}",
+                        "    def close(self):",
+                        "        return None",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            spec_dict = {
+                "name": "resume-exp",
+                "suite": "real",
+                "scenario_filter": ["I1", "I2"],
+                "agent_llm": {"provider": "mock"},
+                "memory_llm": {"provider": "mock"},
+                "execution": {"agent_mode": "action_loop", "ingest_granularity": "round"},
+                "arms": [{"adapter": f"{plugin_path}:CrashOnceAdapter"}],
+            }
+            spec_path = tmp_path / "resume-spec.json"
+            spec_path.write_text(json.dumps(spec_dict), encoding="utf-8")
+            out_dir = tmp_path / "out"
+
+            from harness.spec import experiment_spec_from_dict
+            from harness.station import run_experiment
+            from harness.bundle_verify import verify_bundle
+
+            spec = experiment_spec_from_dict(spec_dict)
+            with self.assertRaises(RuntimeError):
+                run_experiment(spec, out_dir)
+
+            arm_dir = out_dir / "resume-exp" / "crash_once_plugin_CrashOnceAdapter"
+            ckpt_path = arm_dir / "checkpoint.json"
+            self.assertTrue(ckpt_path.is_file())
+            ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(ckpt["completed_scenarios"], ["I1"])
+            mid_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(mid_state["reset_count"], 2)
+
+            # Spec mismatch must refuse to resume
+            bad_spec_dict = dict(spec_dict)
+            bad_spec_dict["execution"] = {"agent_mode": "single_shot", "ingest_granularity": "round"}
+            with self.assertRaises(ValueError):
+                run_experiment(experiment_spec_from_dict(bad_spec_dict), out_dir, resume=True)
+
+            # Valid --resume must skip I1 and only reset once more (for I2)
+            rc = cli_main(["experiment", str(spec_path), "--output", str(out_dir), "--resume"])
+            self.assertEqual(rc, 0)
+            self.assertFalse(ckpt_path.exists())
+            end_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(end_state["reset_count"], 3)
+            self.assertTrue(verify_bundle(arm_dir).ok)
+
+            # Running --resume again on already completed arm returns cached metrics without running
+            rc2 = cli_main(["experiment", str(spec_path), "--output", str(out_dir), "--resume"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(
+                json.loads(state_path.read_text(encoding="utf-8"))["reset_count"], 3
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
