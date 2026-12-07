@@ -900,7 +900,7 @@ def _run_single_arm(
             bucket["fields_correct"] += n_correct
             bucket["fields_total"] += n_fields
 
-    is_baseline = arm.adapter in {"raw_history", "no_memory"}
+    is_baseline = arm.adapter in {"raw_history", "no_memory", "sqlite_fts5"}
     if is_baseline:
         cost_scope = "agent_only"
         memory_cost_status = "not_applicable"

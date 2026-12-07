@@ -11,6 +11,7 @@ from typing import Any
 from .base import Adapter
 from .no_memory import NoMemoryAdapter
 from .raw_history import RawHistoryAdapter
+from .sqlite_fts5 import SqliteFts5Adapter
 
 
 def _instantiate_with_options(
@@ -69,6 +70,8 @@ def get_adapter(
         return RawHistoryAdapter()
     if name == "no_memory":
         return NoMemoryAdapter()
+    if name == "sqlite_fts5":
+        return SqliteFts5Adapter()
     if name == "mem0":
         from .mem0 import Mem0Adapter
 
@@ -115,4 +118,10 @@ def get_adapter(
     raise ValueError(f"unknown adapter: {name}")
 
 
-__all__ = ["Adapter", "NoMemoryAdapter", "RawHistoryAdapter", "get_adapter"]
+__all__ = [
+    "Adapter",
+    "NoMemoryAdapter",
+    "RawHistoryAdapter",
+    "SqliteFts5Adapter",
+    "get_adapter",
+]

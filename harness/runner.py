@@ -247,7 +247,7 @@ def run(
 
     passed = sum(1 for record in records if record["verdict"]["success"])
     failed = len(records) - passed
-    is_baseline = adapter_name in {"raw_history", "no_memory"}
+    is_baseline = adapter_name in {"raw_history", "no_memory", "sqlite_fts5"}
     if is_baseline:
         memory_kwargs: dict[str, Any] = {
             "cost_scope": "agent_only",

@@ -425,7 +425,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 </main>
 
 <script>
-const ADAPTERS = ["no_memory","raw_history","mem0","ledgermind","cognee","hindsight","reme","supermemory_local","claude_mem","zep","http_generic"];
+const ADAPTERS = ["no_memory","raw_history","sqlite_fts5","mem0","ledgermind","cognee","hindsight","reme","supermemory_local","claude_mem","zep","http_generic"];
 let presets = [];
 let currentSpec = null;
 let pollTimer = null;
