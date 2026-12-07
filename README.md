@@ -128,23 +128,55 @@ so every command above also works by running Python from the source tree. When
 installed via `pip install -e .`, the `memroi` and `memroi-proxy` CLI
 entrypoints are also available.
 
-### One-command CLI
+### One-command CLI & Browser UI
 
-Configure once (`memroi init` writes `.env.memroi` with `0600` permissions) or
-pass provider, model, key env var, budget and multiple adapters in one command:
+Configure once (`memroi init` writes `.env.memroi` with `0600` permissions), drive
+benchmarks visually in the browser (`memroi ui --open`), or run declarative
+`ExperimentSpec` presets directly from the CLI:
 
 ```bash
+# Browser Workbench (Experiment Builder, live monitor, 5 charts, Bundle Verifier)
+python -m harness.cli ui --open
+
+# Quick single-command runs & diagnostics
 python -m harness.cli init
 python -m harness.cli run --suite mini --adapter no_memory,raw_history \
   --preset openrouter --model meta/muse-ember --api-key-env OPENROUTER_API_KEY \
   --budget 0.05
 python -m harness.cli doctor
 python -m harness.cli verify
+
+# Declarative v0.3 station experiments (supports --resume and execution.repeats > 1)
 python -m harness.cli experiment examples/specs/01-offline-mock-mini.json --output out/
+python -m harness.cli experiment examples/specs/05-custom-http-generic.json --output out/ --resume
+
+# Independent verification & 5-chart Markdown + SVG comparison report
 python -m harness.cli verify-bundle out/
 python -m harness.cli compare out/ --output out/report/
-python -m harness.cli ui --open
+
+# Scaffold and load external memory adapters without modifying core files
+python -m harness.cli scaffold-adapter my_memory --output my_memory_adapter.py
 ```
+
+#### Declarative presets & custom memory plug-ins
+
+- Ready-to-edit templates live in `examples/specs/`:
+  - `01-offline-mock-mini.json` — zero-key offline self-test on the mini suite;
+  - `02-openrouter-baselines-mini.json` — live `no_memory` vs `raw_history`;
+  - `03-openrouter-proxy-matrix-mini.json` — multi-arm `ServiceMeteringProxy` comparison;
+  - `04-real-corpus-matrix.json` — full 323-round / 24-probe real corpus template;
+  - `05-custom-http-generic.json` — generic configurable REST memory adapter (`http_generic`).
+- Plug in any external adapter without touching `memroi` source using either
+  `"adapter": "http_generic"` (configured via `adapter_options`: paths, auth headers,
+  response JSON path) or `"adapter": "my_pkg.adapter:MyAdapter"` /
+  `"/path/to/adapter.py:MyAdapter"`. Generate a compliant starter via
+  `memroi scaffold-adapter <name>`.
+- Set `"repeats": N` in `execution` to run `N` isolated replicates (`rep-1..rep-N`),
+  compute pooled + per-run `variance` (`mean`, `std`, `min`, `max`), and render
+  horizontal/vertical error bars in `accuracy-vs-cost.svg`.
+- Pass `--resume` to `memroi experiment` to continue an interrupted run from
+  per-scenario `checkpoint.json` state while stitching OpenRouter key-usage billing
+  segments cleanly via `combine_key_usage_segments()`.
 `raw_history` needs no keys. The `mem0` adapter is a thin standard-library
 HTTP client: it sends the runtime key as `X-API-Key`, read from
 `MEMROI_MEM0_API_KEY` (never committed). The compose stack sets
@@ -269,17 +301,20 @@ v0.2 preview bundle is a competitive result.
   redaction, provenance, docs.
 - **v0.2** — eight-arm adapter preview, optional usage hook, deterministic
   fallback bundles, notices. No live results and no leaderboard.
-- **v0.2.x (current main)** — added `no_memory` lower-bound control, `zep`
-  HTTP adapter, render-time field contracts for frozen probes, hardened
+- **v0.2.x** — added `no_memory` lower-bound control, `zep` HTTP adapter,
+  render-time field contracts for frozen probes, hardened
   `OpenAICompatibleProvider`, `ServiceMeteringProxy` with Identity Firewall
   (`harness/proxy.py`), OpenRouter key-usage billing reconciliation
-  (`harness/billing.py`), `memroi`/`memroi-proxy` CLI entrypoints, and GitHub
-  Actions CI. Live real-corpus runs require keys and an approved budget;
-  live LedgerMind remains owner-only on the owner's machine.
-- **v0.3** — additional adapters (Letta, LangMem, Mem0 Platform) and first
-  reproducible live `agent+memory` bundles.
+  (`harness/billing.py`), and `memroi`/`memroi-proxy` CLI entrypoints.
+- **v0.3.0 (current release)** — scientific station runner
+  (`harness/station.py`) with 5-file `memroi-0.3` bundles (`manifest.json`,
+  `metrics.json`, `probes.jsonl`, `calls.jsonl`, `billing.json`), 3-layer cost
+  accounting, `verify-bundle` & 5-chart `compare` reports, local Browser UI
+  (`memroi ui`), `http_generic` + external `module:Class` plugin SDK +
+  `scaffold-adapter`, `execution.repeats` multi-run variance with SVG error bars,
+  and crash-resilient `--resume` scenario checkpointing.
 - **v1.0** — held-out split, independent maintainers, advisory board,
-  external reproductions and variance.
+  external reproductions and leaderboard governance.
 
 ## Archive appendix
 

@@ -1,4 +1,6 @@
-# Methodology — MemROI protocol v0.2
+# Methodology — MemROI protocol v0.3
+
+*(Backward-compatible with frozen `v0.1` and `v0.2` preview/archive protocols.)*
 
 ## Design
 
@@ -163,12 +165,34 @@ the protocol end to end, and are labelled `parity_status: "non-parity"` and
 accuracy and must not be used in a comparison or leaderboard. Probe answers
 are not published because the fixture reads the public answer key.
 
+## Station Protocol Extensions (v0.3)
+
+- **Agent modes:** `action_loop` (multi-step tool-like loop recording up to
+  `max_action_steps` with up to `max_protocol_repairs` JSON format repairs; every
+  billed attempt is metered and included in totals) and `single_shot`.
+- **Per-probe prompt hashing:** Every probe record in `probes.jsonl` carries the
+  exact `rendered_prompt_sha256` and `injection_tokens` seen by the agent model.
+- **Three-layer cost accounting:** `metrics.json["costs"]` reports
+  `actual_provider_usd` (gateway-reported), `model_priced_usd` (pinned
+  per-profile pricing), and `reference_usd` (cross-model canonical price table),
+  plus optional `billing.json` OpenRouter key-level reconciliation.
+- **Multi-run statistical variance (`execution.repeats`):** Setting `repeats > 1`
+  runs isolated `rep-1..rep-N` replicates from fresh resets, computes `mean`,
+  sample `std`, `min`, and `max` across replicates, and plots error bars in
+  `accuracy-vs-cost.svg`.
+- **Crash-resilient execution (`--resume`):** Per-scenario `checkpoint.json`
+  persists completed scenario IDs, latency arrays, token usage, and billing
+  segments so interrupted runs can resume without re-ingesting finished
+  scenarios, stitching key-level billing via `combine_key_usage_segments()`.
+- **External adapter SDK:** Supports built-in REST (`http_generic` with custom
+  paths, headers, and response selectors), dynamic Python plugins
+  (`module:Class` / `path.py:Class`), and `memroi scaffold-adapter`.
+
 ## Limitations
 
-- Development corpus, not held out; one author-run pilot, no variance.
-- Manual pilot verdicts were not independently adjudicated.
-- Memory-service cost is unmetered unless an adapter explicitly reports
-  usage; `total_usd` is agent-side only and is not full lifecycle cost.
-- No live Mem0 run was verified in the release environment; the mock fallback
-  is a harness self-test, not a Mem0 result.
-- No external reproductions or third-party submissions in v0.1.
+- Real corpus is a development set (`12` scenarios / `24` probes), not a hidden
+  held-out split; independent reproduction governance is targeted for v1.0.
+- Offline mock fixture (`agent_llm.provider = "mock"`) is a harness self-test,
+  not an empirical measurement of a memory system or model.
+- Memory-service cost stays explicitly `"unmetered"` when an arm uses neither
+  `ServiceMeteringProxy` nor `drain_usage()`.

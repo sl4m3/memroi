@@ -1,25 +1,45 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-06
 
-- Added render-time field contracts (`apply_field_contracts()` in
-  `harness/schema.py`) for `E2-P2` (`earlier_failure`), `E3-P1`, and `E3-P2`
-  without mutating the published corpus.
-- Added `no_memory` lower-bound control baseline (`adapters/no_memory.py`).
-- Hardened `OpenAICompatibleProvider` with reasoning-block/code-fence stripping
-  (`parse_json_object_response()`), `response_format: {"type": "json_object"}`
-  with HTTP `400`/`422` fallback, and HTTP `429`/`5xx` retries respecting
-  `Retry-After`.
-- Added `ServiceMeteringProxy` with Identity Firewall (`harness/proxy.py` and
-  `memroi-proxy` CLI) and wired `memory_proxy` into `harness/runner.py`
-  (`cost_scope: "agent+memory"`, `memory_cost_status: "proxy_metered"`,
-  `metering_point: "provider_boundary+service_proxy"`).
-- Added OpenRouter key-usage billing reconciliation (`harness/billing.py`).
-- Added `zep` HTTP adapter (`adapters/zep.py`) supporting Zep CE `v1` and `v2`
-  plus deterministic offline fallback (`MEMROI_ZEP_MOCK=1`).
-- Added `memroi` and `memroi-proxy` console script entrypoints in
-  `pyproject.toml`, plus `memroi verify-bundle` and `memroi compare` (leaderboard
-  Markdown + SVG reports).
+Scientific benchmark station, plug-in SDK, browser workbench, multi-run variance,
+and crash-resilient execution release.
+
+- **Scientific station & `memroi-0.3` bundles (`harness/station.py`, `harness/spec.py`):**
+  Declarative `ExperimentSpec` configuration with deterministic `spec_sha256`,
+  round/event ingest granularity, `action_loop` / `single_shot` agent modes,
+  `rendered_prompt_sha256` per probe, three-layer cost accounting
+  (`actual_provider_usd`, `model_priced_usd`, `reference_usd`), latency
+  percentiles (`p50`/`p95`), and 5-file bundles (`manifest.json`, `metrics.json`,
+  `probes.jsonl`, `calls.jsonl`, `billing.json`).
+- **Browser Workbench (`memroi ui`, `harness/ui.py`):** Self-contained offline
+  web GUI with Experiment Builder, preset specs (`examples/specs/01..05`),
+  custom adapter & `adapter_options` table editor, live run status, 5
+  interactive charts, report exporter, and one-click Bundle Verifier.
+- **Verification & 5-chart comparison (`memroi verify-bundle`, `memroi compare`):**
+  Independent bundle integrity checker (recomputing accuracy, error taxonomy, and
+  tokens from `probes.jsonl`, checking digests, metering scope, and secret
+  redaction) plus cross-arm parity checks, GFM leaderboard tables, and 5 SVG
+  charts (`accuracy-vs-cost.svg`, `cost-breakdown.svg`, `token-breakdown.svg`,
+  `latency-profile.svg`, `error-taxonomy.svg`).
+- **External Memory Plug-in SDK:** Configurable REST `http_generic` adapter
+  (`adapters/http_generic.py`), dynamic `module:Class` / `path.py:Class` external
+  loader (`adapters/__init__.py`), `ArmSpec.adapter_options`, and `memroi
+  scaffold-adapter <name>` generator.
+- **Statistical rigor & crash resilience:** `execution.repeats >= 1` executing
+  isolated `rep-1..rep-N` replicates with pooled + per-run `variance` (`mean`,
+  `std`, `min`, `max`) and SVG horizontal/vertical error bars; per-scenario
+  `checkpoint.json` and `memroi experiment --resume` skipping completed
+  scenarios while stitching OpenRouter billing segments via
+  `combine_key_usage_segments()`.
+- **Adapters, proxy, and provider hardening:** Added `no_memory` control
+  baseline (`adapters/no_memory.py`), `zep` adapter (`adapters/zep.py`), live
+  HTTP contract fixes for `reme` and `supermemory_local`, `ServiceMeteringProxy`
+  with Identity Firewall (`harness/proxy.py`, `memroi-proxy`), OpenRouter billing
+  reconciliation (`harness/billing.py`), `apply_field_contracts()` for `E2-P2` /
+  `E3-P1` / `E3-P2`, hardened `OpenAICompatibleProvider` retry/parse logic, and
+  `memroi` CLI (`init`, `run`, `doctor`, `proxy`, `verify`, `experiment`,
+  `verify-bundle`, `compare`, `ui`, `scaffold-adapter`).
 
 ## 0.2.0 — 2026-12-06
 
