@@ -388,30 +388,53 @@ class ServiceMeteringProxy:
                 headers = {"Content-Type": "application/json"}
                 if upstream.api_key:
                     headers["Authorization"] = f"Bearer {upstream.api_key}"
-                req = urllib.request.Request(
-                    target_url,
-                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
                 started = time.monotonic()
                 content_type = "application/json"
-                try:
-                    with urllib.request.urlopen(req, timeout=upstream.timeout_s) as resp:
-                        status_code = resp.status
-                        content_type = resp.headers.get(
-                            "Content-Type", "application/json"
-                        )
-                        resp_bytes = resp.read()
-                except urllib.error.HTTPError as exc:
-                    status_code = exc.code
-                    content_type = (
-                        exc.headers.get("Content-Type", "application/json")
-                        if exc.headers
-                        else "application/json"
+                status_code = 502
+                resp_bytes = b""
+                transient_codes = {429, 502, 503, 504, 529}
+                max_proxy_retries = 5
+                net_exc: Exception | None = None
+                for attempt in range(max_proxy_retries + 1):
+                    req = urllib.request.Request(
+                        target_url,
+                        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
                     )
-                    resp_bytes = exc.read()
-                except (urllib.error.URLError, TimeoutError) as exc:
+                    net_exc = None
+                    try:
+                        with urllib.request.urlopen(req, timeout=upstream.timeout_s) as resp:
+                            status_code = resp.status
+                            content_type = resp.headers.get(
+                                "Content-Type", "application/json"
+                            )
+                            resp_bytes = resp.read()
+                        break
+                    except urllib.error.HTTPError as exc:
+                        status_code = exc.code
+                        content_type = (
+                            exc.headers.get("Content-Type", "application/json")
+                            if exc.headers
+                            else "application/json"
+                        )
+                        resp_bytes = exc.read()
+                        if status_code in transient_codes and attempt < max_proxy_retries:
+                            raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+                            try:
+                                delay = min(30.0, max(0.5, float(raw_ra))) if raw_ra else min(30.0, 1.0 * (2**attempt))
+                            except ValueError:
+                                delay = min(30.0, 1.0 * (2**attempt))
+                            time.sleep(delay)
+                            continue
+                        break
+                    except (urllib.error.URLError, TimeoutError) as exc:
+                        net_exc = exc
+                        if attempt < max_proxy_retries:
+                            time.sleep(min(30.0, 1.0 * (2**attempt)))
+                            continue
+                        break
+                if net_exc is not None:
                     latency_ms = (time.monotonic() - started) * 1000.0
                     owner._record_call(
                         operation=operation,
@@ -422,7 +445,7 @@ class ServiceMeteringProxy:
                         is_embedding=is_embedding,
                     )
                     self._send_json(
-                        502, {"error": "upstream_error", "detail": type(exc).__name__}
+                        502, {"error": "upstream_error", "detail": type(net_exc).__name__}
                     )
                     return
 
