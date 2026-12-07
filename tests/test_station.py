@@ -536,10 +536,14 @@ class StationEndToEndTest(unittest.TestCase):
                         "            self._items.append(str(ev.get('content', '')))",
                         "    def retrieve(self, query, top_k=8):",
                         "        d = json.loads(STATE.read_text(encoding='utf-8'))",
-                        "        if d.get('crash_armed') and d.get('reset_count', 0) >= 2:",
-                        "            d['crash_armed'] = False",
+                        "        # Crash on 2nd probe of scenario 2 (after I2-P1 finished)",
+                        "        if d.get('reset_count', 0) >= 2:",
+                        "            d['s2_retrieves'] = int(d.get('s2_retrieves', 0)) + 1",
                         "            STATE.write_text(json.dumps(d), encoding='utf-8')",
-                        "            raise RuntimeError('simulated crash on scenario 2')",
+                        "            if d.get('crash_armed') and d['s2_retrieves'] >= 2:",
+                        "                d['crash_armed'] = False",
+                        "                STATE.write_text(json.dumps(d), encoding='utf-8')",
+                        "                raise RuntimeError('simulated crash mid-scenario 2')",
                         "        return list(self._items[:top_k])",
                         "    def health(self):",
                         "        return {'ok': True}",
@@ -577,6 +581,8 @@ class StationEndToEndTest(unittest.TestCase):
             self.assertTrue(ckpt_path.is_file())
             ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
             self.assertEqual(ckpt["completed_scenarios"], ["I1"])
+            # Uncommitted probe I2-P1 from crashed scenario I2 must NOT leak into checkpoint
+            self.assertEqual([p["probe_id"] for p in ckpt["probe_records"]], ["I1-P1", "I1-P2"])
             mid_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(mid_state["reset_count"], 2)
 
@@ -593,6 +599,8 @@ class StationEndToEndTest(unittest.TestCase):
             end_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(end_state["reset_count"], 3)
             self.assertTrue(verify_bundle(arm_dir).ok)
+            resumed_metrics = json.loads((arm_dir / "metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(resumed_metrics["probes_total"], 4)
 
             # Running --resume again on already completed arm returns cached metrics without running
             rc2 = cli_main(["experiment", str(spec_path), "--output", str(out_dir), "--resume"])

@@ -375,6 +375,7 @@ def _build_agent_provider(
         temperature=profile.temperature,
         route=profile.route,
         allow_fallbacks=profile.allow_fallbacks,
+        max_retries=6,
     )
 
 
@@ -610,11 +611,11 @@ def _run_single_arm(
             "schema_version": 1,
             "spec_sha256": expected_spec_sha,
             "adapter": adapter_label,
-            "completed_scenarios": completed_scenarios,
-            "probe_records": probe_records,
-            "ingest_latencies": ingest_latencies,
-            "retrieve_latencies": retrieve_latencies,
-            "answer_latencies": answer_latencies,
+            "completed_scenarios": list(completed_scenarios),
+            "probe_records": list(probe_records),
+            "ingest_latencies": list(ingest_latencies),
+            "retrieve_latencies": list(retrieve_latencies),
+            "answer_latencies": list(answer_latencies),
             "agent_usage": agent_usage.as_dict(),
             "adapter_memory_usage": adapter_memory_usage.as_dict(),
             "adapter_reported": adapter_reported,
@@ -624,8 +625,15 @@ def _run_single_arm(
             "proxy_provider_cost": combined_proxy_cost,
             "actual_agent_cost": actual_agent_cost,
             "baseline_tokens": baseline_tokens,
-            "billing_segments": billing_segments,
+            "billing_segments": list(billing_segments),
         }
+
+    last_committed_checkpoint = _build_checkpoint_payload(
+        p_chat=Usage(),
+        p_emb=Usage(),
+        p_cost=None,
+        billing_segments=prior_billing_segments,
+    )
 
     try:
         proxy = _build_proxy_for_arm(spec, arm, calls_path)
@@ -775,15 +783,13 @@ def _run_single_arm(
                         )
             completed_scenarios.append(case["id"])
             completed_scenario_set.add(case["id"])
-            _write_json_atomic(
-                checkpoint_path,
-                _build_checkpoint_payload(
-                    p_chat=proxy.chat_usage if proxy is not None else Usage(),
-                    p_emb=proxy.embedding_usage if proxy is not None else Usage(),
-                    p_cost=proxy.provider_cost_usd if proxy is not None else None,
-                    billing_segments=prior_billing_segments,
-                ),
+            last_committed_checkpoint = _build_checkpoint_payload(
+                p_chat=proxy.chat_usage if proxy is not None else Usage(),
+                p_emb=proxy.embedding_usage if proxy is not None else Usage(),
+                p_cost=proxy.provider_cost_usd if proxy is not None else None,
+                billing_segments=prior_billing_segments,
             )
+            _write_json_atomic(checkpoint_path, last_committed_checkpoint)
         completed_cleanly = True
     finally:
         seg_proxy_chat = proxy.chat_usage if proxy is not None else Usage()
@@ -809,15 +815,20 @@ def _run_single_arm(
             updated_segments = list(prior_billing_segments)
             if billing_before is not None and keys:
                 updated_segments.append(current_segment_billing)
-            _write_json_atomic(
-                checkpoint_path,
-                _build_checkpoint_payload(
-                    p_chat=seg_proxy_chat,
-                    p_emb=seg_proxy_embedding,
-                    p_cost=seg_proxy_cost,
-                    billing_segments=updated_segments,
-                ),
-            )
+            crash_ckpt = dict(last_committed_checkpoint)
+            crash_ckpt["billing_segments"] = updated_segments
+            crash_ckpt["proxy_reported"] = proxy_reported
+            crash_ckpt["proxy_chat_usage"] = prior_proxy_chat_usage.add(
+                seg_proxy_chat
+            ).as_dict()
+            crash_ckpt["proxy_embedding_usage"] = prior_proxy_embedding_usage.add(
+                seg_proxy_embedding
+            ).as_dict()
+            if prior_proxy_provider_cost is not None or seg_proxy_cost is not None:
+                crash_ckpt["proxy_provider_cost"] = round(
+                    (prior_proxy_provider_cost or 0.0) + (seg_proxy_cost or 0.0), 10
+                )
+            _write_json_atomic(checkpoint_path, crash_ckpt)
 
     proxy_chat_usage = prior_proxy_chat_usage.add(seg_proxy_chat)
     proxy_embedding_usage = prior_proxy_embedding_usage.add(seg_proxy_embedding)
