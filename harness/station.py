@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -22,7 +23,12 @@ from typing import Any
 from adapters import get_adapter
 
 from .agent import ActionLoopAgent, AgentProbeResult, run_single_shot_probe
-from .billing import capture_key_usage, openrouter_keys, reconcile_key_usage
+from .billing import (
+    capture_key_usage,
+    combine_key_usage_segments,
+    openrouter_keys,
+    reconcile_key_usage,
+)
 from .config import Config
 from .cost import Usage
 from .evaluator import evaluate_answer
@@ -47,6 +53,275 @@ def _percentile(values: list[float], pct: float) -> float:
         max(0, int(round((pct / 100.0) * (len(ordered) - 1)))),
     )
     return round(ordered[idx], 2)
+
+
+def _variance_stats(values: list[float], *, decimals: int = 8) -> dict[str, float]:
+    """Compute sample mean, standard deviation, min, and max across repeat runs."""
+    if not values:
+        return {"mean": 0.0, "std": 0.0, "min": 0.0, "max": 0.0}
+    n = len(values)
+    mean_v = sum(values) / n
+    std_v = (
+        math.sqrt(sum((v - mean_v) ** 2 for v in values) / (n - 1))
+        if n >= 2
+        else 0.0
+    )
+    return {
+        "mean": round(mean_v, decimals),
+        "std": round(std_v, decimals),
+        "min": round(min(values), decimals),
+        "max": round(max(values), decimals),
+    }
+
+
+def _sum_usage_dicts(items: list[dict[str, Any]]) -> dict[str, int]:
+    keys = (
+        "input_tokens",
+        "cached_input_tokens",
+        "uncached_input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "successful_calls",
+        "failed_billed_calls",
+        "total_tokens",
+    )
+    return {k: sum(int(item.get(k) or 0) for item in items) for k in keys}
+
+
+def _load_jsonl_list(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rows.append(json.loads(line))
+    return rows
+
+
+def _aggregate_repeat_bundles(
+    arm_dir: Path,
+    repeat_dirs: list[Path],
+    repeat_metrics: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate ``rep-1``..``rep-N`` bundles into one verified arm bundle + variance stats."""
+    arm_dir.mkdir(parents=True, exist_ok=True)
+    rep_manifests = [
+        json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        for d in repeat_dirs
+    ]
+    rep_billings = [
+        json.loads((d / "billing.json").read_text(encoding="utf-8"))
+        for d in repeat_dirs
+    ]
+
+    pooled_probes: list[dict[str, Any]] = []
+    pooled_calls: list[dict[str, Any]] = []
+    for rep_idx, rep_dir in enumerate(repeat_dirs, start=1):
+        for rec in _load_jsonl_list(rep_dir / "probes.jsonl"):
+            rec_copy = dict(rec)
+            rec_copy["repeat"] = rep_idx
+            pooled_probes.append(rec_copy)
+        for rec in _load_jsonl_list(rep_dir / "calls.jsonl"):
+            rec_copy = dict(rec)
+            rec_copy["repeat"] = rep_idx
+            pooled_calls.append(rec_copy)
+
+    first = repeat_metrics[0]
+    adapter_label = str(first["adapter"])
+    probes_passed = sum(int(m["probes_passed"]) for m in repeat_metrics)
+    probes_total = sum(int(m["probes_total"]) for m in repeat_metrics)
+    fields_correct = sum(int(m["fields_correct"]) for m in repeat_metrics)
+    fields_total = sum(int(m["fields_total"]) for m in repeat_metrics)
+
+    by_family: dict[str, dict[str, int]] = {}
+    by_checkpoint: dict[str, dict[str, int]] = {}
+    for m in repeat_metrics:
+        for dst, src in (
+            (by_family, m.get("by_family") or {}),
+            (by_checkpoint, m.get("by_checkpoint") or {}),
+        ):
+            for key, bucket in src.items():
+                cur = dst.setdefault(key, {"passed": 0, "total": 0})
+                cur["passed"] += int(bucket.get("passed") or 0)
+                cur["total"] += int(bucket.get("total") or 0)
+
+    err_keys = (
+        "stale_forbidden_fields",
+        "incorrect_fields",
+        "invalid_answers",
+        "protocol_repairs",
+    )
+    error_taxonomy = {
+        k: sum(int((m.get("error_taxonomy") or {}).get(k) or 0) for m in repeat_metrics)
+        for k in err_keys
+    }
+
+    agent_usage = _sum_usage_dicts(
+        [(m.get("tokens") or {}).get("agent") or {} for m in repeat_metrics]
+    )
+    mem_llm_raw = [(m.get("tokens") or {}).get("memory_llm") for m in repeat_metrics]
+    mem_llm_dicts = [x for x in mem_llm_raw if isinstance(x, dict)]
+    mem_llm_out: Any = (
+        _sum_usage_dicts(mem_llm_dicts) if mem_llm_dicts else mem_llm_raw[0]
+    )
+    emb_raw = [(m.get("tokens") or {}).get("embedding") for m in repeat_metrics]
+    emb_dicts = [x for x in emb_raw if isinstance(x, dict)]
+    emb_out: Any = _sum_usage_dicts(emb_dicts) if emb_dicts else emb_raw[0]
+
+    sum_cost_block = lambda block_name, key: round(
+        sum(float(((m.get("costs") or {}).get(block_name) or {}).get(key) or 0.0) for m in repeat_metrics),
+        8,
+    )
+    model_total_sum = sum_cost_block("model_priced_usd", "total")
+    actual_vals = [
+        (m.get("costs") or {}).get("actual_provider_usd") for m in repeat_metrics
+    ]
+    actual_total_sum = (
+        round(sum(float(v or 0.0) for v in actual_vals), 10)
+        if any(v is not None for v in actual_vals)
+        else None
+    )
+    baseline_tokens_sum = sum(
+        int((m.get("costs") or {}).get("baseline_input_tokens") or 0)
+        for m in repeat_metrics
+    )
+
+    n_reps = len(repeat_metrics)
+    lat_avg = lambda key: round(
+        sum(float((m.get("latency_ms") or {}).get(key) or 0.0) for m in repeat_metrics) / n_reps,
+        2,
+    )
+
+    per_rep_acc = [
+        100.0 * int(m["probes_passed"]) / int(m["probes_total"])
+        if int(m["probes_total"])
+        else 0.0
+        for m in repeat_metrics
+    ]
+    per_rep_field_acc = [
+        100.0 * int(m["fields_correct"]) / int(m["fields_total"])
+        if int(m["fields_total"])
+        else 0.0
+        for m in repeat_metrics
+    ]
+    per_rep_model_usd = [
+        float(((m.get("costs") or {}).get("model_priced_usd") or {}).get("total") or 0.0)
+        for m in repeat_metrics
+    ]
+    per_rep_ret_p50 = [
+        float((m.get("latency_ms") or {}).get("retrieve_p50") or 0.0)
+        for m in repeat_metrics
+    ]
+    variance: dict[str, Any] = {
+        "repeats": n_reps,
+        "repeat_dirs": [d.name for d in repeat_dirs],
+        "accuracy_pct": _variance_stats(per_rep_acc, decimals=2),
+        "field_accuracy_pct": _variance_stats(per_rep_field_acc, decimals=2),
+        "model_total_usd": _variance_stats(per_rep_model_usd, decimals=8),
+        "retrieve_p50_ms": _variance_stats(per_rep_ret_p50, decimals=2),
+    }
+    if all(v is not None for v in actual_vals):
+        variance["actual_provider_usd"] = _variance_stats(
+            [float(v) for v in actual_vals], decimals=8
+        )
+
+    manifest = dict(rep_manifests[0])
+    manifest["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
+    arm_meta = dict(manifest.get("arm") or {})
+    arm_meta["repeats"] = n_reps
+    manifest["arm"] = arm_meta
+
+    first_costs = first.get("costs") or {}
+    metrics = {
+        "adapter": adapter_label,
+        "probes_passed": probes_passed,
+        "probes_total": probes_total,
+        "fields_correct": fields_correct,
+        "fields_total": fields_total,
+        "by_family": by_family,
+        "by_checkpoint": by_checkpoint,
+        "error_taxonomy": error_taxonomy,
+        "variance": variance,
+        "tokens": {
+            "agent": agent_usage,
+            "memory_llm": mem_llm_out,
+            "embedding": emb_out,
+            "cache_hit_rate": (
+                round(agent_usage["cached_input_tokens"] / agent_usage["input_tokens"], 6)
+                if agent_usage["input_tokens"]
+                else 0.0
+            ),
+        },
+        "costs": {
+            "cost_scope": first_costs.get("cost_scope"),
+            "memory_cost_status": first_costs.get("memory_cost_status"),
+            "actual_provider_usd": actual_total_sum,
+            "model_priced_usd": {
+                "agent": sum_cost_block("model_priced_usd", "agent"),
+                "memory_llm": sum_cost_block("model_priced_usd", "memory_llm"),
+                "embedding": sum_cost_block("model_priced_usd", "embedding"),
+                "total": model_total_sum,
+            },
+            "reference_usd": {
+                "agent": sum_cost_block("reference_usd", "agent"),
+                "memory_llm": sum_cost_block("reference_usd", "memory_llm"),
+                "embedding": sum_cost_block("reference_usd", "embedding"),
+                "total": sum_cost_block("reference_usd", "total"),
+            },
+            "cost_per_correct_probe": (
+                round(model_total_sum / probes_passed, 8) if probes_passed else None
+            ),
+            "cost_per_correct_field": (
+                round(model_total_sum / fields_correct, 8) if fields_correct else None
+            ),
+            "baseline_input_tokens": baseline_tokens_sum,
+            "token_amplification_vs_raw_history": (
+                round(agent_usage["input_tokens"] / baseline_tokens_sum, 6)
+                if baseline_tokens_sum
+                else 0.0
+            ),
+        },
+        "latency_ms": {
+            "ingest_total": round(
+                sum(float((m.get("latency_ms") or {}).get("ingest_total") or 0.0) for m in repeat_metrics),
+                2,
+            ),
+            "ingest_p50": lat_avg("ingest_p50"),
+            "ingest_p95": lat_avg("ingest_p95"),
+            "retrieve_p50": lat_avg("retrieve_p50"),
+            "retrieve_p95": lat_avg("retrieve_p95"),
+            "answer_p50": lat_avg("answer_p50"),
+            "answer_p95": lat_avg("answer_p95"),
+        },
+    }
+
+    billing_combined = combine_key_usage_segments(rep_billings)
+    (arm_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (arm_dir / "metrics.json").write_text(
+        json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (arm_dir / "probes.jsonl").write_text(
+        "".join(
+            json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n"
+            for rec in pooled_probes
+        ),
+        encoding="utf-8",
+    )
+    if pooled_calls:
+        (arm_dir / "calls.jsonl").write_text(
+            "".join(
+                json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n"
+                for rec in pooled_calls
+            ),
+            encoding="utf-8",
+        )
+    (arm_dir / "billing.json").write_text(
+        json.dumps(billing_combined, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return metrics
 
 
 def _checkpoint_label(probe_id: str) -> str:
@@ -635,16 +910,36 @@ def run_experiment(spec: ExperimentSpec, output_dir: Path) -> dict[str, Any]:
 
     exp_dir = output_dir / spec.name
     arm_metrics: list[dict[str, Any]] = []
+    repeats = max(1, int(spec.execution.repeats))
     for arm in spec.arms:
-        metrics = _run_single_arm(
-            spec,
-            arm,
-            corpus,
-            rubric_by_id,
-            gold_by_id,
-            answer_key,
-            exp_dir / _safe_arm_dirname(arm.adapter),
-        )
+        arm_dir = exp_dir / _safe_arm_dirname(arm.adapter)
+        if repeats == 1:
+            metrics = _run_single_arm(
+                spec,
+                arm,
+                corpus,
+                rubric_by_id,
+                gold_by_id,
+                answer_key,
+                arm_dir,
+            )
+        else:
+            repeat_dirs: list[Path] = []
+            per_repeat: list[dict[str, Any]] = []
+            for rep_idx in range(1, repeats + 1):
+                rep_dir = arm_dir / f"rep-{rep_idx}"
+                rep_metrics = _run_single_arm(
+                    spec,
+                    arm,
+                    corpus,
+                    rubric_by_id,
+                    gold_by_id,
+                    answer_key,
+                    rep_dir,
+                )
+                repeat_dirs.append(rep_dir)
+                per_repeat.append(rep_metrics)
+            metrics = _aggregate_repeat_bundles(arm_dir, repeat_dirs, per_repeat)
         arm_metrics.append(metrics)
 
     return {"experiment": spec.name, "output_dir": str(exp_dir), "arms": arm_metrics}

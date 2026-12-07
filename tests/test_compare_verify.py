@@ -192,6 +192,35 @@ class BundleVerifyAndCompareTest(unittest.TestCase):
                 spec = load_experiment_spec(path)
                 self.assertTrue(len(spec.sha256()) == 64)
 
+    def test_compare_renders_variance_error_bars_and_mean_std(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundles = self._build_two_arm_bundles(Path(tmp))
+            # Inject variance metadata (repeats=3) into raw_history metrics
+            raw_dir = [b for b in bundles if b.name == "raw_history"][0]
+            metrics_path = raw_dir / "metrics.json"
+            m = json.loads(metrics_path.read_text(encoding="utf-8"))
+            m["variance"] = {
+                "repeats": 3,
+                "repeat_dirs": ["rep-1", "rep-2", "rep-3"],
+                "accuracy_pct": {"mean": 88.89, "std": 11.11, "min": 66.67, "max": 100.0},
+                "field_accuracy_pct": {"mean": 91.0, "std": 9.0, "min": 80.0, "max": 100.0},
+                "model_total_usd": {"mean": 0.004, "std": 0.001, "min": 0.003, "max": 0.005},
+                "retrieve_p50_ms": {"mean": 12.0, "std": 2.0, "min": 10.0, "max": 14.0},
+            }
+            metrics_path.write_text(json.dumps(m), encoding="utf-8")
+
+            comparison = compare_bundles(bundles, verify=True)
+            md = render_markdown(comparison)
+            self.assertIn("88.9% ± 11.1%, n=3", md)
+            self.assertIn("$0.004000 ± $0.001000", md)
+
+            svg = render_accuracy_vs_cost_svg(comparison)
+            self.assertIn("88.9% ± 11.1%, $0.0040, n=3", svg)
+            # Both horizontal & vertical error-bar whiskers use opacity="0.75"
+            self.assertGreaterEqual(svg.count('opacity="0.75"'), 6)
+            root = ET.fromstring(svg)
+            self.assertTrue(root.tag.endswith("svg"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -90,9 +90,20 @@ def discover_bundles(paths: Sequence[Path]) -> list[Path]:
         if (target / "manifest.json").is_file() and (target / "metrics.json").is_file():
             _add(target)
             continue
+        resolved_target = target.resolve()
         for manifest_path in sorted(target.rglob("manifest.json")):
-            parent = manifest_path.parent
-            if (parent / "metrics.json").is_file():
+            parent = manifest_path.parent.resolve()
+            if not (parent / "metrics.json").is_file():
+                continue
+            # Skip nested rep-k bundles when an outer aggregated arm bundle exists.
+            anc = parent.parent
+            nested_under_bundle = False
+            while anc != resolved_target and resolved_target in anc.parents:
+                if (anc / "manifest.json").is_file() and (anc / "metrics.json").is_file():
+                    nested_under_bundle = True
+                    break
+                anc = anc.parent
+            if not nested_under_bundle:
                 _add(parent)
     return found
 

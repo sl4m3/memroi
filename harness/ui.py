@@ -278,6 +278,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           <label>Injection Token Cap <input id="f-cap" type="number" min="1"/></label>
           <label>Max Action Steps <input id="f-steps" type="number" min="1"/></label>
           <label>Max Repairs <input id="f-repairs" type="number" min="0"/></label>
+          <label>Repeats <input id="f-repeats" type="number" min="1"/></label>
           <label>Budget Cap USD <input id="f-budget" type="text"/></label>
         </div>
       </div>
@@ -471,6 +472,7 @@ function populateForm(spec) {
   document.getElementById("f-cap").value = ex.injection_token_cap ?? 4096;
   document.getElementById("f-steps").value = ex.max_action_steps ?? 16;
   document.getElementById("f-repairs").value = ex.max_protocol_repairs ?? 2;
+  document.getElementById("f-repeats").value = ex.repeats ?? 1;
   document.getElementById("f-budget").value = ex.budget_cap_usd ?? "";
 
   const fillLlm = (p, llm) => {
@@ -544,6 +546,7 @@ function readFormSpec() {
     max_attempts: 1,
     max_action_steps: parseInt(document.getElementById("f-steps").value || "16", 10),
     max_protocol_repairs: parseInt(document.getElementById("f-repairs").value || "2", 10),
+    repeats: Math.max(1, parseInt(document.getElementById("f-repeats").value || "1", 10)),
     budget_cap_usd: budgetVal ? budgetVal : null,
   };
   base.agent_llm = readLlm("a");

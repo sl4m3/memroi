@@ -461,6 +461,46 @@ class StationEndToEndTest(unittest.TestCase):
             self.assertTrue((out_dir / "cli-offline-exp" / "no_memory" / "metrics.json").is_file())
             self.assertTrue((out_dir / "cli-offline-exp" / "raw_history" / "metrics.json").is_file())
 
+    def test_repeats_runs_multiple_replicates_and_aggregates_variance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "repeats-spec.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "name": "repeats-exp",
+                        "suite": "mini",
+                        "agent_llm": {"provider": "mock"},
+                        "memory_llm": {"provider": "mock"},
+                        "execution": {
+                            "agent_mode": "action_loop",
+                            "ingest_granularity": "round",
+                            "repeats": 3,
+                        },
+                        "arms": [{"adapter": "raw_history"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = Path(tmp) / "out"
+            rc = cli_main(["experiment", str(spec_path), "--output", str(out_dir)])
+            self.assertEqual(rc, 0)
+            arm_dir = out_dir / "repeats-exp" / "raw_history"
+            for idx in (1, 2, 3):
+                self.assertTrue((arm_dir / f"rep-{idx}" / "metrics.json").is_file())
+            metrics = json.loads((arm_dir / "metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(metrics["probes_total"], 9)
+            self.assertEqual(metrics["probes_passed"], 9)
+            self.assertEqual(metrics["variance"]["repeats"], 3)
+            self.assertEqual(metrics["variance"]["accuracy_pct"]["mean"], 100.0)
+            self.assertEqual(metrics["variance"]["accuracy_pct"]["std"], 0.0)
+
+            from harness.bundle_verify import discover_bundles, verify_bundle
+
+            discovered = discover_bundles([out_dir / "repeats-exp"])
+            self.assertEqual(discovered, [arm_dir.resolve()])
+            self.assertTrue(verify_bundle(arm_dir).ok)
+            self.assertTrue(verify_bundle(arm_dir / "rep-1").ok)
+
 
 if __name__ == "__main__":
     unittest.main()

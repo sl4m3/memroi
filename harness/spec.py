@@ -241,6 +241,7 @@ class ExecutionPolicy:
     max_action_steps: int = 16
     max_protocol_repairs: int = 2
     budget_cap_usd: Decimal | None = None
+    repeats: int = 1
 
     def __post_init__(self) -> None:
         if self.agent_mode not in VALID_AGENT_MODES:
@@ -261,6 +262,8 @@ class ExecutionPolicy:
             raise ValueError("max_protocol_repairs must be >= 0")
         if self.budget_cap_usd is not None and self.budget_cap_usd <= 0:
             raise ValueError("budget_cap_usd must be positive")
+        if self.repeats < 1:
+            raise ValueError("repeats must be >= 1")
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> "ExecutionPolicy":
@@ -277,10 +280,11 @@ class ExecutionPolicy:
             max_action_steps=int(raw.get("max_action_steps", 16)),
             max_protocol_repairs=int(raw.get("max_protocol_repairs", 2)),
             budget_cap_usd=cap,
+            repeats=int(raw.get("repeats", 1)),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "agent_mode": self.agent_mode,
             "ingest_granularity": self.ingest_granularity,
             "top_k": self.top_k,
@@ -292,6 +296,9 @@ class ExecutionPolicy:
                 str(self.budget_cap_usd) if self.budget_cap_usd is not None else None
             ),
         }
+        if self.repeats != 1:
+            out["repeats"] = self.repeats
+        return out
 
 
 @dataclass(frozen=True)

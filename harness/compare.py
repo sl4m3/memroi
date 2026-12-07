@@ -50,6 +50,33 @@ def _extract_arm_summary(
     fields_correct = int(metrics.get("fields_correct") or 0)
     fields_total = int(metrics.get("fields_total") or 0)
 
+    variance = metrics.get("variance") if isinstance(metrics.get("variance"), dict) else None
+    repeats = max(1, int((variance or {}).get("repeats") or arm_meta.get("repeats") or 1))
+    accuracy_pct = (
+        float((variance.get("accuracy_pct") or {}).get("mean"))
+        if variance and isinstance(variance.get("accuracy_pct"), dict)
+        else (round(100.0 * probes_passed / probes_total, 2) if probes_total else 0.0)
+    )
+    field_accuracy_pct = (
+        float((variance.get("field_accuracy_pct") or {}).get("mean"))
+        if variance and isinstance(variance.get("field_accuracy_pct"), dict)
+        else (round(100.0 * fields_correct / fields_total, 2) if fields_total else 0.0)
+    )
+    model_total_mean = (
+        float((variance.get("model_total_usd") or {}).get("mean"))
+        if variance and isinstance(variance.get("model_total_usd"), dict)
+        else float(model_usd.get("total") or 0.0)
+    )
+    actual_mean = (
+        float((variance.get("actual_provider_usd") or {}).get("mean"))
+        if variance and isinstance(variance.get("actual_provider_usd"), dict)
+        else (
+            round(float(costs["actual_provider_usd"]) / repeats, 10)
+            if costs.get("actual_provider_usd") is not None
+            else None
+        )
+    )
+
     return {
         "adapter": str(metrics.get("adapter") or arm_meta.get("adapter") or target.name),
         "bundle_dir": str(target),
@@ -61,6 +88,8 @@ def _extract_arm_summary(
         "verified": verification.ok if verification is not None else None,
         "verification": verification.to_dict() if verification is not None else None,
         "suite": spec.get("suite"),
+        "repeats": repeats,
+        "variance": variance,
         "corpus_sha256": manifest.get("corpus_sha256"),
         "rubric_sha256": manifest.get("rubric_sha256"),
         "agent_model": agent_llm.get("model"),
@@ -72,22 +101,18 @@ def _extract_arm_summary(
         "ingest_granularity": execution.get("ingest_granularity"),
         "probes_passed": probes_passed,
         "probes_total": probes_total,
-        "accuracy_pct": (
-            round(100.0 * probes_passed / probes_total, 2) if probes_total else 0.0
-        ),
+        "accuracy_pct": accuracy_pct,
         "fields_correct": fields_correct,
         "fields_total": fields_total,
-        "field_accuracy_pct": (
-            round(100.0 * fields_correct / fields_total, 2) if fields_total else 0.0
-        ),
+        "field_accuracy_pct": field_accuracy_pct,
         "cost_scope": costs.get("cost_scope"),
         "memory_cost_status": costs.get("memory_cost_status"),
-        "model_agent_usd": float(model_usd.get("agent") or 0.0),
-        "model_memory_usd": float(model_usd.get("memory_llm") or 0.0),
-        "model_embedding_usd": float(model_usd.get("embedding") or 0.0),
-        "model_total_usd": float(model_usd.get("total") or 0.0),
-        "reference_total_usd": float(ref_usd.get("total") or 0.0),
-        "actual_provider_usd": costs.get("actual_provider_usd"),
+        "model_agent_usd": float(model_usd.get("agent") or 0.0) / repeats,
+        "model_memory_usd": float(model_usd.get("memory_llm") or 0.0) / repeats,
+        "model_embedding_usd": float(model_usd.get("embedding") or 0.0) / repeats,
+        "model_total_usd": model_total_mean,
+        "reference_total_usd": float(ref_usd.get("total") or 0.0) / repeats,
+        "actual_provider_usd": actual_mean,
         "billed_key_delta_usd": billing.get("billed_key_delta_usd"),
         "billing_status": billing.get("status"),
         "token_amplification_vs_raw_history": costs.get(
@@ -184,16 +209,28 @@ def render_markdown(comparison: dict[str, Any]) -> str:
             if arm.get("billing_status") == "known"
             else str(arm.get("billing_status") or "-")
         )
+        var = arm.get("variance") or {}
+        repeats = int(arm.get("repeats") or 1)
+        acc_std = float((var.get("accuracy_pct") or {}).get("std") or 0.0)
+        cost_std = float((var.get("model_total_usd") or {}).get("std") or 0.0)
+        probes_cell = (
+            f"{arm['probes_passed']}/{arm['probes_total']} ({arm['accuracy_pct']:.1f}% ± {acc_std:.1f}%, n={repeats})"
+            if repeats > 1
+            else f"{arm['probes_passed']}/{arm['probes_total']} ({arm['accuracy_pct']:.1f}%)"
+        )
+        musd_cell = (
+            f"{_fmt_usd(arm['model_total_usd'])} ± {_fmt_usd(cost_std)}"
+            if repeats > 1
+            else _fmt_usd(arm["model_total_usd"])
+        )
         lines.append(
-            "| {adapter} ({version}) | {pp}/{pt} ({pct:.1f}%) | {fc}/{ft} | {musd} | {ausd} | {busd} | {scope} | {parity} | {ver} |".format(
+            "| {adapter} ({version}) | {probes_cell} | {fc}/{ft} | {musd} | {ausd} | {busd} | {scope} | {parity} | {ver} |".format(
                 adapter=arm["adapter"],
                 version=arm.get("adapter_version") or "?",
-                pp=arm["probes_passed"],
-                pt=arm["probes_total"],
-                pct=arm["accuracy_pct"],
+                probes_cell=probes_cell,
                 fc=arm["fields_correct"],
                 ft=arm["fields_total"],
-                musd=_fmt_usd(arm["model_total_usd"]),
+                musd=musd_cell,
                 ausd=_fmt_usd(arm["actual_provider_usd"]),
                 busd=billed_str,
                 scope=arm.get("cost_scope") or "-",
@@ -307,7 +344,14 @@ def render_accuracy_vs_cost_svg(comparison: dict[str, Any]) -> str:
     plot_w = width - left - right
     plot_h = height - top - bottom
 
-    max_cost = max([float(arm["model_total_usd"]) for arm in arms] + [0.001])
+    max_cost = max(
+        [
+            float(arm["model_total_usd"])
+            + float(((arm.get("variance") or {}).get("model_total_usd") or {}).get("std") or 0.0)
+            for arm in arms
+        ]
+        + [0.001]
+    )
     x_max = max_cost * 1.18 if max_cost > 0 else 0.01
 
     parts = _svg_header(
@@ -381,9 +425,40 @@ def render_accuracy_vs_cost_svg(comparison: dict[str, Any]) -> str:
 
         anchor = "end" if cx > left + plot_w * 0.72 else "start"
         dx = -10 if anchor == "end" else 10
-        label = escape(
-            f"{arm['adapter']} ({arm['probes_passed']}/{arm['probes_total']}, ${arm['model_total_usd']:.4f})"
+        var = arm.get("variance") or {}
+        cost_std = float((var.get("model_total_usd") or {}).get("std") or 0.0)
+        acc_std = float((var.get("accuracy_pct") or {}).get("std") or 0.0)
+        repeats = int(arm.get("repeats") or 1)
+        if cost_std > 0:
+            x_lo = left + plot_w * (max(0.0, float(arm["model_total_usd"]) - cost_std) / x_max)
+            x_hi = left + plot_w * ((float(arm["model_total_usd"]) + cost_std) / x_max)
+            parts.append(
+                f'<line x1="{x_lo:.1f}" y1="{cy:.1f}" x2="{x_hi:.1f}" y2="{cy:.1f}" stroke="{color}" stroke-width="1.5" opacity="0.75"/>'
+            )
+            parts.append(
+                f'<line x1="{x_lo:.1f}" y1="{cy - 4:.1f}" x2="{x_lo:.1f}" y2="{cy + 4:.1f}" stroke="{color}" stroke-width="1.5" opacity="0.75"/>'
+            )
+            parts.append(
+                f'<line x1="{x_hi:.1f}" y1="{cy - 4:.1f}" x2="{x_hi:.1f}" y2="{cy + 4:.1f}" stroke="{color}" stroke-width="1.5" opacity="0.75"/>'
+            )
+        if acc_std > 0:
+            y_hi = top + plot_h * (1.0 - min(100.0, float(arm["accuracy_pct"]) + acc_std) / 100.0)
+            y_lo = top + plot_h * (1.0 - max(0.0, float(arm["accuracy_pct"]) - acc_std) / 100.0)
+            parts.append(
+                f'<line x1="{cx:.1f}" y1="{y_hi:.1f}" x2="{cx:.1f}" y2="{y_lo:.1f}" stroke="{color}" stroke-width="1.5" opacity="0.75"/>'
+            )
+            parts.append(
+                f'<line x1="{cx - 4:.1f}" y1="{y_hi:.1f}" x2="{cx + 4:.1f}" y2="{y_hi:.1f}" stroke="{color}" stroke-width="1.5" opacity="0.75"/>'
+            )
+            parts.append(
+                f'<line x1="{cx - 4:.1f}" y1="{y_lo:.1f}" x2="{cx + 4:.1f}" y2="{y_lo:.1f}" stroke="{color}" stroke-width="1.5" opacity="0.75"/>'
+            )
+        label_str = (
+            f"{arm['adapter']} ({arm['accuracy_pct']:.1f}% ± {acc_std:.1f}%, ${arm['model_total_usd']:.4f}, n={repeats})"
+            if repeats > 1
+            else f"{arm['adapter']} ({arm['probes_passed']}/{arm['probes_total']}, ${arm['model_total_usd']:.4f})"
         )
+        label = escape(label_str)
         parts.append(
             f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="6.5" fill="{color}" stroke="#ffffff" stroke-width="1.5"/>'
         )
