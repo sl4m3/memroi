@@ -417,11 +417,12 @@ def test_live_payload_has_route_reasoning_and_usage(monkeypatch) -> None:
         "only": ["google-vertex/global"],
         "allow_fallbacks": False,
     }
-    assert payload["reasoning_effort"] == "low"
-    assert "reasoning" not in payload
+    assert payload["reasoning"] == {"effort": "low"}
+    assert "reasoning_effort" not in payload
     assert payload["response_format"]["type"] == "json_schema"
     assert payload["max_tokens"] == 4096
     record = provider.records[-1]
+    assert record["reasoning_style"] == "nested_openrouter"
     assert record["usage"]["reasoning_tokens"] == 30
     assert record["usage"]["completion_tokens"] == 50
     assert record["cost_usd"] == pytest.approx((100 * 0.10 + 50 * 0.50) / 1_000_000)
@@ -429,10 +430,17 @@ def test_live_payload_has_route_reasoning_and_usage(monkeypatch) -> None:
     assert "content_digest" in record and "content" not in record
 
     captured.clear()
-    provider.base_url = "https://api.example.com/v1"
-    provider.act(messages, task_id="P1", step=2, output_contract=contract)
+    flat = OpenAICompatibleChatProvider(
+        base_url="https://api.example.com/v1",
+        model="test-model",
+        api_key_env="MEMROI_PAYLOAD_TEST_KEY",
+        guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
+        reasoning_effort="low",
+    )
+    flat.act(messages, task_id="P1", step=1, output_contract=contract)
     assert captured[0]["reasoning_effort"] == "low"
     assert "reasoning" not in captured[0]
+    assert flat.records[-1]["reasoning_style"] == "flat"
 
 
 def test_live_retries_once_without_reasoning_on_http_400(monkeypatch) -> None:
@@ -472,9 +480,10 @@ def test_live_retries_once_without_reasoning_on_http_400(monkeypatch) -> None:
     ]
     provider.act(messages, task_id="P1", step=1, output_contract=contract)
     assert len(captured) == 2
-    assert captured[0]["reasoning_effort"] == "low"
+    assert captured[0]["reasoning"] == {"effort": "low"}
+    assert "reasoning" not in captured[1]
+    assert "reasoning_effort" not in captured[0]
     assert "reasoning_effort" not in captured[1]
-    assert "reasoning" not in captured[0] and "reasoning" not in captured[1]
     assert provider.records[0]["status"] == "failed"
     assert "reasoning" in provider.records[0]["error"]
     assert provider.records[1]["status"] == "ok"
@@ -566,6 +575,66 @@ def test_length_finish_reason_does_not_mask_invalid_action_json(monkeypatch) -> 
     assert record["status"] == "failed"
     assert record["finish_reason"] == "length"
     assert "content_digest" in record and "content" not in record
+
+
+def test_action_length_finish_reason_retries_once_with_four_times_tokens(
+    monkeypatch,
+) -> None:
+    from harness.session_action_providers import OpenAICompatibleChatProvider
+
+    monkeypatch.setenv("MEMROI_ACTION_LENGTH_KEY", "dummy-key")
+    task, contract = _mini_task_and_contract()
+    captured: list[dict] = []
+
+    def fake_urlopen(request: object, timeout: object = None) -> _FakeResponse:
+        captured.append(json.loads(request.data.decode("utf-8")))  # type: ignore[attr-defined]
+        if len(captured) == 1:
+            return _FakeResponse(
+                {
+                    "choices": [
+                        {
+                            "message": {"content": '{"action": "finish",'},
+                            "finish_reason": "length",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "completion_tokens_details": {"reasoning_tokens": 3},
+                    },
+                }
+            )
+        return _FakeResponse(_fake_success_body())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://openrouter.ai/api/v1",
+        model="test-model",
+        api_key_env="MEMROI_ACTION_LENGTH_KEY",
+        guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
+        reasoning_effort="low",
+        input_rate=0.10,
+        output_rate=0.50,
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    decision = provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert decision["action"] == "finish"
+    assert [item["max_tokens"] for item in captured] == [4096, 16384]
+    record = provider.records[-1]
+    assert record["length_retry"] == "x4_once"
+    assert [item["max_tokens"] for item in record["attempts"]] == [4096, 16384]
+    assert len(record["usage_attempts"]) == 2
+    assert record["cost_usd"] == pytest.approx(
+        (10 * 0.10 + 5 * 0.50) / 1_000_000 + (100 * 0.10 + 50 * 0.50) / 1_000_000
+    )
+    assert provider.guard.calls == 1
 
 
 def test_transient_http_error_retries_then_succeeds(monkeypatch) -> None:

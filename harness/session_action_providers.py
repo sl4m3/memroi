@@ -21,11 +21,13 @@ from .providers.openai_compatible import (
     parse_json_object_response,
 )
 from .session_action_baselines import (
+    ACTION_PROTOCOL,
     AGENT_PROTOCOL_VERSION,
     DEFAULT_MAX_ACTIONS,
     SessionActionError,
     compact_json,
     digest_text,
+    reasoning_style,
 )
 
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
@@ -242,6 +244,7 @@ class RecordingMockProvider:
                 "task_id": task_id,
                 "step": step,
                 "status": "ok",
+                "protocol": ACTION_PROTOCOL,
                 "messages": [dict(message) for message in messages],
                 "response_format": {"type": "json_schema"},
                 "mode": "strict_json_schema",
@@ -307,6 +310,7 @@ class OpenAICompatibleChatProvider:
         self.input_rate = float(input_rate)
         self.output_rate = float(output_rate)
         self.reasoning_effort = str(reasoning_effort) if reasoning_effort else None
+        self.reasoning_style = reasoning_style(base_url)
         self.route = str(route) if route else None
         self.allow_fallbacks = bool(allow_fallbacks)
         self.sleep_fn = sleep_fn
@@ -318,12 +322,15 @@ class OpenAICompatibleChatProvider:
         *,
         with_reasoning: bool,
         schema: dict[str, Any],
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [dict(message) for message in messages],
             "temperature": self.temperature,
-            "max_tokens": self.max_output_tokens,
+            "max_tokens": (
+                self.max_output_tokens if max_tokens is None else int(max_tokens)
+            ),
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
@@ -339,7 +346,10 @@ class OpenAICompatibleChatProvider:
                 "allow_fallbacks": self.allow_fallbacks,
             }
         if with_reasoning and self.reasoning_effort:
-            payload["reasoning_effort"] = self.reasoning_effort
+            if self.reasoning_style == "nested_openrouter":
+                payload["reasoning"] = {"effort": self.reasoning_effort}
+            else:
+                payload["reasoning_effort"] = self.reasoning_effort
         return payload
 
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -369,6 +379,8 @@ class OpenAICompatibleChatProvider:
             "task_id": task_id,
             "step": step,
             "status": "ok",
+            "protocol": ACTION_PROTOCOL,
+            "reasoning_style": self.reasoning_style,
             "messages": [dict(message) for message in messages],
             "response_format": {"type": "json_schema"},
             "mode": "strict_json_schema",
@@ -376,6 +388,21 @@ class OpenAICompatibleChatProvider:
             "agent_protocol_version": AGENT_PROTOCOL_VERSION,
             "provider": self.name,
             "cost_usd": 0.0,
+        }
+
+    @staticmethod
+    def _usage(body: dict[str, Any]) -> dict[str, int]:
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        details = usage.get("completion_tokens_details")
+        reasoning = (
+            int(details.get("reasoning_tokens") or 0)
+            if isinstance(details, dict)
+            else 0
+        )
+        return {
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+            "reasoning_tokens": reasoning,
         }
 
     @staticmethod
@@ -416,15 +443,21 @@ class OpenAICompatibleChatProvider:
         record = self._base_record(messages, task_id, step, output_contract)
         reasoning_retry = False
         transient_retries = 0
+        length_retried = False
+        max_tokens = self.max_output_tokens
+        attempts: list[dict[str, Any]] = []
+        usage_records: list[dict[str, int]] = []
+        content: Any = None
+        body: dict[str, Any] = {}
         while True:
             payload = self._payload(
                 messages,
                 with_reasoning=not reasoning_retry,
                 schema=output_contract["json_schema"],
+                max_tokens=max_tokens,
             )
             try:
                 body = self._post(payload)
-                break
             except urllib.error.HTTPError as exc:
                 details = exc.read().decode("utf-8", errors="replace")
                 if is_context_length_error(details) or is_context_length_error(exc):
@@ -460,9 +493,38 @@ class OpenAICompatibleChatProvider:
                     raise ProviderContextLengthError(str(exc)) from exc
                 raise ProviderError(f"provider call failed: {exc}") from exc
 
+            try:
+                choice = body["choices"][0]
+                finish_reason = choice.get("finish_reason")
+                message = choice.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+            except (KeyError, IndexError, TypeError) as exc:
+                self._fail(
+                    record, "provider returned an unparsable action object", body=body
+                )
+                raise ProviderError(
+                    "provider returned an unparsable action object"
+                ) from exc
+            usage = self._usage(body)
+            usage_records.append(usage)
+            attempts.append(
+                {
+                    "max_tokens": max_tokens,
+                    "finish_reason": finish_reason,
+                    "usage": dict(usage),
+                }
+            )
+            if not length_retried and (
+                finish_reason == "length"
+                or not isinstance(content, str)
+                or not content.strip()
+            ):
+                length_retried = True
+                max_tokens *= 4
+                continue
+            break
+
         try:
-            choice = body["choices"][0]
-            content = choice["message"]["content"]
             decision = parse_json_object_response(content)
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             self._fail(
@@ -484,27 +546,26 @@ class OpenAICompatibleChatProvider:
                 record, "provider action must use the v3 action envelope", body=body
             )
             raise ProviderError("provider action must use the v3 action envelope")
-        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
-        prompt_tokens = float(usage.get("prompt_tokens") or 0)
-        completion_tokens = float(usage.get("completion_tokens") or 0)
-        details = usage.get("completion_tokens_details")
-        reasoning_tokens = 0
-        if isinstance(details, dict):
-            reasoning_tokens = int(details.get("reasoning_tokens") or 0)
-        cost = (
-            prompt_tokens * self.input_rate + completion_tokens * self.output_rate
-        ) / 1_000_000
+        cost = sum(
+            (
+                item["prompt_tokens"] * self.input_rate
+                + item["completion_tokens"] * self.output_rate
+            )
+            / 1_000_000
+            for item in usage_records
+        )
         self.guard.record(cost)
         self._note_content(record, body)
-        record["usage"] = {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "reasoning_tokens": reasoning_tokens,
-        }
+        record["usage"] = usage_records[-1]
+        record["usage_attempts"] = usage_records
+        record["attempts"] = attempts
+        record["max_tokens"] = max_tokens
         record["cost_usd"] = cost
         record["action"] = decision["action"]
         if reasoning_retry:
             record["reasoning_retry"] = "dropped_after_400"
+        if length_retried:
+            record["length_retry"] = "x4_once"
         self.records.append(record)
         return decision
 

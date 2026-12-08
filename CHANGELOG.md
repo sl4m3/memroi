@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Plain Chat Completions session baselines (canonical basic protocol):**
+  new `harness/session_plain_{protocol,scoring,providers,baselines}.py` and
+  `tools/run_session_baselines_plain.py` with `sessions.json` + `rubric.json`
+  sources, three arms, one call per probe, deterministic prompt reducer
+  (`reduced_v1`), deterministic extractor with `unparseable` → `manual_review`,
+  one-shot `developer→system` fallback, offline mock by default and gated
+  live provider. Bundles are labelled `protocol: "plain"` and verified by
+  `verify_plain_bundle()`; live configs are added but not executed offline.
+  See `docs/PLAIN_SESSION_BASELINES.md`.
+- **Action-task session baselines remain parity:** bundles now carry
+  `protocol: "action_task"`; OpenRouter uses nested `reasoning.effort`,
+  `finish_reason=length` triggers one `max_tokens × 4` retry, reasoning
+  tokens are reported in manifest/metrics without a hard gate.
+- **Legacy event/station contour deprecated (not removed):**
+  `harness/station.py`, `<system-reminder>` in `harness/agent.py` and
+  `tools/run_memory_lifecycle.py` remain for compatibility; removal is a
+  separate planned change.
 - **Action-task session baselines (`harness/session_action_baselines.py`,
   `harness/session_action_providers.py`, `tools/run_session_baselines.py`):**
   additive message-level action protocol with memory injection inside

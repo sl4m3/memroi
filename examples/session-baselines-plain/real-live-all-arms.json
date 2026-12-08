@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "real-plain-live-all-arms",
+  "preset": "presets/all.json",
+  "out_dir": "../memroi-runs/session-plain-real-all-arms",
+  "mode": "live",
+  "arms": ["no_memory", "raw_history", "sqlite_fts5"],
+  "allow_live": true
+}

@@ -358,3 +358,61 @@ def test_manifest_digests_and_bundle_verifier(tmp_path: Path) -> None:
 def test_tokenizer_contract() -> None:
     assert sab.benchmark_tokens("a-b_c 42!") == ["a", "-", "b_c", "42", "!"]
     assert sab.token_count("a-b_c 42!") == 5
+
+
+def test_manifest_protocol_label_is_additive() -> None:
+    parts = mini_parts()
+    manifest = sab.build_manifest(
+        config={
+            "arms": ["no_memory"],
+            "mode": "offline",
+            "language": "en",
+            "base_url": "https://openrouter.ai/api/v1",
+        },
+        tasks={"P1": parts["task"]},
+        rubrics={"P1": parts["rubric"]},
+        prompts={"P1": sab.build_agent_system_prompt(parts["task"], language="en")},
+        catalogs={"P1": sab.action_catalog(parts["task"])},
+        source_hashes={"sessions": "s", "rubric": "r"},
+        derived=True,
+    )
+    assert manifest["protocol"] == "action_task"
+    assert manifest["protocol_version"] == 3
+    assert manifest["reasoning"]["style"] == "nested_openrouter"
+    assert (
+        sab.build_manifest(
+            config={"base_url": "https://api.example.com/v1"},
+            tasks={},
+            rubrics={},
+            prompts={},
+            catalogs={},
+            source_hashes={},
+            derived=False,
+        )["reasoning"]["style"]
+        == "flat"
+    )
+
+
+def test_manifest_verifier_requires_protocol_label(tmp_path: Path) -> None:
+    parts = mini_parts()
+    manifest = sab.build_manifest(
+        config={"arms": ["no_memory"], "mode": "offline"},
+        tasks={"P1": parts["task"]},
+        rubrics={"P1": parts["rubric"]},
+        prompts={"P1": sab.build_agent_system_prompt(parts["task"], language="en")},
+        catalogs={"P1": sab.action_catalog(parts["task"])},
+        source_hashes={"sessions": "s", "rubric": "r"},
+        derived=True,
+    )
+    bundle = sab.write_bundle(
+        tmp_path / "bundle",
+        manifest=manifest,
+        metrics={"probes_total": 0},
+        probes=[],
+        calls=[],
+    )
+    assert sab.verify_action_bundle(bundle)["ok"] is True
+    manifest = dict(manifest)
+    manifest.pop("protocol")
+    (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert sab.verify_action_bundle(bundle)["ok"] is False

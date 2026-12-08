@@ -72,7 +72,38 @@ fails visibly with `context_overflow` when its token count exceeds
 `probe_messages` message per row (`role`/`seq` UNINDEXED), ranks by BM25 with
 `rowid DESC` ties and no fallback, and packs complete `M<n>: …` snippets into
 4096 tokens, reporting omissions. Both use the same Unicode
-`\w+|[^\w\s]` token counter, recorded in the manifest.
+`\w+|[^\w\s]` token counter, recorded in the manifest. Action-task bundles
+carry `protocol: "action_task"`; this contour is the platform-parity mode.
+
+## Plain Chat Completions (canonical session baseline)
+
+The canonical basic protocol is `harness/session_plain_protocol.py`: one
+`system`, an optional memory injection, and one `user` carrying a reduced
+public probe prompt. The reducer removes the `through its action` sentence,
+the `Initial observation:` line and the `Available actions: {…}` block; it
+keeps the Goal question, format hints and `Response fields (…)`. It is a
+no-op on mini prompts and is never applied to action-task. Removed fragments
+are recorded in `calls.jsonl`; the manifest pins `prompt_policy=reduced_v1`.
+
+`no_memory` injects nothing; `raw_history` copies `session_schema.probe_messages()`
+verbatim and checks its `benchmark_tokens(canonical_json(prefix))` against a
+1,000,000-token model window (overflow is visible, never truncated);
+`sqlite_fts5` reuses `FTS5_TEMPLATE`/`FTS5_DEVIATION` with the original probe
+as query and emits one `developer` message (or one explicitly marked system
+fallback). One provider call per probe, no tools and no strict JSON schema.
+
+Scoring (`harness/session_plain_scoring.py`) tries JSON object, keyed lines,
+one line and exact positional lines in that order. Partial keyed sets,
+multi-line answers and count mismatches are `unparseable` → `manual_review`,
+never automatic `incorrect`. Dates are canonicalised for ISO literals;
+quantities strip digit grouping and reuse `classify_assertion()`. Forbidden
+values are checked with the same normalisation; `manual_review` is never a
+success. Reasoning tokens are reported as median/max, without a hard gate.
+
+The legacy event/station contour (`harness/station.py`, `<system-reminder>`
+in `harness/agent.py`, `tools/run_memory_lifecycle.py`) is deprecated; it is
+retained only for compatibility and is not part of the session baseline
+canon. Removal is a separate planned change.
 
 ## Parity
 

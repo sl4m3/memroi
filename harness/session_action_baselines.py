@@ -31,6 +31,8 @@ from typing import Any
 
 AGENT_HISTORY_PROTOCOL = "append-only-messages-per-action-retrieval-v3"
 AGENT_PROTOCOL_VERSION = 3
+ACTION_PROTOCOL = "action_task"
+ACTION_PROTOCOL_VERSION = 3
 MEMORY_INJECTION_TOKEN_BUDGET = 4096
 DEFAULT_CONTEXT_BUDGET_TOKENS = 1_000_000
 DEFAULT_MAX_ACTIONS = 12
@@ -84,6 +86,16 @@ def digest_text(value: str) -> str:
 
 def digest_file(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def reasoning_style(base_url: str | None) -> str:
+    """OpenRouter expects nested ``reasoning.effort``; others use flat."""
+
+    return (
+        "nested_openrouter"
+        if "openrouter.ai" in str(base_url or "").casefold()
+        else "flat"
+    )
 
 
 def load_json(path: str | Path) -> dict[str, Any]:
@@ -1263,6 +1275,7 @@ def run_action_probe(
     return {
         "trace": {
             "probe_id": task_id,
+            "protocol": ACTION_PROTOCOL,
             "arm": arm,
             "status": status,
             "task_id": task_id,
@@ -1302,6 +1315,9 @@ def build_manifest(
 ) -> dict[str, Any]:
     return {
         "schema_version": 1,
+        "protocol": ACTION_PROTOCOL,
+        "protocol_version": ACTION_PROTOCOL_VERSION,
+        "reasoning": {"style": reasoning_style(config.get("base_url"))},
         "agent_history_protocol": AGENT_HISTORY_PROTOCOL,
         "agent_protocol_version": AGENT_PROTOCOL_VERSION,
         "task_digest": digest_json(
@@ -1369,6 +1385,7 @@ def aggregate_metrics(
 
     return {
         "arm": arm,
+        "protocol": ACTION_PROTOCOL,
         "agent_history_protocol": AGENT_HISTORY_PROTOCOL,
         "agent_protocol_version": AGENT_PROTOCOL_VERSION,
         "probes_total": len(traces),
@@ -1410,7 +1427,11 @@ def aggregate_metrics(
         "memory_injected_item_count": total("memory_injected_item_count"),
         "memory_injection_omitted_count": total("memory_injection_omitted_count"),
         "context_overflow_count": total("context_overflow_count"),
-        "tokens": {"agent": 0, "memory_llm": None},
+        "tokens": {
+            "agent": 0,
+            "reasoning": {"total": 0, "median_per_probe": 0, "max": 0},
+            "memory_llm": None,
+        },
         "costs": {
             "cost_usd": 0.0,
             "cost_scope": "agent_only",
@@ -1456,23 +1477,25 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     try:
         manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
         metrics = json.loads((target / "metrics.json").read_text(encoding="utf-8"))
+        # JSONL records are separated by \n only; str.splitlines() would
+        # also split on U+2028/U+2029 inside frozen tool-result strings.
         probes = [
             json.loads(line)
             for line in (target / "probes.jsonl")
             .read_text(encoding="utf-8")
-            .splitlines()
+            .split("\n")
             if line.strip()
         ]
         calls = [
             json.loads(line)
-            for line in (target / "calls.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
+            for line in (target / "calls.jsonl").read_text(encoding="utf-8").split("\n")
             if line.strip()
         ]
     except (ValueError, OSError) as exc:
         return {"ok": False, "errors": [f"invalid bundle JSON: {exc}"]}
     required = (
+        "protocol",
+        "protocol_version",
         "agent_history_protocol",
         "agent_protocol_version",
         "task_digest",
@@ -1484,6 +1507,10 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         "task_derived",
     )
     errors.extend(f"manifest missing {key}" for key in required if key not in manifest)
+    if manifest.get("protocol") != ACTION_PROTOCOL:
+        errors.append("unexpected action-task protocol label")
+    if manifest.get("protocol_version") != ACTION_PROTOCOL_VERSION:
+        errors.append("unexpected action-task protocol version")
     if manifest.get("agent_protocol_version") != AGENT_PROTOCOL_VERSION:
         errors.append("unexpected agent protocol version")
     if metrics.get("probes_total") != len(probes):

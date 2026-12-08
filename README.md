@@ -77,6 +77,36 @@ value can be `>1.0`: the metered prompt includes system and agent-view
 overhead that the baseline estimate does not count. The baseline and the
 input-token formula are correct; this is not a metric error.
 
+## Plain session baselines (canonical basic protocol)
+
+Plain Chat Completions is the canonical basic protocol: `system`, optional
+memory, one `user` with a deterministically reduced public probe prompt, and
+one free-text answer per probe. The reducer (`reduced_v1`) removes
+action-task scaffolding (`through its action`, `Initial observation`,
+`Available actions`) while preserving the Goal, format hints and
+`Response fields`. Data files are never rewritten; calls record what was
+removed. Three arms are `no_memory` (0 injections), `raw_history` (verbatim
+schema v3 prefix, 1M context window, visible overflow) and `sqlite_fts5`
+(one `developer` injection with FTS5 BM25, `top_k=8`, optional one-shot
+`developer→system` fallback). Scoring is deterministic keyed/JSON/positional
+extraction: `unparseable` maps to `manual_review`, never to `incorrect`, and
+there is no LLM judge.
+
+```bash
+python tools/run_session_baselines_plain.py --config examples/session-baselines-plain/mini.json
+python tools/run_session_baselines_plain.py --config examples/session-baselines-plain/real-offline.json
+```
+
+The action-task contour below remains a parity mode with an explicit
+`protocol: "action_task"` label; `protocol: "plain"` is written in plain
+manifests and bundles. See `docs/PLAIN_SESSION_BASELINES.md`.
+
+**Deprecated (not removed):** the legacy event/station contour
+(`harness/station.py`, `harness/agent.py` `<system-reminder>`,
+`tools/run_memory_lifecycle.py`, legacy `verify_bundle`) is kept for backward
+compatibility but is no longer the recommended basic protocol. New work
+should use the plain canon above.
+
 ## Action-task session baselines
 
 A separate, additive contour runs the same action-task protocol as the
@@ -105,7 +135,8 @@ not the legacy `verify_bundle`. The mini config is an offline self-test: its
 task/rubric are derived from public rubric fields (`task_derived: true`), not
 an accuracy result. The real corpus keeps its frozen `action_task` and
 `assertion_rubric`. The protocol is a compatible reimplementation in MemROI;
-no LedgerMind source is imported.
+no LedgerMind source is imported. Its bundles carry `protocol: "action_task"`
+and it remains the platform-parity mode, not the basic-run canon.
 
 ## What is not measured
 

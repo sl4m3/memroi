@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import statistics
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -438,7 +439,22 @@ def run_arm(
             agent_tokens += int(usage.get("prompt_tokens") or 0) + int(
                 usage.get("completion_tokens") or 0
             )
-    metrics["tokens"] = {"agent": agent_tokens, "memory_llm": None}
+    reasoning_values: list[int] = []
+    for call in calls:
+        usage = call.get("usage") or {}
+        if isinstance(usage, Mapping):
+            reasoning_values.append(int(usage.get("reasoning_tokens") or 0))
+    metrics["tokens"] = {
+        "agent": agent_tokens,
+        "reasoning": {
+            "total": sum(reasoning_values),
+            "median_per_probe": (
+                float(statistics.median(reasoning_values)) if reasoning_values else 0.0
+            ),
+            "max": max(reasoning_values) if reasoning_values else 0,
+        },
+        "memory_llm": None,
+    }
     metrics["costs"] = {
         "cost_usd": round(guard.spent_usd, 8),
         "cost_scope": "agent_only",
@@ -478,6 +494,7 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
         results.append(run_arm(config, arm, jobs, hashes, derived, guard))
     return {
         "name": config["name"],
+        "protocol": "action_task",
         "mode": config["mode"],
         "provider": config["provider"],
         "self_test": config["mode"] == "offline",
