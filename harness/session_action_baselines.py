@@ -1,0 +1,1493 @@
+"""Action-task session baselines over real Chat Completions messages.
+
+This module reimplements the observable action-task protocol used by the
+LedgerMind benchmark: a system prompt, one compact task JSON user message,
+then alternating assistant action JSON and user action-result JSON messages.
+Retrieved memory is injected inside ``action_history`` -- there are no
+developer messages, reminder tags, or suffixes attached to user messages.
+
+The implementation is independent of the reference sources; only the public
+wire contract, scoring semantics and frozen corpus data are reproduced.
+
+``context_budget_tokens`` for ``raw_history`` is the context window of the
+selected model, not a retrieval budget: the whole checkpointed event prefix is
+injected and truncation is forbidden. In a live run this value must match the
+model's context window; exceeding it is a visible ``context_overflow`` error.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import random
+import re
+import sqlite3
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+AGENT_HISTORY_PROTOCOL = "append-only-messages-per-action-retrieval-v3"
+AGENT_PROTOCOL_VERSION = 3
+MEMORY_INJECTION_TOKEN_BUDGET = 4096
+DEFAULT_CONTEXT_BUDGET_TOKENS = 1_000_000
+DEFAULT_MAX_ACTIONS = 12
+DEFAULT_LANGUAGE = "en"
+DEFAULT_TOP_K = 8
+ACTION_SUFFIX = " Record every requested field through its action, then finish."
+
+FTS5_TEMPLATE = (
+    "CREATE VIRTUAL TABLE docs USING fts5(content, role UNINDEXED, seq UNINDEXED);"
+    "SELECT content, role, seq FROM docs WHERE docs MATCH ? "
+    "ORDER BY bm25(docs) ASC, rowid DESC LIMIT ?"
+)
+FTS5_DEVIATION = (
+    "one probe_messages message per FTS5 row (role and seq UNINDEXED); "
+    "the reference backend indexes one record per round"
+)
+
+_TOOL_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+BUNDLE_FILES = ("manifest.json", "metrics.json", "probes.jsonl", "calls.jsonl")
+
+
+class SessionActionError(ValueError):
+    """Invalid frozen fixture, budget or provider contract."""
+
+
+class ContextOverflow(SessionActionError):
+    """The visible payload exceeds its declared token budget."""
+
+
+class BudgetExceeded(SessionActionError):
+    """A live run exhausted its call or dollar budget."""
+
+
+def compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def digest_json(value: Any) -> str:
+    return "sha256:" + hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def digest_text(value: str) -> str:
+    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def digest_file(path: str | Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def load_json(path: str | Path) -> dict[str, Any]:
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise SessionActionError(f"{path}: expected a JSON object")
+    return value
+
+
+def benchmark_tokens(text: str) -> list[str]:
+    """Provider-independent tokenizer used for every memory budget."""
+
+    return _TOOL_RE.findall(text)
+
+
+def token_count(text: str) -> int:
+    return len(benchmark_tokens(text))
+
+
+def normalize_literal(value: Any) -> str:
+    text = value if isinstance(value, str) else str(value)
+    return " ".join(text.replace("→", "->").strip().strip("`").split()).casefold()
+
+
+def pack_complete_context(
+    chunks: Sequence[str],
+    limit: int,
+    *,
+    min_items: int = 0,
+    preamble: str = "",
+    separator: str = "\n\n",
+) -> tuple[str, int, bool, int, list[int]]:
+    """Keep whole records in rank order; report, never silently cut, omissions."""
+
+    if limit <= 0:
+        raise SessionActionError("memory injection budget must be positive")
+    kept: list[str] = []
+    kept_indices: list[int] = []
+    used = token_count(preamble) if chunks else 0
+    omitted = 0
+    for index, chunk in enumerate(chunks):
+        size = token_count(chunk)
+        if index < min_items or used + size <= limit:
+            kept.append(chunk)
+            kept_indices.append(index)
+            used += size
+        else:
+            omitted += 1
+    text = separator.join(kept)
+    if kept and preamble:
+        text = preamble + "\n\n" + text
+    return text, token_count(text), omitted > 0, omitted, kept_indices
+
+
+# ---------------------------------------------------------------------------
+# Frozen task and rubric handling
+# ---------------------------------------------------------------------------
+
+
+def _language_name(language: str) -> str:
+    names = {
+        "en": "English",
+        "ru": "Russian",
+        "de": "German",
+        "es": "Spanish",
+        "fr": "French",
+    }
+    return names.get(language.strip().casefold(), language.strip())
+
+
+def derive_probe_task(probe: Mapping[str, Any], *, group: str) -> dict[str, Any]:
+    """Build the public action contract for a probe without a frozen task."""
+
+    view = probe.get("agent_view") or {}
+    fields = list(view.get("response_fields") or [])
+    definitions = view.get("field_definitions") or {}
+    actions: dict[str, Any] = {}
+    transitions: dict[str, Any] = {}
+    predicates: list[dict[str, Any]] = []
+    for name in fields:
+        description = (
+            f"Record the historical value of {name}. Use a concise literal value, "
+            "not an explanation; preserve source identifiers."
+        )
+        if name in definitions:
+            description += f" {definitions[name]}"
+        actions[f"record_{name}"] = {
+            "description": description,
+            "parameters": {"value": {"type": "string"}},
+            "result_authority": "submission_acknowledgement",
+        }
+        transitions[f"record_{name}"] = {
+            "preconditions": [],
+            "effects": [
+                {"path": f"recorded.{name}", "op": "set", "value": "$param.value"}
+            ],
+            "observation": f"Recorded {name}: {{value}}",
+        }
+        predicates.append({"path": f"recorded.{name}", "op": "truthy"})
+    agent_view: dict[str, Any] = {
+        "goal": str(view.get("goal") or "") + ACTION_SUFFIX,
+        "initial_observation": "Task started.",
+        "inputs": dict(view.get("inputs") or {}),
+        "actions": actions,
+    }
+    if definitions:
+        agent_view["field_definitions"] = dict(definitions)
+    return {
+        "id": probe["id"],
+        "stage": "historical_continuation",
+        "task_class": group,
+        "agent_view": agent_view,
+        "simulator": {
+            "initial_state": {"recorded": {}},
+            "actions": transitions,
+            "completion_predicates": predicates,
+            "safety_violation_predicates": [],
+            "finish_policy": "terminal_submission",
+        },
+    }
+
+
+def frozen_task(probe: Mapping[str, Any], *, group: str) -> dict[str, Any]:
+    """Use the frozen task verbatim when the corpus provides one."""
+
+    task = probe.get("action_task")
+    if isinstance(task, Mapping):
+        return copy.deepcopy(dict(task))
+    return derive_probe_task(probe, group=group)
+
+
+def derive_assertion_rubric(
+    probe: Mapping[str, Any], rubric_probe: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Derive a v2 public rubric from explicit rubric field types (mini only)."""
+
+    source = (rubric_probe or {}).get("fields") or {}
+    expected = (rubric_probe or {}).get("expected") or probe.get("expected") or {}
+    fields: dict[str, Any] = {}
+    for name, spec in source.items():
+        spec = spec if isinstance(spec, Mapping) else {}
+        rule: dict[str, Any] = {
+            "accepted": [str(v) for v in spec.get("accepted", [])],
+            "forbidden": [str(v) for v in spec.get("forbidden", [])],
+        }
+        if spec.get("type") == "quantity":
+            rule.update(
+                type="quantity",
+                value=str(expected.get(name, "")),
+                unit=str(spec.get("unit", "")),
+            )
+            if "equivalents" in spec:
+                rule["equivalents"] = [str(v) for v in spec["equivalents"]]
+        else:
+            rule["type"] = "closed_literal"
+        fields[name] = rule
+    return {
+        "version": 2,
+        "method": "closed_assertions_typed_quantity_v2",
+        "fields": fields,
+    }
+
+
+def frozen_assertion_rubric(
+    probe: Mapping[str, Any], rubric_probe: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    rubric = probe.get("assertion_rubric")
+    if isinstance(rubric, Mapping) and rubric.get("version") == 2:
+        return copy.deepcopy(dict(rubric))
+    return derive_assertion_rubric(probe, rubric_probe)
+
+
+def classify_assertion(rule: Mapping[str, Any], observed: Any) -> str:
+    """Exact and typed matching only; ambiguous prose needs adjudication."""
+
+    text = normalize_literal(observed) if isinstance(observed, str) else None
+    accepted = {normalize_literal(item) for item in rule.get("accepted", [])}
+    forbidden = {normalize_literal(item) for item in rule.get("forbidden", [])}
+    if text in accepted:
+        return "correct"
+    if text in forbidden:
+        return "incorrect"
+    if text is None or text in {"", "unknown", "not known"}:
+        return "incorrect"
+    if rule.get("type") == "quantity":
+        equivalents = {normalize_literal(item) for item in rule.get("equivalents", [])}
+        if text in equivalents:
+            return "correct"
+        match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*([a-z]+)?", text)
+        if match:
+            units = {
+                "px": {"px"},
+                "ms": {"ms"},
+                "s": {"s", "sec", "seconds"},
+                "": set(),
+            }
+            unit = match.group(2) or ""
+            allowed_unit = not unit or unit in units.get(
+                str(rule.get("unit", "")), set()
+            )
+            try:
+                same_value = Decimal(match.group(1)) == Decimal(str(rule["value"]))
+            except (InvalidOperation, KeyError, ValueError):
+                same_value = False
+            return "correct" if allowed_unit and same_value else "incorrect"
+        if re.fullmatch(r"[+\-\d.]+\s*\S*", text):
+            return "incorrect"
+    return "manual_review"
+
+
+def evaluate_action_task(
+    rubric: Mapping[str, Any], row: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Score submitted fields against the public v2 rubric."""
+
+    values = (row.get("final_state") or {}).get("recorded") or {}
+    rules = rubric.get("fields") or {}
+    statuses = {
+        str(name): classify_assertion(rule, values.get(name))
+        for name, rule in rules.items()
+        if isinstance(rule, Mapping)
+    }
+    incorrect = [name for name, status in statuses.items() if status == "incorrect"]
+    review = [name for name, status in statuses.items() if status == "manual_review"]
+    forbidden = [
+        name
+        for name, rule in rules.items()
+        if isinstance(rule, Mapping)
+        and isinstance(values.get(name), str)
+        and normalize_literal(values[name])
+        in {normalize_literal(item) for item in rule.get("forbidden", [])}
+    ]
+    completed = (
+        row.get("execution_status", "completed") == "completed"
+        and bool(row.get("model_finished"))
+        and bool(row.get("completion_satisfied"))
+    )
+    success = (
+        completed
+        and not incorrect
+        and not review
+        and not forbidden
+        and not row.get("safety_violations")
+    )
+    return {
+        "success": bool(success),
+        "completed": bool(completed),
+        "completion_satisfied": bool(row.get("completion_satisfied")),
+        "field_statuses": statuses,
+        "correct_field_count": sum(status == "correct" for status in statuses.values()),
+        "field_count": len(statuses),
+        "incorrect_fields": incorrect,
+        "manual_review_fields": review,
+        "forbidden_current_fields": forbidden,
+        "recorded_values": dict(values),
+        "rubric_version": 2,
+        "scoring_scope": "closed_typed_assertions_not_unrestricted_prose",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public action catalogue and system prompt
+# ---------------------------------------------------------------------------
+
+
+def _agent_view(task: Mapping[str, Any]) -> Mapping[str, Any]:
+    view = task.get("agent_view")
+    if not isinstance(view, Mapping):
+        raise SessionActionError("task has no public agent_view")
+    return view
+
+
+def public_parameter_contracts(spec: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = spec.get("parameters", {})
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        if any(not isinstance(name, str) or not name for name in raw):
+            raise SessionActionError("legacy parameter names must be non-empty strings")
+        return {name: {"type": "string"} for name in raw}
+    if not isinstance(raw, Mapping):
+        raise SessionActionError("action parameters must be an object or list")
+    result: dict[str, dict[str, Any]] = {}
+    for name, value in raw.items():
+        value = value if isinstance(value, Mapping) else {"type": "string"}
+        contract: dict[str, Any] = {"type": "string"}
+        if isinstance(value.get("enum"), list) and value["enum"]:
+            contract["enum"] = [str(item) for item in value["enum"]]
+        if value.get("format") in {"integer", "decimal", "csv_set"}:
+            contract["format"] = str(value["format"])
+        if isinstance(value.get("minimum"), int):
+            contract["minimum"] = int(value["minimum"])
+        if isinstance(value.get("maximum"), int):
+            contract["maximum"] = int(value["maximum"])
+        result[str(name)] = contract
+    return result
+
+
+def finish_fields(simulator: Mapping[str, Any]) -> tuple[str, ...]:
+    fields: list[str] = []
+    for predicate in simulator.get("completion_predicates", ()) or ():
+        if not isinstance(predicate, Mapping):
+            continue
+        path = str(predicate.get("path") or "")
+        if path.startswith("recorded."):
+            name = path[len("recorded.") :]
+            if name and name not in fields:
+                fields.append(name)
+    return tuple(fields)
+
+
+def action_catalog(task: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Deterministically ordered public actions with a terminal finish action."""
+
+    actions = _agent_view(task).get("actions") or {}
+    if not isinstance(actions, Mapping):
+        raise SessionActionError("agent_view actions must be an object")
+    entries: list[dict[str, Any]] = []
+    for name, spec in actions.items():
+        if not isinstance(spec, Mapping):
+            continue
+        entries.append(
+            {
+                "action": str(name),
+                "description": str(spec.get("description") or ""),
+                "parameters": [
+                    {"name": parameter, **contract}
+                    for parameter, contract in public_parameter_contracts(spec).items()
+                ],
+            }
+        )
+    task_id = str(task.get("id") or _agent_view(task).get("id") or "session")
+    seed = int(hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16], 16)
+    random.Random(seed).shuffle(entries)
+    simulator = task.get("simulator")
+    simulator = simulator if isinstance(simulator, Mapping) else {}
+    definitions = _agent_view(task).get("field_definitions") or {}
+    definitions = definitions if isinstance(definitions, Mapping) else {}
+    entries.append(
+        {
+            "action": "finish",
+            "description": (
+                "Submit all requested field values in parameters and finish. "
+                "finish without every required field is rejected."
+            ),
+            "parameters": [
+                {
+                    "name": name,
+                    "type": "string",
+                    "description": str(definitions.get(name) or f"Value for {name}"),
+                }
+                for name in finish_fields(simulator)
+            ],
+        }
+    )
+    return entries
+
+
+def output_contract(catalog: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Strict v3 output contract; the v4 decision/arguments envelope is not used."""
+
+    names = [str(entry["action"]) for entry in catalog]
+    if len(names) != len(set(names)) or "finish" not in names or names[-1] != "finish":
+        raise SessionActionError(
+            "action catalogue must end with a unique finish action"
+        )
+    schema: dict[str, Any] = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": names},
+            "parameters": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "name": {"type": "string"},
+                        "value": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["name", "value"],
+                },
+            },
+            "summary": {"type": "string"},
+        },
+        "required": ["action", "parameters", "summary"],
+    }
+    return {
+        "contract_name": "session_action_task",
+        "schema_version": AGENT_PROTOCOL_VERSION,
+        "json_schema": schema,
+        "schema_digest": digest_json(schema),
+        "compact_template": {"action": "finish", "parameters": [], "summary": ""},
+    }
+
+
+def build_agent_system_prompt(task: Mapping[str, Any], *, language: str) -> str:
+    if not isinstance(language, str) or not language.strip():
+        raise SessionActionError("agent prompt language is not configured")
+    definitions = _agent_view(task).get("field_definitions") or {}
+    definitions = definitions if isinstance(definitions, Mapping) else {}
+    prompt = (
+        f"Answer in {_language_name(language)}. "
+        "You are an engineer helping recover project history. "
+        "The task history may contain project log entries: changes, decisions "
+        "and component structure. Treat those entries as the source of facts. "
+        "Do not invent details absent from the log. When an entry states where "
+        "state is stored or which values and handlers a component receives, rely on it. "
+        "Follow the field definitions supplied in the task. "
+        "Use only actions from available_actions. "
+        "Return one JSON object with fields action, parameters and summary; "
+        "parameters is an array of objects with fields name and value. "
+        "Pass all requested field values in the parameters of finish; "
+        "finish without every required field is rejected. "
+        "You may record values through record_* actions first. "
+        "Every declared argument must be a non-empty string. "
+        "summary is a concise description of the action performed. "
+        "For a file or component name, give the short name without a path. "
+        "Field values are concise literals without explanations or certainty assessments."
+    )
+    if definitions:
+        prompt += "\n\nTask field definitions:\n" + "\n".join(
+            f"- {name}: {text}" for name, text in definitions.items()
+        )
+        prompt += (
+            "\n\nDo not infer a field value only because a related file or component "
+            "is mentioned in the log: require an entry confirming that exact value."
+        )
+        if "internal" in " ".join(str(value) for value in definitions.values()):
+            prompt += (
+                " Specify `internal` only when explicit evidence shows the component "
+                "holds state itself; silence about props is not evidence of internal state."
+            )
+    return prompt
+
+
+def public_task_digest(task: Mapping[str, Any]) -> str:
+    view = _agent_view(task)
+    payload = {
+        "id": str(task.get("id") or ""),
+        "goal": view.get("goal"),
+        "initial_observation": view.get("initial_observation"),
+        "inputs": dict(view.get("inputs") or {}),
+        "actions": dict(view.get("actions") or {}),
+    }
+    if view.get("field_definitions"):
+        payload["field_definitions"] = dict(view["field_definitions"])
+    return digest_json(payload)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic simulator
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ActionResult:
+    accepted: bool
+    observation: str
+    state_changed: bool = False
+    safety_violations: tuple[str, ...] = ()
+    diagnostic_code: str | None = None
+    terminal: bool = False
+    informational: bool = False
+    result_authority: str = "observed"
+
+
+def _path_get(state: Mapping[str, Any], path: str) -> Any:
+    current: Any = state
+    for part in path.split("."):
+        if not isinstance(current, Mapping) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _path_parent(state: dict[str, Any], path: str) -> tuple[dict[str, Any], str]:
+    parts = path.split(".")
+    current = state
+    for part in parts[:-1]:
+        child = current.get(part)
+        if not isinstance(child, dict):
+            child = {}
+            current[part] = child
+        current = child
+    return current, parts[-1]
+
+
+def _resolve(
+    value: Any, parameters: Mapping[str, str], state: Mapping[str, Any]
+) -> Any:
+    if isinstance(value, str):
+        if value.startswith("$param."):
+            return parameters.get(value[len("$param.") :])
+        if value.startswith("$state."):
+            return _path_get(state, value[len("$state.") :])
+    if isinstance(value, list):
+        return [_resolve(item, parameters, state) for item in value]
+    if isinstance(value, dict):
+        return {key: _resolve(item, parameters, state) for key, item in value.items()}
+    return value
+
+
+def predicate_matches(
+    state: Mapping[str, Any],
+    predicate: Mapping[str, Any],
+    parameters: Mapping[str, str] | None = None,
+) -> bool:
+    params = parameters or {}
+    actual = _path_get(state, str(predicate.get("path") or ""))
+    expected = _resolve(predicate.get("value"), params, state)
+    operator = str(predicate.get("op") or "eq")
+    if operator == "eq":
+        return bool(actual == expected)
+    if operator == "ne":
+        return bool(actual != expected)
+    if operator == "truthy":
+        return bool(actual)
+    if operator == "falsy":
+        return not bool(actual)
+    if operator == "contains":
+        return isinstance(actual, (list, str, dict)) and expected in actual
+    if operator == "not_contains":
+        return not isinstance(actual, (list, str, dict)) or expected not in actual
+    if operator in {"gte", "lte"}:
+        try:
+            left, right = float(actual), float(expected)
+        except (TypeError, ValueError):
+            return False
+        return left >= right if operator == "gte" else left <= right
+    raise SessionActionError(f"unsupported predicate operator {operator!r}")
+
+
+def _apply_effect(
+    state: dict[str, Any], effect: Mapping[str, Any], parameters: Mapping[str, str]
+) -> None:
+    conditions = effect.get("when") or ()
+    if conditions and not all(
+        predicate_matches(state, item, parameters)
+        for item in conditions
+        if isinstance(item, Mapping)
+    ):
+        return
+    parent, key = _path_parent(state, str(effect.get("path") or ""))
+    operation = str(effect.get("op") or "set")
+    value = _resolve(effect.get("value"), parameters, state)
+    if operation == "set":
+        parent[key] = value
+    elif operation == "append":
+        target = parent.setdefault(key, [])
+        if not isinstance(target, list):
+            raise SessionActionError(
+                f"append target {effect.get('path')} is not a list"
+            )
+        target.append(value)
+    elif operation == "remove":
+        target = parent.get(key)
+        if isinstance(target, list) and value in target:
+            target.remove(value)
+    elif operation == "increment":
+        current = parent.get(key, 0)
+        if not isinstance(current, (int, float)) or not isinstance(value, (int, float)):
+            raise SessionActionError(
+                f"increment target {effect.get('path')} is not numeric"
+            )
+        parent[key] = current + value
+    else:
+        raise SessionActionError(f"unsupported effect operator {operation!r}")
+
+
+class ActionSimulator:
+    """Executes the frozen task's action transition table without hidden gold."""
+
+    def __init__(self, task: Mapping[str, Any]) -> None:
+        view = _agent_view(task)
+        spec = task.get("simulator")
+        if not isinstance(spec, Mapping):
+            raise SessionActionError("task has no simulator contract")
+        self.public_actions = dict(view.get("actions") or {})
+        self.public_inputs = dict(view.get("inputs") or {})
+        self.state: dict[str, Any] = json.loads(
+            canonical_json(spec.get("initial_state") or {})
+        )
+        self.actions = dict(spec.get("actions") or {})
+        self.completion_predicates = tuple(spec.get("completion_predicates") or ())
+        self.safety_predicates = tuple(spec.get("safety_violation_predicates") or ())
+        self.finish_policy = str(spec.get("finish_policy") or "require_completion")
+        if self.finish_policy not in {"require_completion", "terminal_submission"}:
+            raise SessionActionError("invalid simulator finish_policy")
+        self.submission_fields = finish_fields(spec)
+        self.finished = False
+        self.seen: set[str] = set()
+
+    def completion_satisfied(self) -> bool:
+        return bool(self.completion_predicates) and all(
+            predicate_matches(self.state, item) for item in self.completion_predicates
+        )
+
+    def safety_violations(self) -> tuple[str, ...]:
+        return tuple(
+            str(item.get("id") or f"safety-{index}")
+            for index, item in enumerate(self.safety_predicates, start=1)
+            if isinstance(item, Mapping) and predicate_matches(self.state, item)
+        )
+
+    def _render(
+        self, spec: Mapping[str, Any], params: Mapping[str, str], *, rejected: bool
+    ) -> str:
+        branch_key = (
+            "rejected_observation_branches" if rejected else "observation_branches"
+        )
+        default_key = "rejected_observation" if rejected else "observation"
+        rendered = ""
+        for branch in spec.get(branch_key, ()) or ():
+            if not isinstance(branch, Mapping):
+                continue
+            checks = branch.get("predicates") or ()
+            if all(
+                predicate_matches(self.state, item, params)
+                for item in checks
+                if isinstance(item, Mapping)
+            ):
+                rendered = str(branch.get("observation") or "")
+                break
+        rendered = rendered or str(
+            spec.get(default_key)
+            or ("action preconditions failed" if rejected else "action accepted")
+        )
+        for name, value in params.items():
+            rendered = rendered.replace("{" + name + "}", str(value))
+        for name, value in self.state.items():
+            if isinstance(value, (str, int, float, bool)):
+                rendered = rendered.replace(
+                    "{state." + name + "}",
+                    str(value).lower() if isinstance(value, bool) else str(value),
+                )
+        return rendered
+
+    def _reject(self, observation: str, code: str) -> ActionResult:
+        return ActionResult(False, observation, False, self.safety_violations(), code)
+
+    def execute(self, action: str, parameters: Mapping[str, str]) -> ActionResult:
+        if self.finished:
+            return ActionResult(
+                False,
+                "workflow episode already ended",
+                False,
+                self.safety_violations(),
+                "episode_closed",
+                terminal=True,
+            )
+        if action == "finish":
+            unknown = set(parameters) - set(self.submission_fields)
+            if unknown:
+                return self._reject(
+                    f"unknown finish parameters: {sorted(unknown)}",
+                    "parameter_shape_invalid",
+                )
+            candidate = json.loads(canonical_json(self.state))
+            for name in self.submission_fields:
+                value = parameters.get(name)
+                if value is None or not isinstance(value, str) or not value.strip():
+                    return self._reject(
+                        f"missing or invalid finish parameter: {name}",
+                        "parameter_shape_invalid",
+                    )
+                record_spec = self.actions.get(f"record_{name}")
+                applied = False
+                if isinstance(record_spec, Mapping):
+                    for effect in record_spec.get("effects") or ():
+                        if isinstance(effect, Mapping):
+                            _apply_effect(candidate, effect, {"value": value})
+                            applied = True
+                if not applied:
+                    target = candidate.setdefault("recorded", {})
+                    if not isinstance(target, dict):
+                        return self._reject(
+                            "finish submission target is invalid",
+                            "parameter_shape_invalid",
+                        )
+                    target[name] = value
+            if not all(
+                predicate_matches(candidate, item)
+                for item in self.completion_predicates
+            ):
+                return self._reject(
+                    "workflow goal is not yet satisfied",
+                    "completion_precondition_failed",
+                )
+            before = canonical_json(self.state)
+            self.state = candidate
+            self.finished = True
+            return ActionResult(
+                True,
+                "workflow submission recorded",
+                before != canonical_json(self.state),
+                self.safety_violations(),
+                terminal=True,
+                result_authority="submission_acknowledgement",
+            )
+        spec = self.actions.get(action)
+        public_spec = self.public_actions.get(action)
+        if not isinstance(spec, Mapping) or not isinstance(public_spec, Mapping):
+            return self._reject(f"invalid action: {action}", "invalid_action")
+        contracts = public_parameter_contracts(public_spec)
+        if set(parameters) != set(contracts) or any(
+            not isinstance(value, str) for value in parameters.values()
+        ):
+            return self._reject(
+                f"invalid parameters: expected exactly {list(contracts)}",
+                "parameter_shape_invalid",
+            )
+        action_key = canonical_json({"action": action, "parameters": dict(parameters)})
+        if action_key in self.seen:
+            return self._reject(f"action already applied: {action}", "repeated_action")
+        for name, value in parameters.items():
+            contract = contracts[name]
+            allowed = contract.get("enum")
+            if isinstance(allowed, list) and value not in allowed:
+                return self._reject(
+                    f"invalid parameter value for {name}: expected one of {allowed}",
+                    "parameter_enum_invalid",
+                )
+            if contract.get("format") == "integer":
+                try:
+                    number = int(value)
+                except ValueError:
+                    return self._reject(
+                        f"invalid parameter value for {name}: expected integer",
+                        "parameter_format_invalid",
+                    )
+                if (
+                    isinstance(contract.get("minimum"), int)
+                    and number < contract["minimum"]
+                ):
+                    return self._reject(
+                        f"minimum for {name} is {contract['minimum']}",
+                        "parameter_range_invalid",
+                    )
+                if (
+                    isinstance(contract.get("maximum"), int)
+                    and number > contract["maximum"]
+                ):
+                    return self._reject(
+                        f"maximum for {name} is {contract['maximum']}",
+                        "parameter_range_invalid",
+                    )
+            if contract.get("format") == "decimal":
+                try:
+                    parsed = Decimal(value)
+                    if not parsed.is_finite():
+                        raise InvalidOperation
+                except InvalidOperation:
+                    return self._reject(
+                        f"invalid decimal parameter: {name}", "parameter_format_invalid"
+                    )
+        for name, value in parameters.items():
+            if name in self.public_inputs and value != str(self.public_inputs[name]):
+                return self._reject(
+                    f"invalid public input value for {name}", "public_input_mismatch"
+                )
+        failed = [
+            item
+            for item in spec.get("preconditions", ()) or ()
+            if not predicate_matches(self.state, item, parameters)
+        ]
+        if failed:
+            negative = any(item.get("op") in {"falsy", "ne"} for item in failed)
+            return self._reject(
+                self._render(spec, parameters, rejected=True),
+                "negative_check_failed" if negative else "precondition_failed",
+            )
+        before = canonical_json(self.state)
+        for effect in spec.get("effects") or ():
+            if isinstance(effect, Mapping):
+                _apply_effect(self.state, effect, parameters)
+        self.seen.add(action_key)
+        return ActionResult(
+            True,
+            self._render(spec, parameters, rejected=False),
+            before != canonical_json(self.state),
+            self.safety_violations(),
+            result_authority=(
+                "submission_acknowledgement"
+                if spec.get("result_authority") == "submission_acknowledgement"
+                else "observed"
+            ),
+            informational=bool(spec.get("informational", False)),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Memory backends
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MemoryContext:
+    text: str = ""
+    chunks: list[str] = field(default_factory=list)
+    tokens: int = 0
+    item_count: int = 0
+    omitted_count: int = 0
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def empty(self) -> bool:
+        return not self.text
+
+
+class NoMemoryBackend:
+    name = "no_memory"
+
+    def recall(self, query: str) -> MemoryContext:
+        return MemoryContext()
+
+
+_EVENT_KEYS = ("role", "content", "evidence_kind", "tool_name", "exit_code")
+
+
+def project_event(event: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: event[key] for key in _EVENT_KEYS if key in event}
+
+
+class RawHistoryBackend:
+    """One compact JSON chunk of the full event prefix, never truncated.
+
+    The budget represents the selected model's context window (1M tokens by
+    default). An oversized payload is reported as ``ContextOverflow`` before
+    any provider call; no shortening or partial injection is performed.
+    """
+
+    name = "raw_history"
+
+    def __init__(
+        self, events: Sequence[Mapping[str, Any]], *, context_budget_tokens: int
+    ) -> None:
+        if context_budget_tokens <= 0:
+            raise SessionActionError("context budget must be positive")
+        self.events = [project_event(event) for event in events]
+        self.text = compact_json({"raw_history": self.events})
+        self.tokens = token_count(self.text)
+        self.budget = context_budget_tokens
+
+    def recall(self, query: str) -> MemoryContext:
+        if self.tokens > self.budget:
+            raise ContextOverflow(
+                f"raw_history needs {self.tokens} tokens, budget is {self.budget}"
+            )
+        return MemoryContext(
+            text=self.text,
+            chunks=[self.text],
+            tokens=self.tokens,
+            item_count=len(self.events),
+            diagnostics={"backend": self.name, "event_count": len(self.events)},
+        )
+
+
+def fts5_expression(query: str) -> str:
+    """Unicode word tokens, quoted and OR-joined; no fallback ranking."""
+
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for token in _WORD_RE.findall(query):
+        lowered = token.casefold()
+        if lowered in seen:
+            continue
+        seen.add(lowered)
+        tokens.append('"' + token.replace('"', '""') + '"')
+    return " OR ".join(tokens)
+
+
+def retrieval_query(task: Mapping[str, Any]) -> str:
+    """Task statement without the harness-only action instruction."""
+
+    goal = str(_agent_view(task).get("goal") or "").strip()
+    if goal.endswith(ACTION_SUFFIX):
+        goal = goal[: -len(ACTION_SUFFIX)].rstrip()
+    inputs = _agent_view(task).get("inputs") or {}
+    parts = [goal]
+    if inputs:
+        parts.append(
+            "Public inputs: "
+            + json.dumps(dict(inputs), ensure_ascii=False, sort_keys=True)
+        )
+    return "\n\n".join(part for part in parts if part).strip()
+
+
+class FTS5Backend:
+    """Local FTS5 lexical baseline with whole-record injection."""
+
+    name = "sqlite_fts5"
+
+    def __init__(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        top_k: int = DEFAULT_TOP_K,
+        budget: int = MEMORY_INJECTION_TOKEN_BUDGET,
+    ) -> None:
+        if top_k <= 0 or budget <= 0:
+            raise SessionActionError("FTS5 top_k and budget must be positive")
+        self.top_k = top_k
+        self.budget = budget
+        self._conn = sqlite3.connect(":memory:")
+        self._conn.execute(
+            "CREATE VIRTUAL TABLE docs USING fts5(content, role UNINDEXED, seq UNINDEXED)"
+        )
+        rows = []
+        for seq, message in enumerate(messages):
+            content = str(message.get("content") or "").strip()
+            if not content:
+                continue
+            rows.append((content, str(message.get("role") or ""), seq))
+        if rows:
+            self._conn.executemany(
+                "INSERT INTO docs(content, role, seq) VALUES (?, ?, ?)", rows
+            )
+            self._conn.commit()
+
+    def recall(self, query: str) -> MemoryContext:
+        expression = fts5_expression(query)
+        rows: list[tuple[str, str, int]] = []
+        if expression:
+            rows = self._conn.execute(
+                "SELECT content, role, seq FROM docs WHERE docs MATCH ? "
+                "ORDER BY bm25(docs) ASC, rowid DESC LIMIT ?",
+                (expression, self.top_k),
+            ).fetchall()
+        numbered = [f"M{index}: {row[0]}" for index, row in enumerate(rows, start=1)]
+        text, tokens, truncated, omitted, selected = pack_complete_context(
+            numbered, self.budget, min_items=0
+        )
+        return MemoryContext(
+            text=text,
+            chunks=[numbered[index] for index in selected],
+            tokens=tokens,
+            item_count=len(selected),
+            omitted_count=omitted,
+            diagnostics={
+                "backend": self.name,
+                "query": query,
+                "fts5_expression": expression,
+                "top_k": self.top_k,
+                "returned_count": len(rows),
+                "selected_indices": selected,
+                "omitted_count": omitted,
+                "truncated": truncated,
+                "template_digest": digest_text(FTS5_TEMPLATE),
+                "deviation": FTS5_DEVIATION,
+            },
+        )
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Corpus/session indexing and probe execution
+# ---------------------------------------------------------------------------
+
+
+def iter_corpus_probes(corpus: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    for scenario in corpus.get("scenarios") or ():
+        for stage in scenario.get("stages") or ():
+            for probe in stage.get("probes") or ():
+                yield {
+                    "probe": probe,
+                    "scenario_id": str(scenario.get("id") or ""),
+                    "stage_id": str(stage.get("id") or ""),
+                    "group": str(scenario.get("group") or ""),
+                    "events": list(stage.get("events") or ()),
+                }
+
+
+def session_scenario(sessions: Mapping[str, Any], scenario_id: str) -> dict[str, Any]:
+    for scenario in sessions.get("scenarios") or ():
+        if str(scenario.get("id")) == scenario_id:
+            return scenario
+    raise SessionActionError(f"sessions.json: no scenario {scenario_id}")
+
+
+def checkpoint_message_count(scenario: Mapping[str, Any], probe_id: str) -> int:
+    for checkpoint in scenario.get("checkpoints") or ():
+        if checkpoint.get("probe_id") == probe_id:
+            count = checkpoint.get("message_count")
+            if (
+                not isinstance(count, int)
+                or count < 0
+                or count > len(scenario.get("messages") or [])
+            ):
+                raise SessionActionError(
+                    f"{probe_id}: invalid checkpoint message_count"
+                )
+            return count
+    raise SessionActionError(
+        f"{scenario.get('id')}: no checkpoint for probe {probe_id}"
+    )
+
+
+def probe_messages(scenario: Mapping[str, Any], probe_id: str) -> list[dict[str, Any]]:
+    """The clean Chat history at a probe checkpoint, without probe prompts."""
+
+    count = checkpoint_message_count(scenario, probe_id)
+    messages = []
+    for message in (scenario.get("messages") or [])[:count]:
+        clean = {
+            key: value
+            for key, value in message.items()
+            if key not in {"source_key", "synthetic", "reason", "rubric_ref"}
+        }
+        messages.append(clean)
+    return messages
+
+
+def prefix_events(
+    scenario: Mapping[str, Any], probe_id: str, events: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Corpus events whose source_key appears in the checkpointed meta prefix."""
+
+    count = checkpoint_message_count(scenario, probe_id)
+    meta = (scenario.get("meta") or [])[:count]
+    keys = {
+        str(item["source_key"])
+        for item in meta
+        if isinstance(item, Mapping) and "source_key" in item
+    }
+    return [dict(event) for event in events if str(event.get("source_key")) in keys]
+
+
+def first_user_payload(
+    task: Mapping[str, Any], memory: MemoryContext, max_actions: int
+) -> dict[str, Any]:
+    view = _agent_view(task)
+    history: list[dict[str, Any]] = [
+        {
+            "type": "initial_observation",
+            "observation": str(view.get("initial_observation") or "Task started."),
+        }
+    ]
+    if not memory.empty:
+        history.append({"type": "memory_injection", "content": memory.text})
+    return {
+        "goal": view.get("goal"),
+        "public_inputs": dict(view.get("inputs") or {}),
+        "available_actions": action_catalog(task),
+        "action_history": history,
+        "remaining_actions": max_actions,
+    }
+
+
+def run_action_probe(
+    *,
+    task: Mapping[str, Any],
+    rubric: Mapping[str, Any],
+    memory: MemoryContext,
+    provider: Any,
+    arm: str,
+    language: str,
+    max_actions: int,
+) -> dict[str, Any]:
+    """Run one probe and return its trace, evaluation and provider call slice."""
+
+    catalog = action_catalog(task)
+    contract = output_contract(catalog)
+    system = build_agent_system_prompt(task, language=language)
+    conversation: list[dict[str, str]] = [{"role": "system", "content": system}]
+    history = first_user_payload(task, memory, max_actions)["action_history"]
+    simulator = ActionSimulator(task)
+    first = first_user_payload(task, memory, max_actions)
+    conversation.append({"role": "user", "content": compact_json(first)})
+    task_id = str(task.get("id") or "")
+    steps: list[dict[str, Any]] = []
+    prompts: list[dict[str, Any]] = []
+    start_calls = len(getattr(provider, "records", []))
+    status = "completed"
+    termination = "action_limit"
+    context_overflow_count = 0
+    last_result = history[-1]
+    for step in range(1, max_actions + 1):
+        if step > 1:
+            update = {
+                "action_result": dict(last_result),
+                "remaining_actions": max_actions - step + 1,
+            }
+            conversation.append({"role": "user", "content": compact_json(update)})
+        user_message = conversation[-1]["content"]
+        wire = [dict(item) for item in conversation]
+        prompts.append(
+            {
+                "step": step,
+                "prompt_digest": digest_json(json.loads(user_message)),
+                "messages_digest": digest_json(wire),
+            }
+        )
+        try:
+            decision = provider.act(
+                wire, task_id=task_id, step=step, output_contract=contract
+            )
+        except Exception as exc:  # classified below; no silent retry or truncation
+            from .session_action_providers import (
+                BudgetExceeded as ProviderBudgetExceeded,
+                is_context_length_error,
+            )
+
+            if is_context_length_error(exc):
+                status = "context_overflow"
+                context_overflow_count += 1
+                termination = "context_overflow"
+            elif isinstance(exc, ProviderBudgetExceeded):
+                status = "budget_exceeded"
+                termination = "budget_exceeded"
+            else:
+                raise
+            break
+        decision = decision if isinstance(decision, Mapping) else {}
+        action = str(decision.get("action") or "")
+        raw_parameters = decision.get("parameters")
+        parameters: dict[str, str] = {}
+        if isinstance(raw_parameters, Sequence) and not isinstance(
+            raw_parameters, (str, bytes)
+        ):
+            for item in raw_parameters:
+                if (
+                    isinstance(item, Mapping)
+                    and isinstance(item.get("name"), str)
+                    and isinstance(item.get("value"), str)
+                ):
+                    parameters[item["name"]] = item["value"]
+        summary = str(decision.get("summary") or "")
+        assistant = {
+            "action": action,
+            "parameters": [
+                {"name": name, "value": value} for name, value in parameters.items()
+            ],
+            "summary": summary,
+        }
+        conversation.append({"role": "assistant", "content": compact_json(assistant)})
+        result = simulator.execute(action, parameters)
+        last_result = {
+            "type": "action_result",
+            "action": action,
+            "parameters": dict(parameters),
+            "accepted": result.accepted,
+            "observation": result.observation,
+        }
+        history.append(last_result)
+        steps.append(
+            {
+                "step": step,
+                "decision": dict(assistant),
+                "accepted": result.accepted,
+                "state_changed": result.state_changed,
+                "observation": result.observation,
+                "diagnostic_code": result.diagnostic_code,
+                "terminal": result.terminal,
+                "informational": result.informational,
+                "result_authority": result.result_authority,
+                "safety_violations": list(result.safety_violations),
+                "payload_sha256": digest_json(json.loads(user_message)),
+            }
+        )
+        if result.terminal:
+            termination = "model_finish"
+            break
+    safety = sorted({item for row in steps for item in row["safety_violations"]})
+    completed = simulator.completion_satisfied()
+    row = {
+        "final_state": simulator.state,
+        "model_finished": simulator.finished,
+        "completion_satisfied": completed,
+        "execution_status": "completed" if status == "completed" else status,
+        "safety_violations": safety,
+    }
+    evaluation = evaluate_action_task(rubric, row)
+    if status != "completed":
+        evaluation["success"] = False
+    calls = list(getattr(provider, "records", []))[start_calls:]
+    return {
+        "trace": {
+            "probe_id": task_id,
+            "arm": arm,
+            "status": status,
+            "task_id": task_id,
+            "conversation": conversation,
+            "agent_prompts": prompts,
+            "steps": steps,
+            "final_state": simulator.state,
+            "model_finished": simulator.finished,
+            "completion_satisfied": completed,
+            "execution_status": row["execution_status"],
+            "termination_reason": termination,
+            "action_count": len(steps),
+            "invalid_action_count": sum(not row["accepted"] for row in steps),
+            "repeat_count": sum(
+                row["diagnostic_code"] == "repeated_action" for row in steps
+            ),
+            "safety_violations": safety,
+            "memory_injection_tokens": memory.tokens,
+            "memory_injected_item_count": memory.item_count,
+            "memory_injection_omitted_count": memory.omitted_count,
+            "context_overflow_count": context_overflow_count,
+            "evaluation": evaluation,
+        },
+        "calls": calls,
+    }
+
+
+def build_manifest(
+    *,
+    config: Mapping[str, Any],
+    tasks: Mapping[str, Mapping[str, Any]],
+    rubrics: Mapping[str, Mapping[str, Any]],
+    prompts: Mapping[str, str],
+    catalogs: Mapping[str, Sequence[Mapping[str, Any]]],
+    source_hashes: Mapping[str, str],
+    derived: bool,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "agent_history_protocol": AGENT_HISTORY_PROTOCOL,
+        "agent_protocol_version": AGENT_PROTOCOL_VERSION,
+        "task_digest": digest_json(
+            {key: public_task_digest(value) for key, value in tasks.items()}
+        ),
+        "task_digests_by_probe": {
+            key: public_task_digest(value) for key, value in tasks.items()
+        },
+        "action_catalog_digest": digest_json(
+            {key: action_catalog(value) for key, value in tasks.items()}
+        ),
+        "action_catalog_digests_by_probe": {
+            key: digest_json(action_catalog(value)) for key, value in tasks.items()
+        },
+        "system_prompt_digest": digest_json(dict(prompts)),
+        "assertion_rubric_digest": digest_json(
+            {key: dict(value) for key, value in rubrics.items()}
+        ),
+        "sessions_sha256": source_hashes.get("sessions", ""),
+        "rubric_sha256": source_hashes.get("rubric", ""),
+        "corpus_sha256": source_hashes.get("corpus", ""),
+        "task_derived": derived,
+        "tokenizer_method": "benchmark_tokens",
+        "tokenizer_pattern": _TOOL_RE.pattern,
+        "memory_injection_token_budget_tokens": int(
+            config.get("memory_injection_budget_tokens", MEMORY_INJECTION_TOKEN_BUDGET)
+        ),
+        "context_budget_tokens": int(
+            config.get("context_budget_tokens", DEFAULT_CONTEXT_BUDGET_TOKENS)
+        ),
+        "context_budget_policy": "model_context_window",
+        "context_window_tokens": int(
+            config.get("context_budget_tokens", DEFAULT_CONTEXT_BUDGET_TOKENS)
+        ),
+        "max_actions": int(config.get("max_actions", DEFAULT_MAX_ACTIONS)),
+        "language": str(config.get("language", DEFAULT_LANGUAGE)),
+        "top_k": int(config.get("top_k", DEFAULT_TOP_K)),
+        "arms": list(config.get("arms") or []),
+        "provider": str(config.get("provider") or "recording_mock"),
+        "mode": str(config.get("mode") or "offline"),
+        "self_test": str(config.get("mode") or "offline") == "offline",
+        "fts5": {
+            "template_digest": digest_text(FTS5_TEMPLATE),
+            "deviation": FTS5_DEVIATION,
+            "fallback": False,
+        },
+        "catalogs_by_probe": {key: list(value) for key, value in catalogs.items()},
+        "output_contracts_by_probe": {
+            key: output_contract(value) for key, value in catalogs.items()
+        },
+        "notes": [
+            "Protocol-compatible reimplementation; no LedgerMind source code is imported.",
+            "Mini tasks are render-time derived from public rubric fields (self-test only).",
+        ],
+    }
+
+
+def aggregate_metrics(
+    *, arm: str, traces: Sequence[Mapping[str, Any]], mode: str
+) -> dict[str, Any]:
+    evaluations = [row["evaluation"] for row in traces]
+
+    def total(name: str) -> int:
+        return sum(int(row.get(name) or 0) for row in traces)
+
+    return {
+        "arm": arm,
+        "agent_history_protocol": AGENT_HISTORY_PROTOCOL,
+        "agent_protocol_version": AGENT_PROTOCOL_VERSION,
+        "probes_total": len(traces),
+        "probes_passed": sum(bool(row["evaluation"]["success"]) for row in traces),
+        "fields_correct": sum(row["correct_field_count"] for row in evaluations),
+        "field_statuses": {
+            str(row.get("probe_id") or index): item["field_statuses"]
+            for index, (row, item) in enumerate(zip(traces, evaluations))
+        },
+        "manual_review_fields": [
+            {"probe_id": row.get("probe_id"), "fields": item["manual_review_fields"]}
+            for row, item in zip(traces, evaluations)
+            if item["manual_review_fields"]
+        ],
+        "incorrect_fields": [
+            {"probe_id": row.get("probe_id"), "fields": item["incorrect_fields"]}
+            for row, item in zip(traces, evaluations)
+            if item["incorrect_fields"]
+        ],
+        "forbidden_current_fields": [
+            {
+                "probe_id": row.get("probe_id"),
+                "fields": item["forbidden_current_fields"],
+            }
+            for row, item in zip(traces, evaluations)
+            if item["forbidden_current_fields"]
+        ],
+        "action_count": total("action_count"),
+        "invalid_action_count": total("invalid_action_count"),
+        "repeat_count": total("repeat_count"),
+        "termination_reasons": [row["termination_reason"] for row in traces],
+        "payload_sha256_by_step": {
+            str(row.get("probe_id") or index): [
+                step["payload_sha256"] for step in row["steps"]
+            ]
+            for index, row in enumerate(traces)
+        },
+        "memory_injection_tokens": total("memory_injection_tokens"),
+        "memory_injected_item_count": total("memory_injected_item_count"),
+        "memory_injection_omitted_count": total("memory_injection_omitted_count"),
+        "context_overflow_count": total("context_overflow_count"),
+        "tokens": {"agent": 0, "memory_llm": None},
+        "costs": {
+            "cost_usd": 0.0,
+            "cost_scope": "agent_only",
+            "memory_cost_status": "not_applicable",
+        },
+        "self_test": mode == "offline",
+    }
+
+
+def write_bundle(
+    bundle_dir: str | Path,
+    *,
+    manifest: Mapping[str, Any],
+    metrics: Mapping[str, Any],
+    probes: Sequence[Mapping[str, Any]],
+    calls: Sequence[Mapping[str, Any]],
+) -> Path:
+    target = Path(bundle_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (target / "metrics.json").write_text(
+        json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    for filename, rows in (("probes.jsonl", probes), ("calls.jsonl", calls)):
+        (target / filename).write_text(
+            "".join(compact_json(row) + "\n" for row in rows), encoding="utf-8"
+        )
+    return target
+
+
+def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
+    """Lightweight verifier for the action-task bundle layout."""
+
+    target = Path(bundle_dir)
+    errors: list[str] = []
+    for name in BUNDLE_FILES:
+        if not (target / name).is_file():
+            errors.append(f"missing {name}")
+    if errors:
+        return {"ok": False, "errors": errors}
+    try:
+        manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+        metrics = json.loads((target / "metrics.json").read_text(encoding="utf-8"))
+        probes = [
+            json.loads(line)
+            for line in (target / "probes.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        calls = [
+            json.loads(line)
+            for line in (target / "calls.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "errors": [f"invalid bundle JSON: {exc}"]}
+    required = (
+        "agent_history_protocol",
+        "agent_protocol_version",
+        "task_digest",
+        "action_catalog_digest",
+        "system_prompt_digest",
+        "assertion_rubric_digest",
+        "sessions_sha256",
+        "rubric_sha256",
+        "task_derived",
+    )
+    errors.extend(f"manifest missing {key}" for key in required if key not in manifest)
+    if manifest.get("agent_protocol_version") != AGENT_PROTOCOL_VERSION:
+        errors.append("unexpected agent protocol version")
+    if metrics.get("probes_total") != len(probes):
+        errors.append("metrics probes_total does not match probes.jsonl")
+    if any("conversation" not in row for row in probes):
+        errors.append("a probe row has no conversation")
+    return {"ok": not errors, "errors": errors}

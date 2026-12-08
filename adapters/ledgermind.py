@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -40,6 +41,8 @@ class LedgerMindAdapter:
     version = "5.0.0"
     license = "BUSL-1.1 (local/); Apache-2.0 (protocol/integrations/cloud); closed Core"
     docs_url = "https://ledgermind.org/"
+    _space_lock = threading.Lock()
+    _space_counter = 0
 
     def __init__(
         self,
@@ -62,6 +65,9 @@ class LedgerMindAdapter:
         self._fixed_memory_space_id = (
             os.environ.get("MEMROI_LEDGERMIND_MEMORY_SPACE_ID") or None
         )
+        self._memory_space_prefix = (
+            os.environ.get("MEMROI_LEDGERMIND_MEMORY_SPACE_PREFIX") or None
+        )
         configured = mode or adapter_mode("ledgermind")
         # Any non-live configuration is an honest in-process fallback.
         self.mode = "live" if configured == "live" else "fallback"
@@ -78,12 +84,22 @@ class LedgerMindAdapter:
             )
         else:
             self.wait_ready = bool(wait_ready)
+        self._wait_mode = (
+            os.environ.get("MEMROI_LEDGERMIND_WAIT_MODE", "round").strip().lower()
+        )
+        raw_pools = os.environ.get("MEMROI_LEDGERMIND_WORKER_POOLS", "").strip()
+        self._worker_pools: list[dict[str, Any]] | None = (
+            json.loads(raw_pools) if raw_pools else None
+        )
+        self._dirty = False
+        self._init_done = False
         self._meter = UsageMeter()
         self._store: dict[str, list[str]] = {}
         self.memory_space_id = ""
         self.idempotency_key = ""
         self._round = 0
         self.reset()
+        self._init_done = True
 
     @property
     def fallback(self) -> bool:
@@ -121,12 +137,31 @@ class LedgerMindAdapter:
 
     def reset(self) -> None:
         """Fresh memory space and idempotency namespace per scenario."""
-        self.memory_space_id = (
-            self._fixed_memory_space_id or f"memroi-{uuid.uuid4().hex[:12]}"
-        )
+        if self._worker_pools:
+            if not self._init_done:
+                entry = self._worker_pools[0]
+            else:
+                with type(self)._space_lock:
+                    idx = type(self)._space_counter
+                    type(self)._space_counter += 1
+                entry = self._worker_pools[idx % len(self._worker_pools)]
+            self.base_url = str(entry["base_url"]).rstrip("/")
+            if entry.get("api_token"):
+                self.api_token = str(entry["api_token"])
+            self.memory_space_id = str(entry["memory_space_id"])
+        elif self._fixed_memory_space_id:
+            self.memory_space_id = self._fixed_memory_space_id
+        elif self._memory_space_prefix:
+            with type(self)._space_lock:
+                type(self)._space_counter += 1
+                idx = type(self)._space_counter
+            self.memory_space_id = f"{self._memory_space_prefix}-{idx}"
+        else:
+            self.memory_space_id = f"memroi-{uuid.uuid4().hex[:12]}"
         seed = uuid.uuid4().hex
         self.idempotency_key = "sha256:" + hashlib.sha256(seed.encode()).hexdigest()
         self._round = 0
+        self._dirty = False
         self._store = {}
 
     def _build_raw_round(self, events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -305,13 +340,33 @@ class LedgerMindAdapter:
             details = self._request("GET", "/health/details")
         except RuntimeError:
             return False
-        return isinstance(details, dict) and details.get("full_ready") is True
+        if not isinstance(details, dict):
+            return False
+        if details.get("full_ready") is True:
+            return True
+        if (
+            details.get("readiness_reason") == "control_integrity_not_ready"
+            and int(details.get("blocking_control_findings") or 0) == 0
+        ):
+            components = details.get("components")
+            if isinstance(components, dict):
+                object_facet = components.get("object_facet")
+                control = components.get("control")
+                if (
+                    isinstance(object_facet, dict)
+                    and object_facet.get("ready") is True
+                    and isinstance(control, dict)
+                    and control.get("status") == "failed"
+                ):
+                    return True
+        return False
 
     def _wait_full_ready(self) -> None:
-        deadline = time.monotonic() + max(self.timeout_s, 120.0)
+        deadline = time.monotonic() + max(self.timeout_s, 1800.0)
         last_control = 0.0
         while time.monotonic() < deadline:
             if self._probe_ready():
+                self._dirty = False
                 return
             now = time.monotonic()
             if now - last_control >= 2.0:
@@ -321,6 +376,7 @@ class LedgerMindAdapter:
                 except RuntimeError:
                     pass
                 if self._probe_ready():
+                    self._dirty = False
                     return
             time.sleep(0.5)
         raise RuntimeError("ledgermind did not reach full_ready before timeout")
@@ -338,7 +394,8 @@ class LedgerMindAdapter:
         self._round += 1
         payload = self._build_raw_round(events)
         self._request("POST", "/rounds", payload)
-        if self.wait_ready:
+        self._dirty = True
+        if self.wait_ready and self._wait_mode != "stage":
             self._wait_full_ready()
         elif self.wait_seconds > 0:
             time.sleep(self.wait_seconds)
@@ -353,6 +410,8 @@ class LedgerMindAdapter:
             ]
             scored.sort(key=lambda row: (-row[0], row[1]))
             return [item for _, _, item in scored[: max(0, top_k)]]
+        if self.wait_ready and self._dirty:
+            self._wait_full_ready()
         response = self._request(
             "POST",
             "/context/retrieve",

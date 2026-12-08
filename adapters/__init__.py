@@ -59,7 +59,9 @@ def _load_external_adapter(
         module = importlib.import_module(module_part)
     cls = getattr(module, attr_name, None)
     if cls is None:
-        raise ValueError(f"adapter attribute {attr_name!r} not found in {module_part!r}")
+        raise ValueError(
+            f"adapter attribute {attr_name!r} not found in {module_part!r}"
+        )
     return _instantiate_with_options(cls, config, options)
 
 

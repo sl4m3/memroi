@@ -1,0 +1,830 @@
+"""Offline integration tests for the session-baselines runner."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sys
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from harness import session_action_baselines as sab  # noqa: E402
+from harness.session_action_providers import (  # noqa: E402
+    BudgetExceeded,
+    BudgetGuard,
+    ProviderContextLengthError,
+    RecordingMockProvider,
+    create_chat_provider,
+    is_context_length_error,
+)
+from tools import run_session_baselines as runner  # noqa: E402
+
+CONFIG = ROOT / "examples" / "session-baselines" / "mini.json"
+BUNDLE_FILES = ("manifest.json", "metrics.json", "probes.jsonl", "calls.jsonl")
+FROZEN_HASHES = {
+    "data/memory-lifecycle-2026-11-22/corpus.json": "08629003dc847e3fa749beb110077c85f429bbf5d04425dfec7ece33c35c919f",
+    "data/memory-lifecycle-2026-11-22/sessions.json": "5d0bcfde43c850e517f54db7c23ac452e61b880519abaebfe9806f65a8d1a1e3",
+    "data/memory-lifecycle-2026-11-22/rubric.json": "fca313eb818bbe522c59572ed353d4d49fced7176911a6900bf0b2c033169fc7",
+    "examples/mini-15-rounds/corpus.json": "6d924078283abc1c8eea3f7bc0d905b617c4dfce0e8e216508809664912477e5",
+    "examples/mini-15-rounds/sessions.json": "fcb902fdda8d123c53665bb78e8dafc581c16a6070badcbaeb112e15d018eb1f",
+    "examples/mini-15-rounds/rubric.json": "3f037886bdc7af5c1f146be15edaa89bf2b788fdadfa7311759557c313605859",
+}
+
+
+def config_for(tmp_path: Path, **overrides: object) -> dict:
+    config = runner.load_config(CONFIG)
+    config["out_dir"] = str(tmp_path)
+    config.update(overrides)
+    runner.validate_config(config)
+    return config
+
+
+def read_bundle(out_dir: Path, name: str, arm: str) -> dict:
+    bundle = out_dir / name / arm
+    return {
+        "dir": bundle,
+        "manifest": json.loads((bundle / "manifest.json").read_text(encoding="utf-8")),
+        "metrics": json.loads((bundle / "metrics.json").read_text(encoding="utf-8")),
+        "probes": [
+            json.loads(line)
+            for line in (bundle / "probes.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ],
+        "calls": [
+            json.loads(line)
+            for line in (bundle / "calls.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ],
+    }
+
+
+def test_default_context_budget_is_the_model_context_window() -> None:
+    assert sab.DEFAULT_CONTEXT_BUDGET_TOKENS == 1_000_000
+    payload = json.loads(CONFIG.read_text(encoding="utf-8"))
+    assert payload["context_budget_tokens"] == 1_000_000
+    config = runner.load_config(CONFIG)
+    assert config["context_budget_tokens"] == 1_000_000
+    manifest = sab.build_manifest(
+        config=config,
+        tasks={},
+        rubrics={},
+        prompts={},
+        catalogs={},
+        source_hashes={},
+        derived=False,
+    )
+    assert manifest["context_budget_policy"] == "model_context_window"
+    assert manifest["context_window_tokens"] == 1_000_000
+
+
+def test_real_corpus_raw_history_fits_model_context_window(tmp_path: Path) -> None:
+    config = runner.load_config(CONFIG)
+    config.update(
+        corpus="data/memory-lifecycle-2026-11-22/corpus.json",
+        sessions="data/memory-lifecycle-2026-11-22/sessions.json",
+        rubric="data/memory-lifecycle-2026-11-22/rubric.json",
+        out_dir=str(tmp_path),
+    )
+    jobs, _, _ = runner.build_jobs(config)
+    assert len(jobs) == 24
+    peak = 0
+    for job in jobs:
+        memory = sab.RawHistoryBackend(
+            job["events"], context_budget_tokens=sab.DEFAULT_CONTEXT_BUDGET_TOKENS
+        ).recall("query")
+        peak = max(peak, memory.tokens)
+    assert peak == 305_429
+    assert peak < sab.DEFAULT_CONTEXT_BUDGET_TOKENS
+
+
+def test_raw_history_prefix_accumulates_all_prior_stages(tmp_path: Path) -> None:
+    jobs, _, _ = runner.build_jobs(config_for(tmp_path))
+    by_id = {job["probe_id"]: job for job in jobs}
+    keys = {
+        probe_id: [str(event["source_key"]) for event in job["events"]]
+        for probe_id, job in by_id.items()
+    }
+    assert keys["P1"] == [str(number) for number in range(1, 10)]
+    assert keys["P2"] == [str(number) for number in range(1, 19)]
+    assert keys["P3"] == [str(number) for number in range(1, 19)]
+
+    def raw_text(probe_id: str) -> str:
+        return (
+            sab.RawHistoryBackend(
+                by_id[probe_id]["events"], context_budget_tokens=1_000_000
+            )
+            .recall("query")
+            .text
+        )
+
+    first_stage = raw_text("P1")
+    later_stage = raw_text("P2")
+    # Stage 1 already contains 2026-07-24 (events 7-9), so the stage-2 marker
+    # must be a fact introduced only in events 10-18.
+    assert "2026-07-10" in first_stage
+    assert "Miguel Santos" not in first_stage
+    assert "145000" not in first_stage
+    assert "2026-07-10" in later_stage
+    assert "Miguel Santos" in later_stage
+    assert "145000" in later_stage
+
+
+def test_offline_mini_raw_history_item_counts_and_other_arms_unchanged(
+    tmp_path: Path,
+) -> None:
+    config = config_for(tmp_path)
+    runner.run(config)
+    counts = {}
+    for arm in runner.VALID_ARMS:
+        bundle = read_bundle(tmp_path, config["name"], arm)
+        counts[arm] = {
+            row["probe_id"]: row["memory_injected_item_count"]
+            for row in bundle["probes"]
+        }
+    assert counts["raw_history"] == {"P1": 9, "P2": 18, "P3": 18}
+    assert counts["no_memory"] == {"P1": 0, "P2": 0, "P3": 0}
+    assert counts["sqlite_fts5"] == {"P1": 8, "P2": 8, "P3": 8}
+    for arm in ("no_memory", "sqlite_fts5"):
+        bundle = read_bundle(tmp_path, config["name"], arm)
+        for row in bundle["probes"]:
+            injections = [
+                item
+                for message in row["conversation"]
+                if message["role"] == "user"
+                for item in json.loads(message["content"]).get("action_history", [])
+                if isinstance(item, dict) and item.get("type") == "memory_injection"
+            ]
+            assert len(injections) == (0 if arm == "no_memory" else 1)
+
+
+def test_offline_mini_produces_three_verified_bundles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def forbidden_network(*args: object, **kwargs: object) -> None:
+        raise AssertionError("offline run attempted a network call")
+
+    monkeypatch.setattr("urllib.request.urlopen", forbidden_network)
+    config = config_for(tmp_path)
+    summary = runner.run(config)
+    assert summary["self_test"] is True and summary["mode"] == "offline"
+    assert [item["arm"] for item in summary["arms"]] == list(runner.VALID_ARMS)
+    for arm in runner.VALID_ARMS:
+        bundle = read_bundle(tmp_path, config["name"], arm)
+        assert all((bundle["dir"] / name).is_file() for name in BUNDLE_FILES)
+        assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
+        assert bundle["manifest"]["self_test"] is True
+        assert bundle["manifest"]["task_derived"] is True
+        assert bundle["metrics"]["probes_total"] == 3
+        assert bundle["metrics"]["self_test"] is True
+        assert bundle["metrics"]["costs"]["cost_usd"] == 0.0
+        assert bundle["metrics"]["costs"]["memory_cost_status"] == "not_applicable"
+        assert len(bundle["probes"]) == 3
+        assert len(bundle["calls"]) >= 3
+        assert all(call["cost_usd"] == 0.0 for call in bundle["calls"])
+        assert all(call["mode"] == "strict_json_schema" for call in bundle["calls"])
+        assert all(
+            call["response_format"] == {"type": "json_schema"}
+            for call in bundle["calls"]
+        )
+        first_call = bundle["calls"][0]
+        assert first_call["messages"] == bundle["probes"][0]["conversation"][:2]
+        assert all(item["agent_protocol_version"] == 3 for item in bundle["calls"])
+
+
+def test_budget_guard_checks_before_each_call(tmp_path: Path) -> None:
+    parts = runner.build_jobs(config_for(tmp_path))[0][0]
+    task = parts["task"]
+    payload = sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 3)
+    messages = [{"role": "user", "content": sab.compact_json(payload)}]
+    contract = sab.output_contract(sab.action_catalog(task))
+    guard = BudgetGuard(max_calls=1, budget_cap_usd=1.0)
+    provider = RecordingMockProvider(guard=guard)
+    provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert guard.as_dict()["calls"] == 1
+    with pytest.raises(BudgetExceeded):
+        provider.act(messages, task_id="P1", step=2, output_contract=contract)
+    assert guard.as_dict()["calls"] == 1
+    expensive = BudgetGuard(max_calls=5, budget_cap_usd=0.01)
+    expensive.record(0.02)
+    with pytest.raises(BudgetExceeded):
+        expensive.check()
+
+
+def test_length_error_and_provider_rejection_are_visible(tmp_path: Path) -> None:
+    assert is_context_length_error(
+        ProviderContextLengthError("context_length_exceeded")
+    )
+    assert is_context_length_error(ValueError("maximum context length is 16000"))
+    assert not is_context_length_error(ValueError("invalid action"))
+    config = config_for(tmp_path, mock_reject_probe_ids=["P2"], arms=["no_memory"])
+    runner.run(config)
+    bundle = read_bundle(tmp_path, config["name"], "no_memory")
+    by_id = {row["probe_id"]: row for row in bundle["probes"]}
+    assert by_id["P2"]["status"] == "context_overflow"
+    assert by_id["P2"]["evaluation"]["success"] is False
+    assert by_id["P2"]["context_overflow_count"] == 1
+    assert by_id["P2"]["steps"] == []
+    assert all(call["task_id"] != "P2" for call in bundle["calls"])
+    assert bundle["metrics"]["context_overflow_count"] == 1
+    assert by_id["P1"]["status"] == "completed"
+
+
+def test_raw_history_budget_overflow_skips_agent_calls(tmp_path: Path) -> None:
+    config = config_for(tmp_path, arms=["raw_history"], context_budget_tokens=1)
+    runner.run(config)
+    bundle = read_bundle(tmp_path, config["name"], "raw_history")
+    assert len(bundle["probes"]) == 3
+    assert all(row["status"] == "context_overflow" for row in bundle["probes"])
+    assert all(row["evaluation"]["success"] is False for row in bundle["probes"])
+    assert bundle["calls"] == []
+    assert bundle["metrics"]["context_overflow_count"] == 3
+
+
+def test_live_mode_requires_explicit_gates(tmp_path: Path, monkeypatch) -> None:
+    called = []
+
+    def forbidden_network(*args: object, **kwargs: object) -> None:
+        called.append(args)
+        raise AssertionError("network must not be called")
+
+    monkeypatch.setattr("urllib.request.urlopen", forbidden_network)
+    live = config_for(tmp_path)
+    live.update(mode="live", provider="openai_compatible", model="test-model")
+    with pytest.raises(sab.SessionActionError, match="allow_live"):
+        runner.validate_config(live)
+    live["allow_live"] = True
+    live["budget_cap_usd"] = 1.0
+    with pytest.raises(sab.SessionActionError, match="reasoning_effort"):
+        runner.validate_config(live)
+    live["reasoning_effort"] = "low"
+    live["api_key_env"] = "MEMROI_TEST_MISSING_KEY"
+    monkeypatch.delenv("MEMROI_TEST_MISSING_KEY", raising=False)
+    with pytest.raises(sab.SessionActionError, match="environment variable"):
+        create_chat_provider(live, guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0))
+    assert called == []
+
+
+def test_live_provider_rejects_v4_envelope(monkeypatch) -> None:
+    from harness.session_action_providers import (
+        OpenAICompatibleChatProvider,
+        ProviderError,
+    )
+
+    class FakeResponse:
+        def __enter__(self) -> "FakeResponse":
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            body = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "decision": {"action": "finish", "arguments": {}},
+                                    "summary": "",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+            return json.dumps(body).encode("utf-8")
+
+    monkeypatch.setenv("MEMROI_TEST_DUMMY_KEY", "not-a-secret")
+    monkeypatch.setattr(
+        "urllib.request.urlopen", lambda *args, **kwargs: FakeResponse()
+    )
+    corpus = sab.load_json(ROOT / "examples/mini-15-rounds/corpus.json")
+    entry = next(sab.iter_corpus_probes(corpus))
+    task = sab.frozen_task(entry["probe"], group=entry["group"])
+    contract = sab.output_contract(sab.action_catalog(task))
+    provider = OpenAICompatibleChatProvider(
+        base_url="http://127.0.0.1:1/v1",
+        model="test-model",
+        api_key_env="MEMROI_TEST_DUMMY_KEY",
+        guard=BudgetGuard(max_calls=2, budget_cap_usd=1.0),
+    )
+    with pytest.raises(ProviderError, match="v4"):
+        provider.act(
+            [
+                {
+                    "role": "user",
+                    "content": sab.compact_json(
+                        sab.first_user_payload(
+                            task, sab.NoMemoryBackend().recall(""), 3
+                        )
+                    ),
+                }
+            ],
+            task_id="P1",
+            step=1,
+            output_contract=contract,
+        )
+
+
+def _mini_task_and_contract() -> tuple[dict, dict]:
+    corpus = sab.load_json(ROOT / "examples/mini-15-rounds/corpus.json")
+    entry = next(sab.iter_corpus_probes(corpus))
+    task = sab.frozen_task(entry["probe"], group=entry["group"])
+    return task, sab.output_contract(sab.action_catalog(task))
+
+
+def _fake_success_body() -> dict:
+    return {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {"action": "finish", "parameters": [], "summary": "done"}
+                    )
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "completion_tokens_details": {"reasoning_tokens": 30},
+        },
+    }
+
+
+class _FakeResponse:
+    def __init__(self, body: dict) -> None:
+        self.body = body
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def read(self) -> bytes:
+        return json.dumps(self.body).encode("utf-8")
+
+
+def test_live_payload_has_route_reasoning_and_usage(monkeypatch) -> None:
+    from harness.session_action_providers import OpenAICompatibleChatProvider
+
+    monkeypatch.setenv("MEMROI_PAYLOAD_TEST_KEY", "dummy-key")
+    captured: list[dict] = []
+
+    def fake_urlopen(request: object, timeout: object = None) -> _FakeResponse:
+        captured.append(json.loads(request.data.decode("utf-8")))  # type: ignore[attr-defined]
+        return _FakeResponse(_fake_success_body())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    task, contract = _mini_task_and_contract()
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://openrouter.ai/api/v1",
+        model="meta/muse-ember",
+        api_key_env="MEMROI_PAYLOAD_TEST_KEY",
+        guard=BudgetGuard(max_calls=2, budget_cap_usd=1.0),
+        reasoning_effort="low",
+        route="google-vertex/global",
+        allow_fallbacks=False,
+        input_rate=0.10,
+        output_rate=0.50,
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    decision = provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert decision["action"] == "finish"
+    payload = captured[0]
+    assert payload["provider"] == {
+        "only": ["google-vertex/global"],
+        "allow_fallbacks": False,
+    }
+    assert payload["reasoning_effort"] == "low"
+    assert "reasoning" not in payload
+    assert payload["response_format"]["type"] == "json_schema"
+    assert payload["max_tokens"] == 4096
+    record = provider.records[-1]
+    assert record["usage"]["reasoning_tokens"] == 30
+    assert record["usage"]["completion_tokens"] == 50
+    assert record["cost_usd"] == pytest.approx((100 * 0.10 + 50 * 0.50) / 1_000_000)
+    assert record["finish_reason"] == "stop"
+    assert "content_digest" in record and "content" not in record
+
+    captured.clear()
+    provider.base_url = "https://api.example.com/v1"
+    provider.act(messages, task_id="P1", step=2, output_contract=contract)
+    assert captured[0]["reasoning_effort"] == "low"
+    assert "reasoning" not in captured[0]
+
+
+def test_live_retries_once_without_reasoning_on_http_400(monkeypatch) -> None:
+    from harness.session_action_providers import OpenAICompatibleChatProvider
+
+    monkeypatch.setenv("MEMROI_RETRY_TEST_KEY", "dummy-key")
+    captured: list[dict] = []
+
+    def fake_urlopen(request: object, timeout: object = None) -> _FakeResponse:
+        captured.append(json.loads(request.data.decode("utf-8")))  # type: ignore[attr-defined]
+        if len(captured) == 1:
+            raise urllib.error.HTTPError(
+                "https://openrouter.ai/api/v1/chat/completions",
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"error":"reasoning is not supported for this route"}'),
+            )
+        return _FakeResponse(_fake_success_body())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    task, contract = _mini_task_and_contract()
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://openrouter.ai/api/v1",
+        model="meta/muse-ember",
+        api_key_env="MEMROI_RETRY_TEST_KEY",
+        guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
+        reasoning_effort="low",
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert len(captured) == 2
+    assert captured[0]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in captured[1]
+    assert "reasoning" not in captured[0] and "reasoning" not in captured[1]
+    assert provider.records[0]["status"] == "failed"
+    assert "reasoning" in provider.records[0]["error"]
+    assert provider.records[1]["status"] == "ok"
+    assert provider.records[1]["reasoning_retry"] == "dropped_after_400"
+    assert provider.guard.calls == 1
+
+
+def test_action_json_is_parsed_from_prose_thought_and_code_fence(monkeypatch) -> None:
+    from harness.session_action_providers import OpenAICompatibleChatProvider
+
+    monkeypatch.setenv("MEMROI_PARSE_TEST_KEY", "dummy-key")
+    task, contract = _mini_task_and_contract()
+    action = {"action": "finish", "parameters": [], "summary": "done"}
+    raw = json.dumps(action)
+    contents = [
+        "Recorded the diarizer; submitting now.\n\n" + raw,
+        "<thought>internal reasoning</thought>" + raw,
+        "```json\n" + raw + "\n```",
+    ]
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://openrouter.ai/api/v1",
+        model="meta/muse-ember",
+        api_key_env="MEMROI_PARSE_TEST_KEY",
+        guard=BudgetGuard(max_calls=3, budget_cap_usd=1.0),
+        reasoning_effort="low",
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    for content in contents:
+        monkeypatch.setattr(
+            "urllib.request.urlopen",
+            lambda request, timeout=None, body=content: _FakeResponse(
+                {"choices": [{"message": {"content": body}, "finish_reason": "stop"}]}
+            ),
+        )
+        assert (
+            provider.act(messages, task_id="P1", step=1, output_contract=contract)
+            == action
+        )
+    assert len(provider.records) == 3
+    assert all(row["status"] == "ok" for row in provider.records)
+
+
+def test_length_finish_reason_does_not_mask_invalid_action_json(monkeypatch) -> None:
+    from harness.session_action_providers import (
+        OpenAICompatibleChatProvider,
+        ProviderError,
+    )
+
+    monkeypatch.setenv("MEMROI_LENGTH_TEST_KEY", "dummy-key")
+    task, contract = _mini_task_and_contract()
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda request, timeout=None: _FakeResponse(
+            {
+                "choices": [
+                    {
+                        "message": {"content": '{"action": "finish", "parameters": ['},
+                        "finish_reason": "length",
+                    }
+                ]
+            }
+        ),
+    )
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://openrouter.ai/api/v1",
+        model="meta/muse-ember",
+        api_key_env="MEMROI_LENGTH_TEST_KEY",
+        guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
+        reasoning_effort="low",
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    with pytest.raises(ProviderError, match="unparsable"):
+        provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    record = provider.records[-1]
+    assert record["status"] == "failed"
+    assert record["finish_reason"] == "length"
+    assert "content_digest" in record and "content" not in record
+
+
+def test_transient_http_error_retries_then_succeeds(monkeypatch) -> None:
+    from harness.session_action_providers import OpenAICompatibleChatProvider
+
+    monkeypatch.setenv("MEMROI_TRANSIENT_TEST_KEY", "dummy-key")
+    task, contract = _mini_task_and_contract()
+    calls: list[dict] = []
+
+    def fake_urlopen(request: object, timeout: object = None) -> _FakeResponse:
+        calls.append(json.loads(request.data.decode("utf-8")))  # type: ignore[attr-defined]
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(
+                "https://openrouter.ai/api/v1/chat/completions",
+                429,
+                "Too Many Requests",
+                {"Retry-After": "0"},
+                io.BytesIO(b'{"error":"rate-limited"}'),
+            )
+        return _FakeResponse(_fake_success_body())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    sleeps: list[float] = []
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://openrouter.ai/api/v1",
+        model="meta/muse-ember",
+        api_key_env="MEMROI_TRANSIENT_TEST_KEY",
+        guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
+        reasoning_effort="low",
+        sleep_fn=sleeps.append,
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    decision = provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert decision["action"] == "finish"
+    assert len(calls) == 2
+    assert sleeps == [0.0]
+    assert [row["status"] for row in provider.records] == ["failed", "ok"]
+    assert "429" in provider.records[0]["error"]
+    assert provider.records[1]["finish_reason"] == "stop"
+    assert provider.guard.calls == 1
+
+
+def test_transient_http_error_stops_after_two_retries(monkeypatch) -> None:
+    from harness.session_action_providers import (
+        OpenAICompatibleChatProvider,
+        ProviderError,
+    )
+
+    monkeypatch.setenv("MEMROI_TRANSIENT_TEST_KEY", "dummy-key")
+    task, contract = _mini_task_and_contract()
+    calls: list[dict] = []
+
+    def fake_urlopen(request: object, timeout: object = None) -> _FakeResponse:
+        calls.append(json.loads(request.data.decode("utf-8")))  # type: ignore[attr-defined]
+        raise urllib.error.HTTPError(
+            "https://openrouter.ai/api/v1/chat/completions",
+            503,
+            "Service Unavailable",
+            {"Retry-After": "0"},
+            io.BytesIO(b'{"error":"unavailable"}'),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    sleeps: list[float] = []
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://openrouter.ai/api/v1",
+        model="meta/muse-ember",
+        api_key_env="MEMROI_TRANSIENT_TEST_KEY",
+        guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
+        reasoning_effort="low",
+        sleep_fn=sleeps.append,
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    with pytest.raises(ProviderError, match="provider HTTP 503"):
+        provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert len(calls) == 3
+    assert sleeps == [0.0, 0.0]
+    assert len(provider.records) == 3
+    assert all(row["status"] == "failed" for row in provider.records)
+    assert provider.guard.calls == 0
+
+
+def test_preset_config_provides_live_constants_and_derived_max_calls(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = runner.load_config(
+        ROOT / "examples/session-baselines/mini-live-no-memory.json"
+    )
+    assert config["preset"] == "presets/calibration.json"
+    assert config["provider"] == "openai_compatible"
+    assert config["model"] == "meta/muse-ember"
+    assert config["base_url"] == "https://openrouter.ai/api/v1"
+    assert config["route"] == "google-vertex/global"
+    assert config["allow_fallbacks"] is False
+    assert config["reasoning_effort"] == "low"
+    assert config["temperature"] == 0.0
+    assert config["timeout_s"] == 120.0
+    assert config["max_output_tokens"] == 4096
+    assert config["max_actions"] == 12
+    assert config["context_budget_tokens"] == 1_000_000
+    assert config["memory_injection_budget_tokens"] == 4096
+    assert config["top_k"] == 8
+    assert config["input_rate_usd_per_million"] == pytest.approx(0.10)
+    assert config["output_rate_usd_per_million"] == pytest.approx(0.50)
+    assert config["sessions"].endswith("examples/mini-15-rounds/sessions.json")
+    assert config["arms"] == ["no_memory"]
+    assert config["max_calls"] is None
+    real = runner.load_config(
+        ROOT / "examples/session-baselines/real-live-no-memory.json"
+    )
+    assert real["sessions"].endswith("data/memory-lifecycle-2026-11-22/sessions.json")
+    assert real["preset"] == "presets/all.json"
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-env-key")
+    monkeypatch.setattr(
+        runner,
+        "create_chat_provider",
+        lambda cfg, **kwargs: RecordingMockProvider(
+            guard=kwargs["guard"], max_actions=int(cfg["max_actions"])
+        ),
+    )
+    config["out_dir"] = str(tmp_path)
+    summary = runner.run(config)
+    bundle = read_bundle(tmp_path, config["name"], "no_memory")
+    assert bundle["metrics"]["budget_guard"]["max_calls"] == 36
+    assert summary["provider"] == "openai_compatible"
+
+
+def test_config_overlay_overrides_preset_values(tmp_path: Path) -> None:
+    preset_only = runner.load_config(
+        ROOT / "examples/session-baselines/mini-live-no-memory.json"
+    )
+    assert preset_only["reasoning_effort"] == "low"
+    overlay = {
+        "schema_version": 1,
+        "name": "override-test",
+        "preset": "presets/calibration.json",
+        "out_dir": str(tmp_path),
+        "mode": "live",
+        "arms": ["no_memory"],
+        "allow_live": True,
+        "model": "other-model",
+        "reasoning_effort": "minimal",
+    }
+    path = tmp_path / "overlay.json"
+    path.write_text(json.dumps(overlay), encoding="utf-8")
+    merged = runner.load_config(path)
+    assert merged["model"] == "other-model"
+    assert merged["reasoning_effort"] == "minimal"
+    assert merged["route"] == "google-vertex/global"
+    assert merged["top_k"] == 8
+
+
+def test_token_file_fallback_never_leaks_into_artifacts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    token_value = "dummy-token-from-file-for-test"
+    token_file = tmp_path / "token.txt"
+    token_file.write_text(token_value + "\n", encoding="utf-8")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    config = runner.load_config(
+        ROOT / "examples/session-baselines/mini-live-no-memory.json"
+    )
+    config["openrouter_token_file"] = str(token_file)
+    config["out_dir"] = str(tmp_path / "runs")
+    monkeypatch.setattr(
+        runner,
+        "create_chat_provider",
+        lambda cfg, **kwargs: RecordingMockProvider(
+            guard=kwargs["guard"], max_actions=int(cfg["max_actions"])
+        ),
+    )
+    summary = runner.run(config)
+    assert os.environ.get("OPENROUTER_API_KEY") == token_value
+    bundle_dir = tmp_path / "runs" / config["name"] / "no_memory"
+    for path in [bundle_dir / name for name in BUNDLE_FILES]:
+        assert token_value not in path.read_text(encoding="utf-8")
+    assert token_value not in json.dumps(summary)
+    assert token_value not in json.dumps(config)
+
+
+def test_provider_error_is_isolated_to_one_probe(tmp_path: Path, monkeypatch) -> None:
+    from harness.session_action_providers import ProviderError
+
+    original = runner.run_action_probe
+
+    def flaky(**kwargs: object) -> dict:
+        if kwargs["task"].get("id") == "P2":
+            raise ProviderError("simulated provider failure")
+        return original(**kwargs)  # type: ignore[arg-type,return-value]
+
+    monkeypatch.setattr(runner, "run_action_probe", flaky)
+    config = config_for(tmp_path, arms=["no_memory"])
+    summary = runner.run(config)
+    bundle = read_bundle(tmp_path, config["name"], "no_memory")
+    assert summary["arms"][0]["verification"]["ok"] is True
+    assert len(bundle["probes"]) == 3
+    by_id = {row["probe_id"]: row for row in bundle["probes"]}
+    assert by_id["P2"]["status"] == "provider_error"
+    assert by_id["P2"]["evaluation"]["success"] is False
+    assert "simulated provider failure" in by_id["P2"]["error"]
+    assert by_id["P1"]["status"] == "completed"
+    assert by_id["P3"]["status"] == "completed"
+    assert bundle["metrics"]["probes_total"] == 3
+    assert bundle["metrics"]["context_overflow_count"] == 0
+    assert summary["arms"][0]["probes_total"] == 3
+
+
+def test_two_offline_runs_are_byte_identical(tmp_path: Path) -> None:
+    first, second = tmp_path / "one", tmp_path / "two"
+    runner.run(config_for(first))
+    runner.run(config_for(second))
+    for arm in runner.VALID_ARMS:
+        left = first / "mini-session-actions" / arm
+        right = second / "mini-session-actions" / arm
+        for name in BUNDLE_FILES:
+            assert (left / name).read_bytes() == (right / name).read_bytes()
+
+
+def test_frozen_data_hashes_match_plan() -> None:
+    for relative, expected in FROZEN_HASHES.items():
+        actual = hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
+        assert actual == expected, relative
+
+
+def test_wire_has_no_task_metadata_in_any_arm(tmp_path: Path) -> None:
+    config = config_for(tmp_path)
+    runner.run(config)
+    metadata = (
+        "expected",
+        "forbidden",
+        "assertion_rubric",
+        "source_key",
+        "is_error",
+        "synthetic",
+        "rubric_ref",
+        "rationale",
+    )
+    for arm in runner.VALID_ARMS:
+        bundle = read_bundle(tmp_path, config["name"], arm)
+        for trace in bundle["probes"]:
+            for message in trace["conversation"]:
+                content = message["content"]
+                for token in metadata:
+                    assert token not in content, (arm, token)
+                if arm != "raw_history" or "memory_injection" not in content:
+                    assert "exit_code" not in content
+                    assert "evidence_kind" not in content

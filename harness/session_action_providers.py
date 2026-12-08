@@ -1,0 +1,569 @@
+"""Chat providers for the action-task baseline contour.
+
+Offline runs use a deterministic recorder that writes the exact wire messages
+and returns valid v3 action objects. Live calls are gated by explicit flags,
+a key resolved from the environment, and a budget check performed *before*
+every request. No provider is constructed for network access in offline mode.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Protocol, runtime_checkable
+
+from .providers.openai_compatible import (
+    _retry_after_seconds,
+    parse_json_object_response,
+)
+from .session_action_baselines import (
+    AGENT_PROTOCOL_VERSION,
+    DEFAULT_MAX_ACTIONS,
+    SessionActionError,
+    compact_json,
+    digest_text,
+)
+
+_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+_MAX_TRANSIENT_RETRIES = 2
+
+_LENGTH_MARKERS = (
+    "context_length_exceeded",
+    "maximum context length",
+    "context length",
+    "too many tokens",
+    "token limit",
+    "input is too long",
+    "string too long",
+    "maximum prompt length",
+    "request entity too large",
+)
+
+
+class ProviderError(RuntimeError):
+    """A provider call failed before producing a usable action."""
+
+
+class ProviderContextLengthError(ProviderError):
+    """The provider rejected the payload for length, not for content."""
+
+
+class BudgetExceeded(SessionActionError):
+    """The configured call or dollar budget was exhausted."""
+
+
+def is_context_length_error(exc: BaseException) -> bool:
+    if isinstance(exc, ProviderContextLengthError):
+        return True
+    text = str(exc).casefold()
+    code = str(getattr(exc, "code", "") or "").casefold()
+    kind = str(getattr(exc, "error_type", "") or "").casefold()
+    return any(
+        marker in text or marker in code or marker in kind for marker in _LENGTH_MARKERS
+    )
+
+
+class BudgetGuard:
+    """Pre-call budget enforcement shared by offline and live providers."""
+
+    def __init__(self, *, max_calls: int, budget_cap_usd: float) -> None:
+        if max_calls <= 0:
+            raise SessionActionError("max_calls must be positive")
+        if budget_cap_usd < 0:
+            raise SessionActionError("budget_cap_usd must not be negative")
+        self.max_calls = int(max_calls)
+        self.cap_usd = float(budget_cap_usd)
+        self.calls = 0
+        self.spent_usd = 0.0
+
+    def check(self) -> None:
+        if self.calls >= self.max_calls:
+            raise BudgetExceeded(
+                f"call budget exhausted ({self.calls}/{self.max_calls})"
+            )
+        if self.cap_usd > 0 and self.spent_usd >= self.cap_usd:
+            raise BudgetExceeded(
+                f"dollar budget exhausted (${self.spent_usd:.6f} >= ${self.cap_usd:.6f})"
+            )
+
+    def record(self, cost_usd: float = 0.0) -> None:
+        self.calls += 1
+        self.spent_usd += max(0.0, float(cost_usd))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "max_calls": self.max_calls,
+            "budget_cap_usd": self.cap_usd,
+            "calls": self.calls,
+            "spent_usd": self.spent_usd,
+        }
+
+
+@runtime_checkable
+class ChatProvider(Protocol):
+    records: list[dict[str, Any]]
+
+    def act(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task_id: str,
+        step: int,
+        output_contract: dict[str, Any],
+    ) -> dict[str, Any]: ...
+
+
+def _catalog_from_messages(
+    messages: list[dict[str, str]],
+) -> tuple[list[str], list[str], str]:
+    catalog: list[dict[str, Any]] = []
+    memory = ""
+    payload: dict[str, Any] = {}
+    for message in messages:
+        if message.get("role") != "user":
+            continue
+        try:
+            parsed = json.loads(message.get("content") or "")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if "available_actions" in parsed:
+            catalog = list(parsed.get("available_actions") or [])
+            payload = parsed
+            for item in parsed.get("action_history") or []:
+                if isinstance(item, dict) and item.get("type") == "memory_injection":
+                    memory = str(item.get("content") or "")
+    names = [
+        str(entry.get("action") or "") for entry in catalog if isinstance(entry, dict)
+    ]
+    fields: list[str] = []
+    for entry in catalog:
+        if isinstance(entry, dict) and entry.get("action") == "finish":
+            fields = [
+                str(item.get("name") or "")
+                for item in entry.get("parameters") or []
+                if isinstance(item, dict) and item.get("name")
+            ]
+    return names, fields, memory
+
+
+def _extract_value(field: str, memory: str) -> str:
+    """Read a literal from memory text; never consult hidden gold."""
+
+    aliases = [field.replace("_", " "), field.split("_")[0]]
+    best = ""
+    for alias in aliases:
+        if not alias:
+            continue
+        pattern = re.compile(
+            r"\b" + re.escape(alias) + r"\b[^\w]{0,12}([\w][\w.+-]*)", re.IGNORECASE
+        )
+        for match in pattern.finditer(memory):
+            best = match.group(1).strip(".,:;!?")
+    return best or "unknown"
+
+
+class RecordingMockProvider:
+    """Deterministic offline provider recording the exact wire payload."""
+
+    name = "recording_mock"
+
+    def __init__(
+        self,
+        *,
+        reject_probe_ids: set[str] | None = None,
+        guard: BudgetGuard | None = None,
+        max_actions: int = DEFAULT_MAX_ACTIONS,
+    ) -> None:
+        self.reject_probe_ids = set(reject_probe_ids or ())
+        self.guard = guard
+        self.max_actions = max_actions
+        self.records: list[dict[str, Any]] = []
+        self._issued: dict[str, dict[str, str]] = {}
+
+    def act(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task_id: str,
+        step: int,
+        output_contract: dict[str, Any],
+    ) -> dict[str, Any]:
+        if task_id in self.reject_probe_ids:
+            raise ProviderContextLengthError(
+                "context_length_exceeded: simulated length rejection for this probe"
+            )
+        if self.guard is not None:
+            self.guard.check()
+        names, fields, memory = _catalog_from_messages(messages)
+        issued = self._issued.setdefault(task_id, {})
+        remaining = self.max_actions
+        for message in reversed(messages):
+            if message.get("role") != "user":
+                continue
+            try:
+                parsed = json.loads(message.get("content") or "")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict) and isinstance(
+                parsed.get("remaining_actions"), int
+            ):
+                remaining = int(parsed["remaining_actions"])
+                break
+        pending = [name for name in fields if name not in issued]
+        if pending and remaining > 1:
+            field = pending[0]
+            value = _extract_value(field, memory)
+            action_name = f"record_{field}"
+            if action_name not in names:
+                action_name = next(
+                    (name for name in names if name.startswith("record_")), ""
+                )
+            if action_name:
+                action = {
+                    "action": action_name,
+                    "parameters": [{"name": "value", "value": value}],
+                    "summary": f"Record {field}",
+                }
+                if action_name.startswith("record_"):
+                    recorded_field = action_name[len("record_") :] or field
+                    issued[recorded_field] = value
+            else:
+                action = self._finish(fields, issued)
+        else:
+            action = self._finish(fields, issued)
+        self.records.append(
+            {
+                "task_id": task_id,
+                "step": step,
+                "status": "ok",
+                "messages": [dict(message) for message in messages],
+                "response_format": {"type": "json_schema"},
+                "mode": "strict_json_schema",
+                "output_contract_digest": output_contract.get("schema_digest"),
+                "agent_protocol_version": AGENT_PROTOCOL_VERSION,
+                "cost_usd": 0.0,
+                "provider": self.name,
+                "action": action.get("action"),
+            }
+        )
+        if self.guard is not None:
+            self.guard.record(0.0)
+        return action
+
+    @staticmethod
+    def _finish(fields: list[str], issued: dict[str, str]) -> dict[str, Any]:
+        return {
+            "action": "finish",
+            "parameters": [
+                {"name": name, "value": issued.get(name) or "unknown"}
+                for name in fields
+            ],
+            "summary": "Submit recorded fields and finish",
+        }
+
+
+class OpenAICompatibleChatProvider:
+    """Strict-JSON-schema Chat Completions client with pre-call budget checks."""
+
+    name = "openai_compatible"
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key_env: str,
+        guard: BudgetGuard,
+        timeout_s: float = 120.0,
+        temperature: float = 0.0,
+        max_output_tokens: int = 4096,
+        input_rate: float = 0.0,
+        output_rate: float = 0.0,
+        reasoning_effort: str | None = None,
+        route: str | None = None,
+        allow_fallbacks: bool = False,
+        sleep_fn: Any = time.sleep,
+    ) -> None:
+        if not model:
+            raise SessionActionError("live mode requires a model")
+        if not api_key_env:
+            raise SessionActionError("live mode requires api_key_env")
+        api_key = os.environ.get(api_key_env)
+        if not api_key:
+            raise SessionActionError(f"environment variable {api_key_env} is not set")
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self._api_key = api_key
+        self.guard = guard
+        self.timeout_s = float(timeout_s)
+        self.temperature = float(temperature)
+        self.max_output_tokens = int(max_output_tokens)
+        self.input_rate = float(input_rate)
+        self.output_rate = float(output_rate)
+        self.reasoning_effort = str(reasoning_effort) if reasoning_effort else None
+        self.route = str(route) if route else None
+        self.allow_fallbacks = bool(allow_fallbacks)
+        self.sleep_fn = sleep_fn
+        self.records: list[dict[str, Any]] = []
+
+    def _payload(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        with_reasoning: bool,
+        schema: dict[str, Any],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [dict(message) for message in messages],
+            "temperature": self.temperature,
+            "max_tokens": self.max_output_tokens,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "session_action",
+                    "strict": True,
+                    "schema": schema,
+                },
+            },
+        }
+        if self.route:
+            payload["provider"] = {
+                "only": [self.route],
+                "allow_fallbacks": self.allow_fallbacks,
+            }
+        if with_reasoning and self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+        return payload
+
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=compact_json(payload).encode("utf-8"),
+            headers={
+                "Authorization": "Bearer " + self._api_key,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ProviderError("provider response is not a JSON object")
+        return body
+
+    def _base_record(
+        self,
+        messages: list[dict[str, str]],
+        task_id: str,
+        step: int,
+        output_contract: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "task_id": task_id,
+            "step": step,
+            "status": "ok",
+            "messages": [dict(message) for message in messages],
+            "response_format": {"type": "json_schema"},
+            "mode": "strict_json_schema",
+            "output_contract_digest": output_contract.get("schema_digest"),
+            "agent_protocol_version": AGENT_PROTOCOL_VERSION,
+            "provider": self.name,
+            "cost_usd": 0.0,
+        }
+
+    @staticmethod
+    def _note_content(record: dict[str, Any], body: dict[str, Any]) -> None:
+        choices = body.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        if not isinstance(choice, dict):
+            return
+        if "finish_reason" in choice:
+            record["finish_reason"] = choice["finish_reason"]
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if content is not None:
+            record["content_digest"] = digest_text(str(content))
+
+    def _fail(
+        self,
+        record: dict[str, Any],
+        message: str,
+        *,
+        body: dict[str, Any] | None = None,
+    ) -> None:
+        record["status"] = "failed"
+        record["error"] = message[:500]
+        if body is not None:
+            self._note_content(record, body)
+        self.records.append(record)
+
+    def act(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task_id: str,
+        step: int,
+        output_contract: dict[str, Any],
+    ) -> dict[str, Any]:
+        self.guard.check()
+        record = self._base_record(messages, task_id, step, output_contract)
+        reasoning_retry = False
+        transient_retries = 0
+        while True:
+            payload = self._payload(
+                messages,
+                with_reasoning=not reasoning_retry,
+                schema=output_contract["json_schema"],
+            )
+            try:
+                body = self._post(payload)
+                break
+            except urllib.error.HTTPError as exc:
+                details = exc.read().decode("utf-8", errors="replace")
+                if is_context_length_error(details) or is_context_length_error(exc):
+                    self._fail(record, f"HTTP {exc.code}: {details}")
+                    raise ProviderContextLengthError(details) from exc
+                message = f"HTTP {exc.code}: {details}"
+                if (
+                    exc.code == 400
+                    and self.reasoning_effort
+                    and "reasoning" in details.casefold()
+                    and not reasoning_retry
+                ):
+                    self._fail(record, message)
+                    reasoning_retry = True
+                    record = self._base_record(messages, task_id, step, output_contract)
+                    continue
+                if (
+                    exc.code in _TRANSIENT_HTTP_CODES
+                    and transient_retries < _MAX_TRANSIENT_RETRIES
+                ):
+                    self._fail(record, message)
+                    self.sleep_fn(_retry_after_seconds(exc.headers, transient_retries))
+                    transient_retries += 1
+                    record = self._base_record(messages, task_id, step, output_contract)
+                    continue
+                self._fail(record, message)
+                raise ProviderError(
+                    f"provider HTTP {exc.code}: {details[:400]}"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                self._fail(record, f"provider call failed: {exc}")
+                if is_context_length_error(exc):
+                    raise ProviderContextLengthError(str(exc)) from exc
+                raise ProviderError(f"provider call failed: {exc}") from exc
+
+        try:
+            choice = body["choices"][0]
+            content = choice["message"]["content"]
+            decision = parse_json_object_response(content)
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            self._fail(
+                record, "provider returned an unparsable action object", body=body
+            )
+            raise ProviderError(
+                "provider returned an unparsable action object"
+            ) from exc
+        if not isinstance(decision, dict):
+            self._fail(record, "provider action must be a JSON object", body=body)
+            raise ProviderError("provider action must be a JSON object")
+        if "decision" in decision or "arguments" in decision:
+            self._fail(record, "v4 decision/arguments is not enabled", body=body)
+            raise ProviderError("v4 decision/arguments is not enabled for this contour")
+        if not isinstance(decision.get("action"), str) or not isinstance(
+            decision.get("parameters"), list
+        ):
+            self._fail(
+                record, "provider action must use the v3 action envelope", body=body
+            )
+            raise ProviderError("provider action must use the v3 action envelope")
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        prompt_tokens = float(usage.get("prompt_tokens") or 0)
+        completion_tokens = float(usage.get("completion_tokens") or 0)
+        details = usage.get("completion_tokens_details")
+        reasoning_tokens = 0
+        if isinstance(details, dict):
+            reasoning_tokens = int(details.get("reasoning_tokens") or 0)
+        cost = (
+            prompt_tokens * self.input_rate + completion_tokens * self.output_rate
+        ) / 1_000_000
+        self.guard.record(cost)
+        self._note_content(record, body)
+        record["usage"] = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "reasoning_tokens": reasoning_tokens,
+        }
+        record["cost_usd"] = cost
+        record["action"] = decision["action"]
+        if reasoning_retry:
+            record["reasoning_retry"] = "dropped_after_400"
+        self.records.append(record)
+        return decision
+
+    def close(self) -> None:
+        return None
+
+
+def build_budget_guard(config: dict[str, Any]) -> BudgetGuard:
+    return BudgetGuard(
+        max_calls=int(config.get("max_calls") or 0),
+        budget_cap_usd=float(config.get("budget_cap_usd") or 0.0),
+    )
+
+
+def create_chat_provider(
+    config: dict[str, Any],
+    *,
+    guard: BudgetGuard,
+    mock_reject_probe_ids: set[str] | None = None,
+) -> ChatProvider:
+    mode = str(config.get("mode") or "offline")
+    provider_name = str(config.get("provider") or "recording_mock")
+    if mode == "offline":
+        if provider_name != "recording_mock":
+            raise SessionActionError("offline mode supports only recording_mock")
+        return RecordingMockProvider(
+            reject_probe_ids=mock_reject_probe_ids,
+            guard=guard,
+            max_actions=int(config.get("max_actions") or DEFAULT_MAX_ACTIONS),
+        )
+    if mode != "live":
+        raise SessionActionError(f"unknown run mode: {mode}")
+    if provider_name != "openai_compatible":
+        raise SessionActionError("live mode requires provider openai_compatible")
+    if config.get("allow_live") is not True:
+        raise SessionActionError("live mode requires allow_live: true")
+    if not config.get("model"):
+        raise SessionActionError("live mode requires a model")
+    if float(config.get("budget_cap_usd") or 0.0) <= 0:
+        raise SessionActionError("live mode requires budget_cap_usd > 0")
+    if int(config.get("max_calls") or 0) <= 0:
+        raise SessionActionError("live mode requires max_calls > 0")
+    if not config.get("api_key_env"):
+        raise SessionActionError(
+            "live mode requires api_key_env (environment variable name)"
+        )
+    if not config.get("reasoning_effort"):
+        raise SessionActionError("live mode requires an explicit reasoning_effort")
+    return OpenAICompatibleChatProvider(
+        base_url=str(config.get("base_url") or "https://openrouter.ai/api/v1"),
+        model=str(config["model"]),
+        api_key_env=str(config["api_key_env"]),
+        guard=guard,
+        timeout_s=float(config.get("timeout_s") or 120.0),
+        temperature=float(config.get("temperature") or 0.0),
+        max_output_tokens=int(config.get("max_output_tokens") or 4096),
+        input_rate=float(config.get("input_rate_usd_per_million") or 0.0),
+        output_rate=float(config.get("output_rate_usd_per_million") or 0.0),
+        reasoning_effort=str(config["reasoning_effort"]),
+        route=config.get("route"),
+        allow_fallbacks=bool(config.get("allow_fallbacks", False)),
+    )

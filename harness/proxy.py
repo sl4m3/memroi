@@ -9,6 +9,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -37,6 +38,8 @@ class UpstreamConfig:
     model_aliases: tuple[str, ...] = ()
     provider_route: str | None = None
     reasoning_effort: str | None = None
+    temperature: float | None = None
+    service_tier: str | None = None
     timeout_s: float = 120.0
 
 
@@ -110,6 +113,20 @@ def _extract_call_usage(
     )
 
 
+def _clamp_bedrock_json_schema(node: Any, max_limit: int = 10000) -> None:
+    """Clamp JSON Schema ``maxLength``/``maxItems``/``maxProperties`` to Bedrock's 10,000 cap."""
+    if isinstance(node, dict):
+        for key in ("maxLength", "maxItems", "maxProperties"):
+            val = node.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > max_limit:
+                node[key] = max_limit
+        for child in node.values():
+            _clamp_bedrock_json_schema(child, max_limit=max_limit)
+    elif isinstance(node, list):
+        for item in node:
+            _clamp_bedrock_json_schema(item, max_limit=max_limit)
+
+
 def _apply_identity_firewall(
     body: dict[str, Any], upstream: UpstreamConfig, *, is_embedding: bool
 ) -> str | None:
@@ -153,10 +170,26 @@ def _apply_identity_firewall(
         and "reasoning" not in body
         and "reasoning_effort" not in body
     ):
-        body["reasoning"] = {
-            "effort": upstream.reasoning_effort,
-            "exclude": True,
-        }
+        if "openrouter.ai" in upstream.base_url.lower():
+            body["reasoning"] = {
+                "effort": upstream.reasoning_effort,
+                "exclude": True,
+            }
+        else:
+            body["reasoning_effort"] = upstream.reasoning_effort
+
+    if not is_embedding and upstream.temperature is not None:
+        body["temperature"] = upstream.temperature
+
+    if not is_embedding and upstream.service_tier is not None:
+        body["service_tier"] = upstream.service_tier
+
+    if not is_embedding and "bedrock-runtime" in upstream.base_url.lower():
+        rf = body.get("response_format")
+        if isinstance(rf, dict):
+            js = rf.get("json_schema")
+            if isinstance(js, dict) and isinstance(js.get("schema"), dict):
+                _clamp_bedrock_json_schema(js["schema"])
 
     return None
 
@@ -189,6 +222,8 @@ class ServiceMeteringProxy:
         self._pending_calls = 0
         self._total_calls = 0
         self._call_events: list[dict[str, Any]] = []
+        self._cached_health_ready: dict[str, Any] | None = None
+        self._local_embed_sem = threading.Semaphore(2)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -277,6 +312,10 @@ class ServiceMeteringProxy:
 
     def _embedding_health_ready_payload(self) -> dict[str, Any]:
         """Return upstream `/health/ready` metadata or a deterministic fallback."""
+        with self._lock:
+            if self._cached_health_ready is not None:
+                return dict(self._cached_health_ready)
+
         upstream = self.embedding_upstream
         if upstream is None:
             return {"status": "ready"}
@@ -289,17 +328,22 @@ class ServiceMeteringProxy:
             headers={"Accept": "application/json"},
             method="GET",
         )
+        result: dict[str, Any] | None = None
         try:
             with urllib.request.urlopen(req, timeout=min(upstream.timeout_s, 5.0)) as resp:
                 if resp.status == 200:
                     payload = json.loads(resp.read().decode("utf-8"))
-                    if (
-                        isinstance(payload, dict)
-                        and str(payload.get("embedding_fingerprint") or "").strip()
-                    ):
-                        return payload
+                    if isinstance(payload, dict):
+                        fp = str(payload.get("embedding_fingerprint") or "").strip()
+                        if fp and fp != "unknown":
+                            result = dict(payload)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
             pass
+
+        if result is not None:
+            with self._lock:
+                self._cached_health_ready = dict(result)
+            return result
 
         identity = (
             f"{upstream.base_url.rstrip('/')}|{upstream.model}|{upstream.dimensions}"
@@ -324,18 +368,24 @@ class ServiceMeteringProxy:
 
             def _send_json(self, status: int, payload: Any) -> None:
                 encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def _send_raw(self, status: int, content_type: str, body: bytes) -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_GET(self) -> None:
                 path = urlsplit(self.path).path.rstrip("/") or "/"
@@ -352,6 +402,7 @@ class ServiceMeteringProxy:
 
             def do_POST(self) -> None:
                 path = urlsplit(self.path).path.rstrip("/")
+                is_decision = False
                 if path.endswith("/embeddings"):
                     is_embedding = True
                     upstream = owner.embedding_upstream or owner.chat_upstream
@@ -362,6 +413,12 @@ class ServiceMeteringProxy:
                     upstream = owner.chat_upstream
                     suffix = "/chat/completions"
                     operation = f"{owner.operation_prefix}_generation"
+                elif path.endswith("/decisions"):
+                    is_embedding = False
+                    is_decision = True
+                    upstream = owner.chat_upstream
+                    suffix = "/alpha/decisions"
+                    operation = f"{owner.operation_prefix}_decision"
                 else:
                     self._send_json(404, {"error": "not_found"})
                     return
@@ -377,14 +434,20 @@ class ServiceMeteringProxy:
                     self._send_json(400, {"error": "request_must_be_object"})
                     return
 
-                rejection = _apply_identity_firewall(
-                    body, upstream, is_embedding=is_embedding
-                )
-                if rejection is not None:
-                    self._send_json(400, {"error": rejection})
-                    return
+                if not is_decision:
+                    rejection = _apply_identity_firewall(
+                        body, upstream, is_embedding=is_embedding
+                    )
+                    if rejection is not None:
+                        self._send_json(400, {"error": rejection})
+                        return
 
-                target_url = f"{upstream.base_url.rstrip('/')}{suffix}"
+                base_root = (
+                    upstream.base_url.rstrip("/").removesuffix("/v1")
+                    if is_decision
+                    else upstream.base_url.rstrip("/")
+                )
+                target_url = f"{base_root}{suffix}"
                 headers = {"Content-Type": "application/json"}
                 if upstream.api_key:
                     headers["Authorization"] = f"Bearer {upstream.api_key}"
@@ -395,6 +458,10 @@ class ServiceMeteringProxy:
                 transient_codes = {429, 502, 503, 504, 529}
                 max_proxy_retries = 5
                 net_exc: Exception | None = None
+                use_local_sem = is_embedding and upstream.base_url.startswith(
+                    ("http://127.0.0.1", "http://localhost")
+                )
+                sem = owner._local_embed_sem if use_local_sem else nullcontext()
                 for attempt in range(max_proxy_retries + 1):
                     req = urllib.request.Request(
                         target_url,
@@ -404,12 +471,13 @@ class ServiceMeteringProxy:
                     )
                     net_exc = None
                     try:
-                        with urllib.request.urlopen(req, timeout=upstream.timeout_s) as resp:
-                            status_code = resp.status
-                            content_type = resp.headers.get(
-                                "Content-Type", "application/json"
-                            )
-                            resp_bytes = resp.read()
+                        with sem:
+                            with urllib.request.urlopen(req, timeout=upstream.timeout_s) as resp:
+                                status_code = resp.status
+                                content_type = resp.headers.get(
+                                    "Content-Type", "application/json"
+                                )
+                                resp_bytes = resp.read()
                         break
                     except urllib.error.HTTPError as exc:
                         status_code = exc.code
@@ -434,12 +502,17 @@ class ServiceMeteringProxy:
                             time.sleep(min(30.0, 1.0 * (2**attempt)))
                             continue
                         break
+                recorded_model = (
+                    (body.get("model") or upstream.model)
+                    if is_decision
+                    else (upstream.model or body.get("model"))
+                )
                 if net_exc is not None:
                     latency_ms = (time.monotonic() - started) * 1000.0
                     owner._record_call(
                         operation=operation,
                         status_code=502,
-                        model=upstream.model or body.get("model"),
+                        model=recorded_model,
                         call_usage=Usage(failed_calls=1),
                         latency_ms=latency_ms,
                         is_embedding=is_embedding,
@@ -457,7 +530,7 @@ class ServiceMeteringProxy:
                 owner._record_call(
                     operation=operation,
                     status_code=status_code,
-                    model=upstream.model or body.get("model"),
+                    model=recorded_model,
                     call_usage=call_usage,
                     latency_ms=latency_ms,
                     is_embedding=is_embedding,

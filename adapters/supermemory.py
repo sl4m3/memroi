@@ -213,18 +213,6 @@ class SupermemoryAdapter:
             self._store.setdefault(self._namespace, []).extend(contents)
             self._written = True
             return
-        if self.api_mode == "v5":
-            path = f"/ns/{self._namespace}/document"
-            for content in contents:
-                # dreaming=instant makes the following read see the document.
-                self._request(
-                    "POST",
-                    path,
-                    {"content": content, "id": uuid.uuid4().hex, "dreaming": "instant"},
-                )
-                self._written = True
-            return
-
         doc_content = (
             contents[0]
             if len(events) == 1
@@ -233,6 +221,17 @@ class SupermemoryAdapter:
                 for event, content in zip(events, contents)
             )
         )
+        if self.api_mode == "v5":
+            path = f"/ns/{self._namespace}/document"
+            # dreaming=instant makes the following read see the document.
+            self._request(
+                "POST",
+                path,
+                {"content": doc_content, "id": uuid.uuid4().hex, "dreaming": "instant"},
+            )
+            self._written = True
+            return
+
         resp = self._request(
             "POST",
             "/v3/documents",

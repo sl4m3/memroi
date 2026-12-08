@@ -52,17 +52,21 @@ class _Capture(BaseHTTPRequestHandler):
     def do_POST(self):
         self._capture("POST")
         if self.path.endswith("/memories"):
+            payload = _Capture.received[-1]["payload"]
+            is_async = bool(payload.get("async"))
             body = {
                 "success": True,
                 "bank_id": "bank",
-                "items_count": len(_Capture.received[-1]["payload"]["items"]),
-                "async": False,
+                "items_count": len(payload["items"]),
+                "async": is_async,
                 "usage": {
                     "input_tokens": 12,
                     "output_tokens": 4,
                     "total_tokens": 16,
                 },
             }
+            if is_async:
+                body["operation_id"] = "op-1"
         elif self.path.endswith("/recall"):
             body = {"results": [{"id": "1", "text": "found memory", "type": "world"}]}
         else:
@@ -75,7 +79,19 @@ class _Capture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._capture("GET")
-        self._reply({"status": "ok"} if self.path == "/health" else {})
+        if self.path == "/health":
+            self._reply({"status": "ok"})
+        elif self.path.endswith("/operations/op-1"):
+            polls = sum(
+                1 for entry in type(self).received if entry["path"].endswith("/operations/op-1")
+            )
+            self._reply(
+                {"operation_id": "op-1", "status": "processing" if polls == 1 else "completed"}
+            )
+        elif "/operations?" in self.path or self.path.endswith("/operations"):
+            self._reply({"operations": [{"id": "op-1", "status": "completed"}]})
+        else:
+            self._reply({})
 
     def log_message(self, *args):
         return None
@@ -122,10 +138,11 @@ class HindsightPayloadTest(unittest.TestCase):
             self.assertEqual(headers["authorization"], "Bearer bearer-token")
             self.assertIs(retain["payload"]["async"], False)
             items = retain["payload"]["items"]
-            self.assertEqual([item["content"] for item in items], ["alpha", "beta"])
-            self.assertEqual([item["context"] for item in items], ["user", "tool"])
-            self.assertTrue(all(item["document_id"] for item in items))
-            self.assertTrue(all(item["timestamp"] for item in items))
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["content"], "user: alpha\ntool: beta")
+            self.assertEqual(items[0]["context"], "round")
+            self.assertTrue(items[0]["document_id"])
+            self.assertTrue(items[0]["timestamp"])
 
             result = adapter.retrieve("current owner", top_k=8)
             recall = _Capture.received[-1]
@@ -174,6 +191,52 @@ class HindsightPayloadTest(unittest.TestCase):
             len([entry for entry in _Capture.received if entry["method"] == "DELETE"]),
             1,
         )
+
+    def test_async_retain_and_operation_polling(self):
+        with patch.dict(
+            os.environ,
+            {"MEMROI_HINDSIGHT_ASYNC": "1", "MEMROI_HINDSIGHT_WAIT_TIMEOUT_S": "30"},
+            clear=True,
+        ):
+            adapter = HindsightAdapter(base_url=self.base_url, mode="live")
+            bank = adapter.bank_id
+            adapter.ingest([{"role": "user", "content": "alpha"}])
+            self.assertIs(_Capture.received[-1]["payload"]["async"], True)
+            with patch("adapters.hindsight.time.sleep") as mock_sleep:
+                result = adapter.retrieve("alpha", top_k=8)
+            mock_sleep.assert_called()
+        self.assertEqual(result, ["found memory"])
+        paths = [entry["path"] for entry in _Capture.received]
+        self.assertEqual(
+            paths,
+            [
+                f"/v1/default/banks/{bank}/memories",
+                f"/v1/default/banks/{bank}/operations/op-1",
+                f"/v1/default/banks/{bank}/operations/op-1",
+                f"/v1/default/banks/{bank}/operations?limit=100",
+                f"/v1/default/banks/{bank}/memories/recall",
+            ],
+        )
+
+    def test_tool_result_truncation_matches_official_hook(self):
+        long_user = "u" * 2500
+        long_assistant = "a" * 2500
+        long_tool = "t" * 2500
+        with patch.dict(os.environ, {}, clear=True):
+            adapter = HindsightAdapter(base_url=self.base_url, mode="live")
+            self.assertEqual(adapter.limits["tool_result_max_chars"], 2000)
+            adapter.ingest(
+                [
+                    {"role": "user", "content": long_user},
+                    {"role": "assistant", "content": long_assistant},
+                    {"role": "tool", "content": long_tool},
+                ]
+            )
+        sent = _Capture.received[-1]["payload"]["items"][0]["content"]
+        self.assertIn(f"user: {long_user}", sent)
+        self.assertIn(f"assistant: {long_assistant}", sent)
+        self.assertIn(f"tool: {'t' * 2000}... (truncated)", sent)
+        self.assertNotIn("t" * 2001, sent)
 
 
 class HindsightFallbackTest(unittest.TestCase):

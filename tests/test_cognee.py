@@ -128,7 +128,7 @@ class CogneePayloadTest(unittest.TestCase):
             self.assertEqual(remember_headers["authorization"], "Bearer bearer-token")
             self.assertIn("multipart/form-data", remember_headers["content-type"])
             fields = remember["fields"]
-            self.assertEqual(fields["raw_data"], ["alpha", "beta"])
+            self.assertEqual(fields["raw_data"], ["user: alpha\ntool: beta"])
             self.assertEqual(fields["datasetName"], [dataset])
             self.assertEqual(fields["run_in_background"], ["false"])
             self.assertNotIn("session_id", fields)

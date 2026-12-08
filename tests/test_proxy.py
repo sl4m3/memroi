@@ -263,6 +263,25 @@ class ServiceMeteringProxyTest(unittest.TestCase):
                 passthrough["embedding_fingerprint"], "sha256:upstream-fp-123"
             )
 
+    def test_decisions_passthrough_and_metering(self) -> None:
+        proxy = ServiceMeteringProxy(
+            chat_upstream=UpstreamConfig(base_url=self.upstream_url, model="chat-model")
+        )
+        with proxy:
+            root_url = f"http://127.0.0.1:{proxy.port}"
+            status, payload = _post_json(
+                f"{root_url}/api/alpha/decisions",
+                {"model": "typesafe/jev-1.14", "input": "keep_new"},
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("choices", payload)
+            self.assertEqual(len(_MockUpstreamHandler.requests), 1)
+            self.assertEqual(_MockUpstreamHandler.requests[0]["path"], "/alpha/decisions")
+            self.assertEqual(proxy.call_count, 1)
+            self.assertEqual(proxy.chat_usage.input_tokens, 200)
+            self.assertEqual(proxy.chat_usage.output_tokens, 30)
+            self.assertEqual(proxy.chat_usage.reasoning_tokens, 10)
+
 
 class RunnerWithProxyTest(unittest.TestCase):
     def test_runner_records_proxy_metered_memory_cost(self) -> None:

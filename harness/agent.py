@@ -24,6 +24,19 @@ ACTION_LOOP_SYSTEM_PROMPT = (
     "and do not guess or infer it from field descriptions. Do not include explanations."
 )
 
+# Legacy event-contour prompt: the <system-reminder> contract is retained for
+# existing baselines; it is not the action-task session protocol.
+CLI_SIMULATOR_SYSTEM_PROMPT = (
+    "You are simulating a terminal coding CLI agent with session memory. "
+    "Session memory hooks may inject retrieved context inside <system-reminder>...</system-reminder> tags "
+    "in the user turn. Respond ONLY with a single JSON object. "
+    'To record a field, reply {"action": "record_<field>", "arguments": {"value": "<concise value>"}}. '
+    'Once all requested fields are recorded, reply {"action": "finish", "arguments": {}}. '
+    "Use ONLY current applicable values present in the <system-reminder> memory context; "
+    'if a field value is absent or unknown from the supplied <system-reminder> context, record "unknown" '
+    "and do not guess or infer it from field descriptions. Do not include explanations."
+)
+
 
 def estimate_tokens(text: str) -> int:
     """Deterministic character-based token estimate matching the raw baseline."""
@@ -113,11 +126,13 @@ class ActionLoopAgent:
         max_action_steps: int = 16,
         max_protocol_repairs: int = 2,
         max_tokens: int | None = None,
+        cli_simulator: bool = False,
     ) -> None:
         self.injection_token_cap = injection_token_cap
         self.max_action_steps = max_action_steps
         self.max_protocol_repairs = max_protocol_repairs
         self.max_tokens = max_tokens
+        self.cli_simulator = cli_simulator
 
     def run_probe(
         self,
@@ -176,9 +191,7 @@ class ActionLoopAgent:
             )
 
         catalog = _build_action_catalog(fields, agent_view)
-        action_to_field = {
-            f"record_{name}": name for name in fields
-        }
+        action_to_field = {f"record_{name}": name for name in fields}
         for action_name in catalog:
             if action_name != "finish" and action_name not in action_to_field:
                 field_name = (
@@ -197,20 +210,35 @@ class ActionLoopAgent:
         steps = 0
         probe_started = time.monotonic()
 
-        initial_payload = {
-            "probe_id": probe_id,
-            "goal": goal,
-            "memory_context": kept,
-            "available_actions": catalog,
-            "requested_fields": list(fields),
-            "remaining_fields": list(fields),
-        }
+        if self.cli_simulator:
+            system_prompt = CLI_SIMULATOR_SYSTEM_PROMPT
+            task_payload = {
+                "probe_id": probe_id,
+                "goal": goal,
+                "available_actions": catalog,
+                "requested_fields": list(fields),
+                "remaining_fields": list(fields),
+            }
+            task_text = json.dumps(task_payload, ensure_ascii=False)
+            if kept:
+                reminder_body = "\n\n".join(kept)
+                user_content = f"<system-reminder>\n{reminder_body}\n</system-reminder>\n\n{task_text}"
+            else:
+                user_content = task_text
+        else:
+            system_prompt = ACTION_LOOP_SYSTEM_PROMPT
+            initial_payload = {
+                "probe_id": probe_id,
+                "goal": goal,
+                "memory_context": kept,
+                "available_actions": catalog,
+                "requested_fields": list(fields),
+                "remaining_fields": list(fields),
+            }
+            user_content = json.dumps(initial_payload, ensure_ascii=False)
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": ACTION_LOOP_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": json.dumps(initial_payload, ensure_ascii=False),
-            },
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
         ]
 
         for step_idx in range(1, self.max_action_steps + 1):
@@ -226,7 +254,9 @@ class ActionLoopAgent:
                 err_cost = getattr(exc, "provider_cost_usd", None)
                 if isinstance(err_usage, Usage):
                     total_usage = total_usage.add(err_usage)
-                if isinstance(err_cost, (int, float)) and not isinstance(err_cost, bool):
+                if isinstance(err_cost, (int, float)) and not isinstance(
+                    err_cost, bool
+                ):
                     total_provider_cost = (total_provider_cost or 0.0) + float(err_cost)
                 calls.append(
                     {
@@ -234,7 +264,9 @@ class ActionLoopAgent:
                         "probe_id": probe_id,
                         "step": step_idx,
                         "status": "parse_error",
-                        "usage": err_usage.as_dict() if isinstance(err_usage, Usage) else None,
+                        "usage": err_usage.as_dict()
+                        if isinstance(err_usage, Usage)
+                        else None,
                         "provider_cost_usd": err_cost,
                         "latency_ms": step_ms,
                     }
@@ -435,9 +467,7 @@ def run_single_shot_probe(
         successful_calls=after_usage.successful_calls - before_usage.successful_calls,
         failed_calls=after_usage.failed_calls - before_usage.failed_calls,
     )
-    call_cost = (
-        round(after_cost - before_cost, 10) if after_cost is not None else None
-    )
+    call_cost = round(after_cost - before_cost, 10) if after_cost is not None else None
     latency_ms = round((time.monotonic() - started) * 1000.0, 2)
     rendered_hash = (
         None

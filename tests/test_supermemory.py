@@ -111,16 +111,17 @@ class SupermemoryPayloadTest(unittest.TestCase):
                     {"role": "tool", "content": "beta"},
                 ]
             )
-            for entry, content in zip(_Capture.received, ["alpha", "beta"]):
-                headers = {
-                    key.lower(): value for key, value in entry["headers"].items()
-                }
-                self.assertEqual(entry["method"], "POST")
-                self.assertEqual(entry["path"], f"/ns/{namespace}/document")
-                self.assertEqual(headers["authorization"], "Bearer local-key")
-                self.assertEqual(set(entry["payload"]), {"content", "id", "dreaming"})
-                self.assertEqual(entry["payload"]["content"], content)
-                self.assertEqual(entry["payload"]["dreaming"], "instant")
+            self.assertEqual(len(_Capture.received), 1)
+            entry = _Capture.received[0]
+            headers = {
+                key.lower(): value for key, value in entry["headers"].items()
+            }
+            self.assertEqual(entry["method"], "POST")
+            self.assertEqual(entry["path"], f"/ns/{namespace}/document")
+            self.assertEqual(headers["authorization"], "Bearer local-key")
+            self.assertEqual(set(entry["payload"]), {"content", "id", "dreaming"})
+            self.assertEqual(entry["payload"]["content"], "user: alpha\ntool: beta")
+            self.assertEqual(entry["payload"]["dreaming"], "instant")
 
             result = adapter.retrieve("current owner", top_k=8)
             search = _Capture.received[-1]

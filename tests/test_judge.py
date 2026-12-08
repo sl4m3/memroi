@@ -54,6 +54,59 @@ class SemanticJudgeTest(unittest.TestCase):
         self.assertEqual(provider.calls, [])
         self.assertEqual(unk_verdict["semantic_judge"]["owner"]["judge_model"], "fast_path")
 
+    def test_unknown_fast_path_fails_even_for_negative_or_unconfirmed_targets(self) -> None:
+        provider = _FakeJudgeProvider(
+            lambda p: {
+                "semantically_equivalent": True,
+                "asserts_forbidden_stale_value": False,
+                "reason": "states whole card is not magnetic",
+            }
+        )
+        judge = SemanticJudge(provider)
+
+        probe = {
+            "id": "I2-P1",
+            "expected": {"whole_card": "not magnetic"},
+            "forbidden": {"whole_card": ["magnetic"]},
+        }
+        rubric = {
+            "id": "I2-P1",
+            "fields": {
+                "whole_card": {
+                    "accepted": ["not magnetic", "not applied", "not confirmed"],
+                    "forbidden": ["magnetic"],
+                    "type": "closed_value",
+                }
+            },
+        }
+        unk_verdict = judge.evaluate_probe(probe, {"whole_card": "unknown"}, rubric_probe=rubric)
+        self.assertFalse(unk_verdict["success"])
+        self.assertEqual(unk_verdict["incorrect_fields"], ["whole_card"])
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(
+            unk_verdict["semantic_judge"]["whole_card"]["judge_model"], "fast_path"
+        )
+
+        # A substantive negative answer from memory IS sent to the judge and passes
+        sub_verdict = judge.evaluate_probe(
+            probe, {"whole_card": "not applied to the whole card"}, rubric_probe=rubric
+        )
+        self.assertTrue(sub_verdict["success"])
+        self.assertEqual(sub_verdict["incorrect_fields"], [])
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(provider.calls[0]["field"], "whole_card")
+
+        # Empty string still fast-path fails without invoking the judge
+        empty_provider = _FakeJudgeProvider(lambda p: {"semantically_equivalent": True})
+        empty_verdict = SemanticJudge(empty_provider).evaluate_probe(
+            probe, {"whole_card": ""}, rubric_probe=rubric
+        )
+        self.assertFalse(empty_verdict["success"])
+        self.assertEqual(empty_provider.calls, [])
+        self.assertEqual(
+            empty_verdict["semantic_judge"]["whole_card"]["judge_model"], "fast_path"
+        )
+
     def test_semantic_paraphrase_and_incidental_forbidden_digit_pass(self) -> None:
         def _resolve(payload: dict[str, Any]) -> dict[str, Any]:
             if payload["field"] == "slice" and "Wave 7A" in payload["agent_answer"]:

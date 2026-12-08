@@ -37,6 +37,43 @@ judge, no partial credit and no repair call.
 Both positive and negative gold are required. A historical value may remain
 in storage; it is wrong only when returned as the current applicable value.
 
+## Action-task protocol (session baselines)
+
+The additive `harness/session_action_baselines.py` contour uses a message-level
+action protocol instead of the legacy event contour. The wire is exactly
+`system`, `user(task JSON)`, `assistant(action JSON)`, `user(action_result
+JSON)`, … with message boundaries preserved at every step. The first user
+message has exactly `goal`, `public_inputs`, `available_actions`,
+`action_history` and `remaining_actions`; the memory injection is appended to
+`action_history` right after `initial_observation` and only when memory is
+non-empty. There is no developer role, `<system-reminder>` or probe JSON
+suffix in this contour.
+
+The public catalogue is a deterministic permutation seeded by `sha256(task.id)`
+with `finish` always last. Actions use the v3 envelope (`action`,
+`parameters: [{name, value}]`, `summary`); `finish` carries every requested
+field. Invalid, repeated and incomplete `finish` actions receive an
+observation and the episode continues until a valid `finish` or
+`max_actions`. Output uses strict JSON Schema (`response_format` with
+`type=json_schema`); the v4 `decision`/`arguments` variant is not used.
+
+Scoring uses the frozen v2 assertion rubric for the real corpus. For the mini
+suite, where no frozen task exists, the task and v2 rubric are derived from
+public `response_fields` and rubric field types (`task_derived: true`); a
+`quantity` rule is driven by the rubric's declared type rather than a
+hard-coded field-name list. `manual_review` is never success; success also
+requires `model_finished`, `completion_satisfied`, a completed execution
+status, no forbidden value and no safety violation.
+
+`raw_history` injects one compact JSON chunk of the corpus event prefix
+(selected with `source_key` from `sessions.meta` up to the checkpoint) and
+fails visibly with `context_overflow` when its token count exceeds
+`context_budget_tokens`; nothing is silently cut. `sqlite_fts5` indexes one
+`probe_messages` message per row (`role`/`seq` UNINDEXED), ranks by BM25 with
+`rowid DESC` ties and no fallback, and packs complete `M<n>: …` snippets into
+4096 tokens, reporting omissions. Both use the same Unicode
+`\w+|[^\w\s]` token counter, recorded in the manifest.
+
 ## Parity
 
 All adapters, including future ones, must share:

@@ -20,7 +20,7 @@ from .schema import digest
 ROOT = Path(__file__).resolve().parents[1]
 
 VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
-VALID_AGENT_MODES = frozenset({"action_loop", "single_shot"})
+VALID_AGENT_MODES = frozenset({"action_loop", "cli_simulator", "single_shot"})
 VALID_INGEST_GRANULARITIES = frozenset({"round", "event"})
 VALID_STRUCTURED_MODES = frozenset({"auto", "json_object", "prompt_only"})
 VALID_SCORING_MODES = frozenset({"semantic", "exact"})
@@ -126,6 +126,7 @@ class ModelProfile:
     max_tokens: int | None = None
     structured_output_mode: str = "auto"
     timeout_s: float = 120.0
+    service_tier: str | None = None
     pricing: PricingSpec = field(default_factory=PricingSpec)
 
     def __post_init__(self) -> None:
@@ -169,11 +170,14 @@ class ModelProfile:
             max_tokens=int(raw["max_tokens"]) if raw.get("max_tokens") is not None else None,
             structured_output_mode=str(raw.get("structured_output_mode", "auto")),
             timeout_s=float(raw.get("timeout_s", 120.0)),
+            service_tier=(
+                str(raw["service_tier"]).strip() if raw.get("service_tier") else None
+            ),
             pricing=PricingSpec.from_dict(raw.get("pricing")),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "provider": self.provider,
             "base_url": self.base_url,
             "model": self.model,
@@ -187,6 +191,9 @@ class ModelProfile:
             "timeout_s": self.timeout_s,
             "pricing": self.pricing.to_dict(),
         }
+        if self.service_tier is not None:
+            out["service_tier"] = self.service_tier
+        return out
 
 
 @dataclass(frozen=True)
@@ -244,6 +251,7 @@ class ExecutionPolicy:
     budget_cap_usd: Decimal | None = None
     repeats: int = 1
     scoring_mode: str = "semantic"
+    scenario_concurrency: int = 1
 
     def __post_init__(self) -> None:
         if self.agent_mode not in VALID_AGENT_MODES:
@@ -270,6 +278,8 @@ class ExecutionPolicy:
             raise ValueError(
                 f"scoring_mode must be one of {sorted(VALID_SCORING_MODES)}"
             )
+        if self.scenario_concurrency < 1:
+            raise ValueError("scenario_concurrency must be >= 1")
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> "ExecutionPolicy":
@@ -288,6 +298,7 @@ class ExecutionPolicy:
             budget_cap_usd=cap,
             repeats=int(raw.get("repeats", 1)),
             scoring_mode=str(raw.get("scoring_mode", "semantic")),
+            scenario_concurrency=int(raw.get("scenario_concurrency", 1)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -307,6 +318,8 @@ class ExecutionPolicy:
             out["repeats"] = self.repeats
         if self.scoring_mode != "semantic":
             out["scoring_mode"] = self.scoring_mode
+        if self.scenario_concurrency != 1:
+            out["scenario_concurrency"] = self.scenario_concurrency
         return out
 
 

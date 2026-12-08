@@ -45,12 +45,12 @@
     "usage": {
       "cached_input_tokens": 0,
       "failed_billed_calls": 0,
-      "input_tokens": 33035,
+      "input_tokens": 21016,
       "output_tokens": 13,
       "reasoning_tokens": 0,
       "successful_calls": 1,
-      "total_tokens": 33048,
-      "uncached_input_tokens": 33035
+      "total_tokens": 21029,
+      "uncached_input_tokens": 21016
     },
     "verdict": {
       "forbidden_current_fields": [],

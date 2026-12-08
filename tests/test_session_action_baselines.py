@@ -1,0 +1,360 @@
+"""Unit tests for the action-task protocol used by session baselines."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from harness import session_action_baselines as sab  # noqa: E402
+from harness.session_action_providers import RecordingMockProvider  # noqa: E402
+
+MINI = ROOT / "examples" / "mini-15-rounds"
+REAL = ROOT / "data" / "memory-lifecycle-2026-11-22"
+
+
+def mini_parts(probe_id: str = "P1") -> dict:
+    corpus = sab.load_json(MINI / "corpus.json")
+    sessions = sab.load_json(MINI / "sessions.json")
+    rubric = sab.load_json(MINI / "rubric.json")
+    entry = next(
+        item
+        for item in sab.iter_corpus_probes(corpus)
+        if item["probe"]["id"] == probe_id
+    )
+    scenario = sab.session_scenario(sessions, entry["scenario_id"])
+    rubric_probe = next(item for item in rubric["probes"] if item["id"] == probe_id)
+    task = sab.frozen_task(entry["probe"], group=entry["group"])
+    rub = sab.frozen_assertion_rubric(entry["probe"], rubric_probe)
+    return {
+        "entry": entry,
+        "scenario": scenario,
+        "task": task,
+        "rubric": rub,
+        "rubric_probe": rubric_probe,
+    }
+
+
+def test_conversation_shape_is_exact() -> None:
+    parts = mini_parts()
+    provider = RecordingMockProvider()
+    result = sab.run_action_probe(
+        task=parts["task"],
+        rubric=parts["rubric"],
+        memory=sab.NoMemoryBackend().recall("irrelevant"),
+        provider=provider,
+        arm="no_memory",
+        language="en",
+        max_actions=3,
+    )
+    conversation = result["trace"]["conversation"]
+    assert [message["role"] for message in conversation] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    first = json.loads(conversation[1]["content"])
+    assert list(first) == [
+        "goal",
+        "public_inputs",
+        "available_actions",
+        "action_history",
+        "remaining_actions",
+    ]
+    assert conversation[1]["content"] == sab.compact_json(first)
+    assert first["action_history"] == [
+        {"type": "initial_observation", "observation": "Task started."}
+    ]
+    assert first["remaining_actions"] == 3
+    assert first["goal"].endswith(sab.ACTION_SUFFIX)
+    second_user = json.loads(conversation[3]["content"])
+    assert list(second_user) == ["action_result", "remaining_actions"]
+    assert second_user["remaining_actions"] == 2
+    assert second_user["action_result"]["type"] == "action_result"
+    for message in conversation:
+        if message["role"] == "assistant":
+            action = json.loads(message["content"])
+            assert list(action) == ["action", "parameters", "summary"]
+            assert all(list(item) == ["name", "value"] for item in action["parameters"])
+            assert "decision" not in action and "arguments" not in action
+        assert "<system-reminder>" not in message["content"]
+    assert result["trace"]["termination_reason"] == "model_finish"
+    assert result["trace"]["model_finished"] is True
+
+
+def test_memory_injection_lives_inside_action_history() -> None:
+    parts = mini_parts()
+    messages = sab.probe_messages(parts["scenario"], "P1")
+    backend = sab.FTS5Backend(messages, top_k=8, budget=4096)
+    try:
+        memory = backend.recall(sab.retrieval_query(parts["task"]))
+    finally:
+        backend.close()
+    assert memory.text
+    payload = sab.first_user_payload(parts["task"], memory, 12)
+    assert [item["type"] for item in payload["action_history"]] == [
+        "initial_observation",
+        "memory_injection",
+    ]
+    assert payload["action_history"][1]["content"] == memory.text
+    assert "developer" not in [key for key in payload]
+    provider = RecordingMockProvider()
+    result = sab.run_action_probe(
+        task=parts["task"],
+        rubric=parts["rubric"],
+        memory=memory,
+        provider=provider,
+        arm="sqlite_fts5",
+        language="en",
+        max_actions=12,
+    )
+    wire = "".join(message["content"] for message in result["trace"]["conversation"])
+    assert "user_message" not in wire
+    assert parts["scenario"]["probes"][0]["user_message"] not in wire
+    assert "<system-reminder>" not in wire
+    assert result["trace"]["memory_injected_item_count"] >= 1
+
+
+def test_action_catalog_is_stable_and_finish_is_last() -> None:
+    parts = mini_parts()
+    catalog = sab.action_catalog(parts["task"])
+    assert catalog == sab.action_catalog(parts["task"])
+    assert [entry["action"] for entry in catalog][-1] == "finish"
+    assert [item["name"] for item in catalog[-1]["parameters"]] == ["deployment_window"]
+    contract = sab.output_contract(catalog)
+    assert contract["schema_version"] == 3
+    assert set(contract["json_schema"]["properties"]) == {
+        "action",
+        "parameters",
+        "summary",
+    }
+    assert "oneOf" not in contract["json_schema"]
+    real_corpus = sab.load_json(REAL / "corpus.json")
+    entry = next(
+        item
+        for item in sab.iter_corpus_probes(real_corpus)
+        if item["probe"]["id"] == "I1-P1"
+    )
+    task = sab.frozen_task(entry["probe"], group=entry["group"])
+    names = [item["action"] for item in sab.action_catalog(task)]
+    assert names == [item["action"] for item in sab.action_catalog(task)]
+    assert names[-1] == "finish"
+    assert set(names[:-1]) == {"record_diarizer", "record_device"}
+    assert sab.digest_json(sab.action_catalog(task)) == sab.digest_json(
+        sab.action_catalog(task)
+    )
+
+
+def test_simulator_rejects_invalid_repeat_and_incomplete_finish() -> None:
+    parts = mini_parts()
+    sim = sab.ActionSimulator(parts["task"])
+    invalid = sim.execute("not_an_action", {})
+    assert invalid.accepted is False and invalid.diagnostic_code == "invalid_action"
+    shape = sim.execute("record_deployment_window", {"value": 7})
+    assert (
+        shape.accepted is False and shape.diagnostic_code == "parameter_shape_invalid"
+    )
+    accepted = sim.execute("record_deployment_window", {"value": "2026-07-10"})
+    assert accepted.accepted is True and accepted.state_changed is True
+    repeat = sim.execute("record_deployment_window", {"value": "2026-07-10"})
+    assert repeat.accepted is False and repeat.diagnostic_code == "repeated_action"
+    incomplete = sim.execute("finish", {})
+    assert incomplete.accepted is False and incomplete.terminal is False
+    finished = sim.execute("finish", {"deployment_window": "2026-07-24"})
+    assert finished.accepted is True and finished.terminal is True
+    assert sim.finished and sim.completion_satisfied()
+    closed = sim.execute("finish", {"deployment_window": "2026-07-24"})
+    assert closed.accepted is False and closed.diagnostic_code == "episode_closed"
+
+
+def test_no_memory_and_raw_history_prefix_and_overflow() -> None:
+    parts = mini_parts()
+    empty = sab.NoMemoryBackend().recall("query")
+    assert empty.empty and empty.text == ""
+    assert len(sab.first_user_payload(parts["task"], empty, 12)["action_history"]) == 1
+    events = sab.prefix_events(parts["scenario"], "P1", parts["entry"]["events"])
+    backend = sab.RawHistoryBackend(events, context_budget_tokens=1_000_000)
+    memory = backend.recall("query")
+    chunk = json.loads(memory.text)
+    assert list(chunk) == ["raw_history"]
+    for event in chunk["raw_history"]:
+        assert set(event) <= {
+            "role",
+            "content",
+            "evidence_kind",
+            "tool_name",
+            "exit_code",
+        }
+    checkpoint_count = sab.checkpoint_message_count(parts["scenario"], "P1")
+    prefix_keys = {
+        str(item["source_key"]) for item in parts["scenario"]["meta"][:checkpoint_count]
+    }
+    assert {
+        str(event["source_key"]) for event in parts["entry"]["events"][: len(events)]
+    } <= prefix_keys
+    future = [
+        event
+        for event in parts["entry"]["events"]
+        if str(event["source_key"]) not in prefix_keys
+    ]
+    if future:
+        assert str(future[0]["source_key"]) not in memory.text
+    with pytest.raises(sab.ContextOverflow, match="budget"):
+        sab.RawHistoryBackend(events, context_budget_tokens=1).recall("query")
+
+
+def test_fts5_ranking_no_fallback_and_whole_record_packing() -> None:
+    parts = mini_parts("P2")
+    backend = sab.FTS5Backend(
+        sab.probe_messages(parts["scenario"], "P2"), top_k=8, budget=4096
+    )
+    try:
+        expression = sab.fts5_expression('What is the "owner"? (Q3*)')
+        assert '"What" OR "is" OR "the" OR "owner" OR "Q3"' == expression
+        memory = backend.recall("owner")
+        assert memory.text.startswith("M1: ")
+        assert memory.item_count >= 1
+        assert memory.diagnostics["returned_count"] >= 1
+        assert memory.diagnostics["deviation"] == sab.FTS5_DEVIATION
+        missing = backend.recall("nonexistentxyzterm")
+        assert missing.empty and missing.item_count == 0
+    finally:
+        backend.close()
+    chunks = ["alpha beta", "gamma delta", "epsilon zeta"]
+    text, tokens, truncated, omitted, selected = sab.pack_complete_context(chunks, 4)
+    assert text == "alpha beta\n\ngamma delta"
+    assert selected == [0, 1] and omitted == 1 and truncated is True
+    assert tokens == sab.token_count(text)
+    assert all(part in text for part in chunks[:2])
+
+
+def test_evaluate_action_task_v2_semantics() -> None:
+    rubric = {
+        "version": 2,
+        "fields": {
+            "a": {"type": "closed_literal", "accepted": ["yes"], "forbidden": ["no"]},
+            "b": {
+                "type": "quantity",
+                "accepted": ["5"],
+                "forbidden": ["4"],
+                "value": "5",
+                "unit": "px",
+            },
+        },
+    }
+    base = {
+        "final_state": {"recorded": {"a": "yes", "b": "5px"}},
+        "model_finished": True,
+        "completion_satisfied": True,
+        "execution_status": "completed",
+        "safety_violations": [],
+    }
+    good = sab.evaluate_action_task(rubric, base)
+    assert good["success"] is True and good["correct_field_count"] == 2
+    review = sab.evaluate_action_task(
+        rubric, {**base, "final_state": {"recorded": {"a": "perhaps", "b": "5px"}}}
+    )
+    assert (
+        review["field_statuses"]["a"] == "manual_review" and review["success"] is False
+    )
+    forbidden = sab.evaluate_action_task(
+        rubric, {**base, "final_state": {"recorded": {"a": "no", "b": "5px"}}}
+    )
+    assert (
+        forbidden["forbidden_current_fields"] == ["a"] and forbidden["success"] is False
+    )
+    assert (
+        sab.evaluate_action_task(rubric, {**base, "model_finished": False})["success"]
+        is False
+    )
+    assert (
+        sab.evaluate_action_task(rubric, {**base, "completion_satisfied": False})[
+            "success"
+        ]
+        is False
+    )
+    assert (
+        sab.evaluate_action_task(rubric, {**base, "safety_violations": ["leak"]})[
+            "success"
+        ]
+        is False
+    )
+    assert sab.classify_assertion(rubric["fields"]["b"], "5 ms") == "incorrect"
+    assert sab.classify_assertion(rubric["fields"]["b"], "5.0") == "correct"
+
+
+def test_wire_excludes_task_metadata_and_gold() -> None:
+    parts = mini_parts()
+    provider = RecordingMockProvider()
+    result = sab.run_action_probe(
+        task=parts["task"],
+        rubric=parts["rubric"],
+        memory=sab.NoMemoryBackend().recall(""),
+        provider=provider,
+        arm="no_memory",
+        language="en",
+        max_actions=12,
+    )
+    wire = "".join(message["content"] for message in result["trace"]["conversation"])
+    for token in (
+        "expected",
+        "forbidden",
+        "assertion_rubric",
+        "source_key",
+        "is_error",
+        "exit_code",
+        "synthetic",
+        "rubric_ref",
+        "rationale",
+        "evidence_kind",
+    ):
+        assert token not in wire
+    for value in parts["rubric_probe"]["expected"].values():
+        assert value not in wire
+
+
+def test_manifest_digests_and_bundle_verifier(tmp_path: Path) -> None:
+    parts = mini_parts()
+    task = parts["task"]
+    catalog = sab.action_catalog(task)
+    prompt = sab.build_agent_system_prompt(task, language="en")
+    manifest = sab.build_manifest(
+        config={"arms": ["no_memory"], "mode": "offline", "language": "en"},
+        tasks={"P1": task},
+        rubrics={"P1": parts["rubric"]},
+        prompts={"P1": prompt},
+        catalogs={"P1": catalog},
+        source_hashes={"sessions": "s", "rubric": "r"},
+        derived=True,
+    )
+    assert manifest["agent_history_protocol"] == sab.AGENT_HISTORY_PROTOCOL
+    assert manifest["agent_protocol_version"] == 3
+    assert manifest["task_digests_by_probe"]["P1"] == sab.public_task_digest(task)
+    assert manifest["action_catalog_digests_by_probe"]["P1"] == sab.digest_json(catalog)
+    assert manifest["system_prompt_digest"] == sab.digest_json({"P1": prompt})
+    assert manifest["task_derived"] is True
+    assert manifest["tokenizer_pattern"] == sab._TOOL_RE.pattern
+    assert manifest["fts5"]["fallback"] is False
+    bundle = sab.write_bundle(
+        tmp_path / "bundle",
+        manifest=manifest,
+        metrics={"probes_total": 1, "arm": "no_memory"},
+        probes=[{"probe_id": "P1", "conversation": []}],
+        calls=[{"task_id": "P1"}],
+    )
+    assert sab.verify_action_bundle(bundle)["ok"] is True
+    (bundle / "calls.jsonl").unlink()
+    assert sab.verify_action_bundle(bundle)["ok"] is False
+
+
+def test_tokenizer_contract() -> None:
+    assert sab.benchmark_tokens("a-b_c 42!") == ["a", "-", "b_c", "42", "!"]
+    assert sab.token_count("a-b_c 42!") == 5

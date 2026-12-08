@@ -14,7 +14,9 @@ import json
 import math
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -395,6 +397,7 @@ def _build_agent_provider(
         temperature=profile.temperature,
         route=profile.route,
         allow_fallbacks=profile.allow_fallbacks,
+        service_tier=profile.service_tier,
         max_retries=6,
     )
 
@@ -414,6 +417,8 @@ def _build_proxy_for_arm(
         model=mem_llm.model,
         provider_route=mem_llm.route,
         reasoning_effort=mem_llm.reasoning_effort,
+        temperature=mem_llm.temperature if mem_llm.temperature != 0.0 else None,
+        service_tier=mem_llm.service_tier,
         timeout_s=mem_llm.timeout_s,
     )
     emb = spec.embedding
@@ -522,29 +527,31 @@ def _run_single_arm(
     os.environ.update(_arm_env_overrides(arm))
     proxy: ServiceMeteringProxy | None = None
     provider = _build_agent_provider(spec, answer_key)
-    judge_provider: Any = None
-    judge: SemanticJudge | None = None
-    if spec.execution.scoring_mode == "semantic" and spec.agent_llm.provider != "mock":
-        judge_api_key = (
-            os.environ.get(spec.agent_llm.api_key_env)
-            if spec.agent_llm.api_key_env
-            else None
-        )
-        judge_provider = OpenAICompatibleProvider(
-            base_url=str(spec.agent_llm.base_url),
-            model=str(spec.agent_llm.model),
-            api_key=judge_api_key,
-            timeout_s=spec.agent_llm.timeout_s,
-            use_response_format=spec.agent_llm.structured_output_mode != "prompt_only",
-            reasoning_effort="minimal" if spec.agent_llm.reasoning_effort else None,
-            temperature=0.0,
-            route=spec.agent_llm.route,
-            allow_fallbacks=spec.agent_llm.allow_fallbacks,
-            max_retries=6,
-        )
-        judge = SemanticJudge(
-            judge_provider, model_label=str(spec.agent_llm.model or "")
-        )
+    def _build_judge() -> tuple[Any, SemanticJudge | None]:
+        if spec.execution.scoring_mode == "semantic" and spec.agent_llm.provider != "mock":
+            judge_api_key = (
+                os.environ.get(spec.agent_llm.api_key_env)
+                if spec.agent_llm.api_key_env
+                else None
+            )
+            j_provider = OpenAICompatibleProvider(
+                base_url=str(spec.agent_llm.base_url),
+                model=str(spec.agent_llm.model),
+                api_key=judge_api_key,
+                timeout_s=spec.agent_llm.timeout_s,
+                use_response_format=spec.agent_llm.structured_output_mode != "prompt_only",
+                reasoning_effort=spec.agent_llm.reasoning_effort,
+                temperature=spec.agent_llm.temperature,
+                route=spec.agent_llm.route,
+                allow_fallbacks=spec.agent_llm.allow_fallbacks,
+                service_tier=spec.agent_llm.service_tier,
+                max_retries=6,
+            )
+            return j_provider, SemanticJudge(
+                j_provider, model_label=str(spec.agent_llm.model or "")
+            )
+        return None, None
+
     cfg = Config.from_env()
     adapter_opts = dict(arm.adapter_options)
     if arm.base_url and "base_url" not in adapter_opts:
@@ -553,7 +560,12 @@ def _run_single_arm(
         adapter_opts["mode"] = arm.mode
     if arm.api_key_env and os.environ.get(arm.api_key_env) and "api_key" not in adapter_opts:
         adapter_opts["api_key"] = os.environ[arm.api_key_env]
-    adapter = get_adapter(arm.adapter, cfg, options=adapter_opts)
+
+    def _build_worker_adapter() -> Any:
+        return get_adapter(arm.adapter, cfg, options=adapter_opts)
+
+    judge_provider, judge = _build_judge()
+    adapter = _build_worker_adapter()
     adapter_label = (
         str(getattr(adapter, "name", "") or arm.adapter)
         if ":" in arm.adapter
@@ -641,6 +653,7 @@ def _run_single_arm(
         max_action_steps=spec.execution.max_action_steps,
         max_protocol_repairs=spec.execution.max_protocol_repairs,
         max_tokens=spec.agent_llm.max_tokens,
+        cli_simulator=(spec.execution.agent_mode == "cli_simulator"),
     )
 
     completed_cleanly = False
@@ -687,140 +700,136 @@ def _run_single_arm(
         billing_segments=prior_billing_segments,
     )
 
-    try:
-        proxy = _build_proxy_for_arm(spec, arm, calls_path)
-        if proxy is not None:
-            proxy_url = proxy.start()
-            os.environ["MEMROI_ACTIVE_PROXY_URL"] = proxy_url
+    state_lock = threading.Lock()
+    live_agent_usage = agent_usage
 
-        for case in corpus["scenarios"]:
-            if scenario_filter and case["id"] not in scenario_filter:
-                continue
-            if case["id"] in completed_scenario_set:
-                continue
-            plan = public_replay({"stages": case["stages"]})
-            if probe_filter:
-                matching = [
-                    step["probe_id"]
-                    for step in plan
-                    if step["kind"] != "ingest" and step["probe_id"] in probe_filter
-                ]
-                if not matching:
-                    continue
+    def _execute_case(
+        case: dict[str, Any],
+        plan: list[dict[str, Any]],
+        worker_adapter: Any,
+        worker_provider: Any,
+    ) -> dict[str, Any]:
+        worker_adapter.reset()
+        history_contents: list[str] = []
+        scenario_calls: list[dict[str, Any]] = []
+        local_probes: list[dict[str, Any]] = []
+        local_ingest_lat: list[float] = []
+        local_retrieve_lat: list[float] = []
+        local_answer_lat: list[float] = []
+        local_dropped: list[dict[str, Any]] = []
+        local_agent_usage = Usage()
+        local_adapter_mem_usage = Usage()
+        local_adapter_reported = False
+        local_proxy_reported = False
+        local_actual_agent_cost: float | None = None
+        local_baseline_tokens = 0
+        local_rounds_total = 0
+        round_ordinal = 0
 
-            adapter.reset()
-            history_contents: list[str] = []
-            scenario_calls: list[dict[str, Any]] = []
-            round_ordinal = 0
-
-            for step in plan:
-                if step["kind"] == "ingest":
-                    batches = (
-                        lifecycle_rounds(step["events"])
-                        if spec.execution.ingest_granularity == "round"
-                        else [[event] for event in step["events"]]
-                    )
-                    for batch in batches:
-                        round_ordinal += 1
-                        rounds_total += 1
-                        t0 = time.monotonic()
-                        try:
-                            adapter.ingest(batch)
-                        except Exception as exc:  # noqa: BLE001
-                            ingest_latencies.append((time.monotonic() - t0) * 1000.0)
-                            dropped_rounds.append(
-                                {
-                                    "scenario_id": case["id"],
-                                    "round_id": f"{case['id']}-R{round_ordinal}",
-                                    "events": len(batch),
-                                    "chars": sum(
-                                        len(str(ev.get("content", ""))) for ev in batch
-                                    ),
-                                    "error": f"{type(exc).__name__}: {exc}"[:300],
-                                }
-                            )
-                            adapter_memory_usage, rep = _drain_adapter_usage(
-                                adapter, adapter_memory_usage
-                            )
-                            adapter_reported = adapter_reported or rep
-                            _, prep = _drain_proxy_usage(proxy, Usage())
-                            proxy_reported = proxy_reported or prep
-                            continue
-                        ingest_latencies.append((time.monotonic() - t0) * 1000.0)
-                        adapter_memory_usage, rep = _drain_adapter_usage(
-                            adapter, adapter_memory_usage
+        for step in plan:
+            if step["kind"] == "ingest":
+                batches = (
+                    lifecycle_rounds(step["events"])
+                    if spec.execution.ingest_granularity == "round"
+                    else [[event] for event in step["events"]]
+                )
+                for batch in batches:
+                    round_ordinal += 1
+                    local_rounds_total += 1
+                    t0 = time.monotonic()
+                    try:
+                        worker_adapter.ingest(batch)
+                    except Exception as exc:  # noqa: BLE001
+                        local_ingest_lat.append((time.monotonic() - t0) * 1000.0)
+                        local_dropped.append(
+                            {
+                                "scenario_id": case["id"],
+                                "round_id": f"{case['id']}-R{round_ordinal}",
+                                "events": len(batch),
+                                "chars": sum(
+                                    len(str(ev.get("content", ""))) for ev in batch
+                                ),
+                                "error": f"{type(exc).__name__}: {exc}"[:300],
+                            }
                         )
-                        adapter_reported = adapter_reported or rep
+                        local_adapter_mem_usage, rep = _drain_adapter_usage(
+                            worker_adapter, local_adapter_mem_usage
+                        )
+                        local_adapter_reported = local_adapter_reported or rep
                         _, prep = _drain_proxy_usage(proxy, Usage())
-                        proxy_reported = proxy_reported or prep
-                    for event in step["events"]:
-                        history_contents.append(str(event.get("content", "")))
-                    continue
+                        local_proxy_reported = local_proxy_reported or prep
+                        continue
+                    local_ingest_lat.append((time.monotonic() - t0) * 1000.0)
+                    local_adapter_mem_usage, rep = _drain_adapter_usage(
+                        worker_adapter, local_adapter_mem_usage
+                    )
+                    local_adapter_reported = local_adapter_reported or rep
+                    _, prep = _drain_proxy_usage(proxy, Usage())
+                    local_proxy_reported = local_proxy_reported or prep
+                for event in step["events"]:
+                    history_contents.append(str(event.get("content", "")))
+                continue
 
-                pid = step["probe_id"]
-                if probe_filter and pid not in probe_filter:
-                    continue
+            pid = step["probe_id"]
+            if probe_filter and pid not in probe_filter:
+                continue
+            with state_lock:
                 attempts.start(pid)
-                view = step["agent_view"]
-                goal = str(view["goal"])
-                fields = step["fields"]
-                baseline_tokens += (
-                    len(goal) // 4
-                    + sum(len(content) for content in history_contents) // 4
+            view = step["agent_view"]
+            goal = str(view["goal"])
+            fields = step["fields"]
+            local_baseline_tokens += (
+                len(goal) // 4
+                + sum(len(content) for content in history_contents) // 4
+            )
+
+            t0 = time.monotonic()
+            context = worker_adapter.retrieve(goal, top_k=spec.execution.top_k)
+            local_retrieve_lat.append((time.monotonic() - t0) * 1000.0)
+            local_adapter_mem_usage, rep = _drain_adapter_usage(
+                worker_adapter, local_adapter_mem_usage
+            )
+            local_adapter_reported = local_adapter_reported or rep
+            _, prep = _drain_proxy_usage(proxy, Usage())
+            local_proxy_reported = local_proxy_reported or prep
+
+            if spec.execution.agent_mode in {"action_loop", "cli_simulator"}:
+                probe_res: AgentProbeResult = action_agent.run_probe(
+                    provider=worker_provider,
+                    probe_id=pid,
+                    goal=goal,
+                    context=context,
+                    fields=fields,
+                    agent_view=view,
+                )
+            else:
+                probe_res = run_single_shot_probe(
+                    provider=worker_provider,
+                    probe_id=pid,
+                    goal=goal,
+                    context=context,
+                    fields=fields,
+                    agent_view=view,
+                    injection_token_cap=effective_token_cap,
                 )
 
-                t0 = time.monotonic()
-                context = adapter.retrieve(goal, top_k=spec.execution.top_k)
-                retrieve_latencies.append((time.monotonic() - t0) * 1000.0)
-                adapter_memory_usage, rep = _drain_adapter_usage(
-                    adapter, adapter_memory_usage
+            local_answer_lat.append(probe_res.latency_ms)
+            local_agent_usage = local_agent_usage.add(probe_res.usage)
+            if probe_res.provider_cost_usd is not None:
+                local_actual_agent_cost = (
+                    (local_actual_agent_cost or 0.0) + probe_res.provider_cost_usd
                 )
-                adapter_reported = adapter_reported or rep
-                _, prep = _drain_proxy_usage(proxy, Usage())
-                proxy_reported = proxy_reported or prep
+            scenario_calls.extend(probe_res.calls)
 
-                if spec.execution.agent_mode == "action_loop":
-                    probe_res: AgentProbeResult = action_agent.run_probe(
-                        provider=provider,
-                        probe_id=pid,
-                        goal=goal,
-                        context=context,
-                        fields=fields,
-                        agent_view=view,
-                    )
-                else:
-                    probe_res = run_single_shot_probe(
-                        provider=provider,
-                        probe_id=pid,
-                        goal=goal,
-                        context=context,
-                        fields=fields,
-                        agent_view=view,
-                        injection_token_cap=effective_token_cap,
-                    )
+            normalized = normalize_provider_answer(probe_res.answer, fields, view)
+            verdict = evaluate_answer(
+                gold_by_id[pid], normalized, rubric_probe=rubric_by_id[pid]
+            )
 
-                answer_latencies.append(probe_res.latency_ms)
-                agent_usage = agent_usage.add(probe_res.usage)
-                if probe_res.provider_cost_usd is not None:
-                    actual_agent_cost = (
-                        (actual_agent_cost or 0.0) + probe_res.provider_cost_usd
-                    )
-                scenario_calls.extend(probe_res.calls)
-
-                normalized = normalize_provider_answer(probe_res.answer, fields, view)
-                if judge is not None:
-                    verdict = judge.evaluate_probe(
-                        gold_by_id[pid],
-                        normalized,
-                        rubric_probe=rubric_by_id[pid],
-                        goal=goal,
-                    )
-                else:
-                    verdict = evaluate_answer(
-                        gold_by_id[pid], normalized, rubric_probe=rubric_by_id[pid]
-                    )
-
-                agent_usd_so_far = spec.agent_llm.pricing.cost_usd(agent_usage)
+            with state_lock:
+                nonlocal live_agent_usage
+                live_agent_usage = live_agent_usage.add(probe_res.usage)
+                agent_usd_so_far = spec.agent_llm.pricing.cost_usd(live_agent_usage)
                 mem_llm_so_far = (
                     spec.memory_llm.pricing.cost_usd(
                         prior_proxy_chat_usage.add(proxy.chat_usage)
@@ -841,32 +850,68 @@ def _run_single_arm(
                 projected = agent_usd_so_far + mem_llm_so_far + emb_so_far
                 budget.check(projected)
 
-                probe_records.append(
-                    {
-                        "probe_id": pid,
-                        "scenario_id": case["id"],
-                        "group": case["group"],
-                        "checkpoint": _checkpoint_label(pid),
-                        "context_items": probe_res.context_items,
-                        "injection_tokens": probe_res.injection_tokens,
-                        "rendered_prompt_sha256": probe_res.rendered_prompt_sha256,
-                        "steps": probe_res.steps,
-                        "protocol_repairs": probe_res.protocol_repairs,
-                        "answer": normalized,
-                        "verdict": verdict,
-                        "usage": probe_res.usage.as_dict(),
-                        "latency_ms": probe_res.latency_ms,
-                    }
-                )
+            local_probes.append(
+                {
+                    "probe_id": pid,
+                    "scenario_id": case["id"],
+                    "group": case["group"],
+                    "checkpoint": _checkpoint_label(pid),
+                    "context_items": probe_res.context_items,
+                    "injection_tokens": probe_res.injection_tokens,
+                    "rendered_prompt_sha256": probe_res.rendered_prompt_sha256,
+                    "steps": probe_res.steps,
+                    "protocol_repairs": probe_res.protocol_repairs,
+                    "answer": normalized,
+                    "verdict": verdict,
+                    "usage": probe_res.usage.as_dict(),
+                    "latency_ms": probe_res.latency_ms,
+                }
+            )
 
-            if scenario_calls:
+        return {
+            "case_id": case["id"],
+            "probes": local_probes,
+            "ingest_latencies": local_ingest_lat,
+            "retrieve_latencies": local_retrieve_lat,
+            "answer_latencies": local_answer_lat,
+            "dropped_rounds": local_dropped,
+            "agent_usage": local_agent_usage,
+            "adapter_memory_usage": local_adapter_mem_usage,
+            "adapter_reported": local_adapter_reported,
+            "proxy_reported": local_proxy_reported,
+            "actual_agent_cost": local_actual_agent_cost,
+            "baseline_tokens": local_baseline_tokens,
+            "rounds_total": local_rounds_total,
+            "calls": scenario_calls,
+        }
+
+    def _commit_case_result(result: dict[str, Any]) -> None:
+        nonlocal rounds_total, agent_usage, adapter_memory_usage, adapter_reported, proxy_reported, actual_agent_cost, baseline_tokens, last_committed_checkpoint
+        with state_lock:
+            probe_records.extend(result["probes"])
+            ingest_latencies.extend(result["ingest_latencies"])
+            retrieve_latencies.extend(result["retrieve_latencies"])
+            answer_latencies.extend(result["answer_latencies"])
+            rounds_total += result["rounds_total"]
+            dropped_rounds.extend(result["dropped_rounds"])
+            agent_usage = agent_usage.add(result["agent_usage"])
+            adapter_memory_usage = adapter_memory_usage.add(result["adapter_memory_usage"])
+            adapter_reported = adapter_reported or result["adapter_reported"]
+            proxy_reported = proxy_reported or result["proxy_reported"]
+            if result["actual_agent_cost"] is not None:
+                actual_agent_cost = (
+                    (actual_agent_cost or 0.0) + result["actual_agent_cost"]
+                )
+            baseline_tokens += result["baseline_tokens"]
+
+            if result["calls"]:
                 with calls_path.open("a", encoding="utf-8") as handle:
-                    for item in scenario_calls:
+                    for item in result["calls"]:
                         handle.write(
                             json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n"
                         )
-            completed_scenarios.append(case["id"])
-            completed_scenario_set.add(case["id"])
+            completed_scenarios.append(result["case_id"])
+            completed_scenario_set.add(result["case_id"])
             last_committed_checkpoint = _build_checkpoint_payload(
                 p_chat=proxy.chat_usage if proxy is not None else Usage(),
                 p_emb=proxy.embedding_usage if proxy is not None else Usage(),
@@ -874,6 +919,54 @@ def _run_single_arm(
                 billing_segments=prior_billing_segments,
             )
             _write_json_atomic(checkpoint_path, last_committed_checkpoint)
+
+    def _run_parallel_case(case: dict[str, Any], plan: list[dict[str, Any]]) -> dict[str, Any]:
+        w_adapter = _build_worker_adapter()
+        w_provider = _build_agent_provider(spec, answer_key)
+        try:
+            res = _execute_case(case, plan, w_adapter, w_provider)
+        finally:
+            w_adapter.close()
+            w_provider.close()
+        _commit_case_result(res)
+        return res
+
+    try:
+        proxy = _build_proxy_for_arm(spec, arm, calls_path)
+        if proxy is not None:
+            proxy_url = proxy.start()
+            os.environ["MEMROI_ACTIVE_PROXY_URL"] = proxy_url
+
+        pending_cases: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        for case in corpus["scenarios"]:
+            if scenario_filter and case["id"] not in scenario_filter:
+                continue
+            if case["id"] in completed_scenario_set:
+                continue
+            plan = public_replay({"stages": case["stages"]})
+            if probe_filter:
+                matching = [
+                    step["probe_id"]
+                    for step in plan
+                    if step["kind"] != "ingest" and step["probe_id"] in probe_filter
+                ]
+                if not matching:
+                    continue
+            pending_cases.append((case, plan))
+
+        concurrency = max(1, int(spec.execution.scenario_concurrency))
+        if concurrency == 1 or len(pending_cases) <= 1:
+            for case, plan in pending_cases:
+                res = _execute_case(case, plan, adapter, provider)
+                _commit_case_result(res)
+        else:
+            with ThreadPoolExecutor(max_workers=concurrency) as executor:
+                futures = [
+                    executor.submit(_run_parallel_case, case, plan)
+                    for case, plan in pending_cases
+                ]
+                for fut in as_completed(futures):
+                    fut.result()
         completed_cleanly = True
     finally:
         seg_proxy_chat = proxy.chat_usage if proxy is not None else Usage()
@@ -883,8 +976,6 @@ def _run_single_arm(
             proxy.stop()
         adapter.close()
         provider.close()
-        if judge_provider is not None:
-            judge_provider.close()
         os.environ.clear()
         os.environ.update(saved_env)
 
@@ -894,6 +985,21 @@ def _run_single_arm(
             current_segment_billing = reconcile_key_usage(billing_before, billing_after)
         else:
             current_segment_billing = {"status": "not_applicable"}
+
+        try:
+            if completed_cleanly and judge is not None:
+                for rec in probe_records:
+                    pid = rec["probe_id"]
+                    goal = str(gold_by_id[pid]["agent_view"]["goal"])
+                    rec["verdict"] = judge.evaluate_probe(
+                        gold_by_id[pid],
+                        rec["answer"],
+                        rubric_probe=rubric_by_id[pid],
+                        goal=goal,
+                    )
+        finally:
+            if judge_provider is not None:
+                judge_provider.close()
 
         if not completed_cleanly and (
             completed_scenarios or (billing_before is not None and keys)
@@ -936,6 +1042,14 @@ def _run_single_arm(
         )
     else:
         billing_summary = current_segment_billing
+
+    # Deterministic corpus order for probes and dropped rounds
+    gold_order = {pid: idx for idx, pid in enumerate(gold_by_id)}
+    probe_records.sort(key=lambda rec: gold_order.get(rec["probe_id"], len(gold_order)))
+    scenario_order = {sc["id"]: idx for idx, sc in enumerate(corpus["scenarios"])}
+    dropped_rounds.sort(
+        key=lambda row: (scenario_order.get(row["scenario_id"], len(scenario_order)), row["round_id"])
+    )
 
     # Combine metrics across probes
     probes_passed = sum(1 for r in probe_records if r["verdict"]["success"])

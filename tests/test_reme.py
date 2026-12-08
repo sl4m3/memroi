@@ -105,7 +105,7 @@ class ReMePayloadTest(unittest.TestCase):
             self.assertEqual(payload["session_id"], adapter._session_id)
             self.assertEqual(
                 [(m["role"], m["name"], m["content"]) for m in payload["messages"]],
-                [("user", "user", "alpha"), ("user", "tool", "beta")],
+                [("user", "user", "alpha"), ("user", "tool", "[tool_result beta]")],
             )
             self.assertTrue(
                 all(re.fullmatch(r".+\+00:00", m["date"]) for m in payload["messages"])
@@ -136,6 +136,24 @@ class ReMePayloadTest(unittest.TestCase):
             adapter.retrieve("q", top_k=8)
         headers = {key.lower() for key in _Capture.received[-1]["headers"]}
         self.assertNotIn("x-reme-api-token", headers)
+
+    def test_tool_result_excerpt_truncation_matches_cc_hook(self):
+        long_user = "u" * 500
+        long_tool = "t" * 500
+        with patch.dict(os.environ, {}, clear=True):
+            adapter = ReMeAdapter(base_url=self.base_url, mode="live")
+            self.assertEqual(adapter.limits["tool_excerpt_chars"], 200)
+            adapter.ingest(
+                [
+                    {"role": "user", "content": long_user},
+                    {"role": "tool", "content": long_tool},
+                ]
+            )
+        msgs = _Capture.received[-1]["payload"]["messages"]
+        self.assertEqual(msgs[0]["content"], long_user)
+        self.assertEqual(msgs[1]["role"], "user")
+        self.assertEqual(msgs[1]["name"], "tool")
+        self.assertEqual(msgs[1]["content"], f"[tool_result {'t' * 200}...]")
 
     def test_retrieve_extracts_metadata_results(self):
         with patch.dict(os.environ, {}, clear=True):

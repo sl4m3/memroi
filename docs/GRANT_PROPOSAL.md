@@ -47,6 +47,7 @@ Before requesting grant funding, we built and tested the complete evaluation sta
 ### WP1 — Full Multi-Repeat Real-Corpus Evaluation Matrix
 - **Deliverable:** Execute `repeats >= 3` across frontier and open agent/memory model pairs on the full 323-round / 24-probe real corpus (`data/memory-lifecycle-2026-11-22/`) for open memory systems (`no_memory`, `raw_history`, `mem0`, `cognee`, `reme`, `hindsight`, `zep`, `claude_mem`), plus community plug-in systems (e.g., Letta / LangMem).
 - **Acceptance criteria:** Every published bundle passes `memroi verify-bundle`, achieves `Cross-arm parity: PASS` where technically supported, and includes per-run `variance` (`mean ± std`) charts in `results/`.
+- **Separate action-task contour:** `tools/run_session_baselines.py` can compile a real-corpus matrix using the protocol-compatible action-task implementation (`no_memory`, `raw_history`, `sqlite_fts5`). Its task/rubric digests and frozen data hashes are recorded in each bundle; any live matrix requires explicit opt-in and a positive budget cap. This contour is reported separately and is not mixed with the `memroi-0.3` station results above.
 
 ### WP2 — Reproducible Single-Command Service Containers (`lab/`)
 - **Deliverable:** Pinned `docker-compose` / OCI definitions and health-wait scripts in `lab/` for every open-source adapter (extending existing `lab/` Mem0 setup to ReMe, Cognee, Hindsight, Zep CE `0.27.2`, Claude-Mem `bun` worker).

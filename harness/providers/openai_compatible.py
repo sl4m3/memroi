@@ -117,6 +117,7 @@ class OpenAICompatibleProvider:
         temperature: float = 0.0,
         route: str | None = None,
         allow_fallbacks: bool = False,
+        service_tier: str | None = None,
         max_retries: int = 2,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -131,6 +132,7 @@ class OpenAICompatibleProvider:
         self.temperature = temperature
         self.route = route
         self.allow_fallbacks = allow_fallbacks
+        self.service_tier = service_tier
         self.max_retries = max(0, int(max_retries))
         self._sleep = sleep_fn
         self._usage = Usage()
@@ -188,7 +190,12 @@ class OpenAICompatibleProvider:
             if self._use_response_format:
                 payload["response_format"] = {"type": "json_object"}
             if self._reasoning_effort:
-                payload["reasoning"] = {"effort": self._reasoning_effort}
+                if "openrouter.ai" in self.base_url.lower():
+                    payload["reasoning"] = {"effort": self._reasoning_effort}
+                else:
+                    payload["reasoning_effort"] = self._reasoning_effort
+            if self.service_tier:
+                payload["service_tier"] = self.service_tier
             try:
                 body = self._post_chat(payload)
                 break

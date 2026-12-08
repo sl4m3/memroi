@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -28,6 +29,9 @@ class ReMeAdapter:
     version = "0.4.2.3"
     docs_url = "https://reme.agentscope.io/en/services"
     license = "Apache-2.0"
+    TOOL_EXCERPT_CHARS = 200
+    _pool_lock = threading.Lock()
+    _pool_counter = 0
 
     def __init__(
         self,
@@ -47,10 +51,16 @@ class ReMeAdapter:
         # Any non-live configuration is an honest in-process fallback.
         self.mode = "live" if configured == "live" else "fallback"
         self.timeout_s = timeout_s
+        raw_pools = os.environ.get("MEMROI_REME_WORKER_POOLS", "").strip()
+        self._worker_pools: list[str] | None = (
+            [str(u).rstrip("/") for u in json.loads(raw_pools)] if raw_pools else None
+        )
+        self._init_done = False
         self._meter = UsageMeter()
         self._store: dict[str, list[str]] = {}
         self._needs_index_wait = False
         self.reset()
+        self._init_done = True
 
     @property
     def fallback(self) -> bool:
@@ -78,11 +88,21 @@ class ReMeAdapter:
             "min_score": 0.0,
             "search_candidates_cap": 200,
             "request_id_max_length": 128,
+            "tool_excerpt_chars": self.TOOL_EXCERPT_CHARS,
+            "official_hook_source": "reme/steps/evolve/auto_memory_cc.py:_TOOL_EXCERPT",
             "index_wait": "unverified",
         }
 
     def reset(self) -> None:
         """Fresh session namespace per scenario; no data survives."""
+        if self._worker_pools:
+            if not self._init_done:
+                self.base_url = self._worker_pools[0]
+            else:
+                with type(self)._pool_lock:
+                    idx = type(self)._pool_counter
+                    type(self)._pool_counter += 1
+                self.base_url = self._worker_pools[idx % len(self._worker_pools)]
         self._session_id = uuid.uuid4().hex
         self._store = {}
         self._needs_index_wait = False
@@ -122,18 +142,23 @@ class ReMeAdapter:
             if raw_role in {"user", "assistant", "system"}:
                 msg_role = raw_role
                 msg_name = str(event.get("name") or raw_role)
+                msg_content = content
             else:
                 msg_role = "user"
                 tool_name = str(event.get("tool_name") or "").strip()
                 msg_name = str(
                     event.get("name") or (f"tool:{tool_name}" if tool_name else raw_role)
                 )
+                excerpt = content.strip()
+                if len(excerpt) > self.TOOL_EXCERPT_CHARS:
+                    excerpt = f"{excerpt[:self.TOOL_EXCERPT_CHARS]}..."
+                msg_content = f"[tool_result {excerpt}]"
             messages.append(
                 {
                     "id": str(event.get("id") or uuid.uuid4().hex),
                     "role": msg_role,
                     "name": msg_name,
-                    "content": content,
+                    "content": msg_content,
                     "date": now_iso,
                     "timestamp": now_iso,
                 }

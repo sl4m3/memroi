@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -27,6 +28,7 @@ class HindsightAdapter:
     version = "1.2.3"
     license = "MIT"
     docs_url = "https://hindsight.ai/oss/developer/api/quickstart"
+    TOOL_RESULT_MAX_CHARS = 2000
 
     def __init__(
         self,
@@ -36,6 +38,8 @@ class HindsightAdapter:
         bank_prefix: str | None = None,
         mode: str | None = None,
         timeout_s: float = 30.0,
+        async_retain: bool | None = None,
+        wait_timeout_s: float | None = None,
     ) -> None:
         self.base_url = (
             base_url
@@ -50,10 +54,21 @@ class HindsightAdapter:
         # Any non-live configuration is an honest in-process fallback.
         self.mode = "live" if configured == "live" else "fallback"
         self.timeout_s = timeout_s
+        if async_retain is None:
+            raw_async = os.environ.get("MEMROI_HINDSIGHT_ASYNC", "").strip().lower()
+            self.async_retain = raw_async in {"1", "true", "yes"}
+        else:
+            self.async_retain = bool(async_retain)
+        if wait_timeout_s is None:
+            raw_wait = os.environ.get("MEMROI_HINDSIGHT_WAIT_TIMEOUT_S", "").strip()
+            self.wait_timeout_s = float(raw_wait) if raw_wait else 1200.0
+        else:
+            self.wait_timeout_s = float(wait_timeout_s)
         self._meter = UsageMeter()
         self._store: dict[str, list[str]] = {}
         self._bank_id = ""
         self._bank_written = False
+        self._pending_operations: list[str] = []
         self.reset()
 
     @property
@@ -83,6 +98,8 @@ class HindsightAdapter:
             "embedding_dimensions_verified": False,
             "vector_extension": "non-pgvector (vchord) needed for pilot dimensions",
             "default_local_embedding_dimensions": 384,
+            "tool_result_max_chars": self.TOOL_RESULT_MAX_CHARS,
+            "official_hook_source": "hindsight-integrations/openclaw/src/index.ts:TOOL_RESULT_MAX_CHARS",
             # D0 does not document an official health endpoint.
             "health_endpoint": "/health (unverified)",
         }
@@ -97,6 +114,7 @@ class HindsightAdapter:
                 pass
         self._bank_id = f"{self.bank_prefix}-{uuid.uuid4().hex[:12]}"
         self._bank_written = False
+        self._pending_operations = []
         self._store = {}
 
     def _request(
@@ -126,29 +144,100 @@ class HindsightAdapter:
             self._meter.record(body)
         return body
 
+    def _format_event_content(self, event: dict[str, Any]) -> tuple[str, str]:
+        role = str(event.get("role", "user")).strip().lower() or "user"
+        content = str(event.get("content", ""))
+        if role not in {"user", "assistant", "system"} and len(content) > self.TOOL_RESULT_MAX_CHARS:
+            content = f"{content[:self.TOOL_RESULT_MAX_CHARS]}... (truncated)"
+        return role, content
+
     def ingest(self, events: list[dict[str, Any]]) -> None:
-        contents = [str(event.get("content", "")) for event in events]
+        if not events:
+            return
+        formatted = [self._format_event_content(event) for event in events]
         if self.fallback:
-            self._store.setdefault(self._bank_id, []).extend(contents)
+            self._store.setdefault(self._bank_id, []).extend(
+                content for _, content in formatted
+            )
             self._bank_written = True
             return
         timestamp = datetime.now(timezone.utc).isoformat()
+        if len(formatted) == 1:
+            context, doc_content = formatted[0]
+        else:
+            doc_content = "\n".join(
+                f"{role}: {content}" for role, content in formatted
+            )
+            context = "round"
         items = [
             {
-                "content": content,
-                "context": str(event.get("role", "user")),
+                "content": doc_content,
+                "context": context,
                 "document_id": uuid.uuid4().hex,
                 "timestamp": timestamp,
             }
-            for event, content in zip(events, contents)
         ]
-        # Synchronous retain; async operation polling is deferred to live.
-        self._request(
+        # Synchronous retain by default; opt-in async + operation polling via MEMROI_HINDSIGHT_ASYNC=1.
+        response = self._request(
             "POST",
             f"/v1/default/banks/{self._bank_id}/memories",
-            {"async": False, "items": items},
+            {"async": self.async_retain, "items": items},
         )
+        if self.async_retain and isinstance(response, dict):
+            op_id = response.get("operation_id")
+            if isinstance(op_id, str) and op_id:
+                self._pending_operations.append(op_id)
+            op_ids = response.get("operation_ids")
+            if isinstance(op_ids, list):
+                for item in op_ids:
+                    if isinstance(item, str) and item:
+                        self._pending_operations.append(item)
         self._bank_written = True
+
+    def _wait_for_operations(self) -> None:
+        if self.fallback or not self.async_retain or not self._bank_written:
+            return
+        deadline = time.monotonic() + max(1.0, self.wait_timeout_s)
+        while time.monotonic() < deadline:
+            remaining: list[str] = []
+            for op_id in self._pending_operations:
+                status_resp = self._request(
+                    "GET",
+                    f"/v1/default/banks/{self._bank_id}/operations/{op_id}",
+                )
+                status = (
+                    str(status_resp.get("status", "")).lower()
+                    if isinstance(status_resp, dict)
+                    else ""
+                )
+                if status in {"failed", "cancelled"}:
+                    err = (
+                        status_resp.get("error_message", "")
+                        if isinstance(status_resp, dict)
+                        else ""
+                    )
+                    raise RuntimeError(f"hindsight operation {op_id} {status}: {err}")
+                if status not in {"completed", "not_found"}:
+                    remaining.append(op_id)
+            self._pending_operations = remaining
+            if not self._pending_operations:
+                listed = self._request(
+                    "GET",
+                    f"/v1/default/banks/{self._bank_id}/operations?limit=100",
+                )
+                ops = listed.get("operations", []) if isinstance(listed, dict) else []
+                active = [
+                    op
+                    for op in ops
+                    if isinstance(op, dict)
+                    and str(op.get("status", "")).lower() in {"pending", "processing"}
+                ]
+                if not active:
+                    return
+            time.sleep(0.5)
+        raise RuntimeError(
+            f"hindsight timed out waiting for operations in bank {self._bank_id}"
+        )
 
     def retrieve(self, query: str, top_k: int = 8) -> list[str]:
         if self.fallback:
@@ -160,6 +249,7 @@ class HindsightAdapter:
             ]
             scored.sort(key=lambda row: (-row[0], row[1]))
             return [item for _, _, item in scored[: max(0, top_k)]]
+        self._wait_for_operations()
         # No native top_k: budget + max_tokens is a token budget, not a rank.
         response = self._request(
             "POST",

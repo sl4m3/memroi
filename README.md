@@ -77,6 +77,36 @@ value can be `>1.0`: the metered prompt includes system and agent-view
 overhead that the baseline estimate does not count. The baseline and the
 input-token formula are correct; this is not a metric error.
 
+## Action-task session baselines
+
+A separate, additive contour runs the same action-task protocol as the
+LedgerMind benchmark: a system prompt, a compact task JSON user message, then
+alternating assistant action JSON and user action-result JSON messages. Memory
+is injected inside `action_history` immediately after `initial_observation`;
+there are no developer messages, reminder tags or JSON suffixes. Actions use
+the v3 envelope (`action`, `parameters`, `summary`), `finish` is always last
+and carries all requested fields, and scoring uses typed assertion rules with
+`correct` / `incorrect` / `manual_review` statuses (a review is not a success).
+
+Three arms are available: `no_memory`, `raw_history` (one compact event chunk,
+bounded by `context_budget_tokens`, no silent truncation) and `sqlite_fts5`
+(local FTS5, `top_k=8`, whole-record snippets in a 4096-token injection).
+Runs are offline by default with a recording mock provider; live Chat
+Completions require explicit `mode: live`, `allow_live`, a model, a positive
+budget cap and `max_calls`, with a budget check before every call.
+
+```bash
+python tools/run_session_baselines.py --config examples/session-baselines/mini.json
+```
+
+Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl` and
+`calls.jsonl`; these bundles use a dedicated `verify_action_bundle` checker,
+not the legacy `verify_bundle`. The mini config is an offline self-test: its
+task/rubric are derived from public rubric fields (`task_derived: true`), not
+an accuracy result. The real corpus keeps its frozen `action_task` and
+`assertion_rubric`. The protocol is a compatible reimplementation in MemROI;
+no LedgerMind source is imported.
+
 ## What is not measured
 
 - Open-ended prose quality or general helpfulness.
@@ -193,6 +223,7 @@ PASS`, all bundles `[PASS]` under `memroi verify-bundle`):
   *(operational & metering verification on the 3-probe CC0 suite; full
   323-round real-corpus runs with `repeats >= 3` are planned next)*.
 - Technical architecture & findings: [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md)
+- Memory system architecture profiles & failure-mode analysis: [docs/SYSTEM_PROFILES.md](docs/SYSTEM_PROFILES.md)
 - Open-research & v1.0 grant proposal: [docs/GRANT_PROPOSAL.md](docs/GRANT_PROPOSAL.md)
 
 `raw_history` needs no keys. The `mem0` adapter is a thin standard-library

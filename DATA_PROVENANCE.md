@@ -9,7 +9,7 @@ development set, not a held-out test set.
 | Property | Value |
 |---|---|
 | Original file digest (SHA-256, not published) | `1fd4d52163294f166fd481569bb6ab3f5654852ad0e3bdace72f74ce6158934f` |
-| Published derivative file digest | `b4cc24371288836d910c0daab1c364c6e2f5d6c345a5319d31764b54adb7df2e` |
+| Published derivative file digest | `08629003dc847e3fa749beb110077c85f429bbf5d04425dfec7ece33c35c919f` |
 | Scenarios | 12 |
 | Probes | 24 |
 | Checked fields | 73 |

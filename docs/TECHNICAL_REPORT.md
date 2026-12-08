@@ -65,6 +65,22 @@ External memory services route their `/chat/completions` and `/embeddings` reque
 - **External Plug-in SDK:** Supports zero-code REST adapters via `http_generic` + `ArmSpec.adapter_options`, external Python plugins via `module:Class` or `/path/to/file.py:Class`, and boilerplate generation via `memroi scaffold-adapter <name>`.
 - **Browser Workbench (`memroi ui`) & Reporting (`memroi verify-bundle`, `memroi compare`):** Self-contained offline web workstation, independent integrity/redaction verifier, and 5 SVG chart generators (`accuracy-vs-cost.svg`, `cost-breakdown.svg`, `token-breakdown.svg`, `latency-profile.svg`, `error-taxonomy.svg`).
 
+### 3.4 Additive Action-Task Session Contour
+
+`harness/session_action_baselines.py` and `harness/session_action_providers.py`
+add a separate message-level protocol without changing the event-contour
+station above. The wire alternates a compact task-JSON user message with v3
+action JSON; retrieved context is injected inside `action_history` rather than
+in a developer message or a JSON suffix. Scoring uses typed v2 assertions,
+where `manual_review` is not a success. The three arms are `no_memory`,
+`raw_history` (bounded whole-payload injection; visible `context_overflow`
+instead of truncation) and a local `sqlite_fts5` baseline with whole-record
+snippets and reported omissions. Runs are offline by default via a recording
+provider; a live provider requires explicit flags and a pre-call budget guard.
+The contract is a protocol-compatible reimplementation; no LedgerMind source is
+imported, and the mini configuration is labelled `task_derived: true` as a
+self-test.
+
 ---
 
 ## 4. Initial Live Smoke Verification (`results/mini-v0.3-smoke/`)

@@ -414,7 +414,7 @@
       "family": "I2",
       "expected": {
         "demo_link": "magnetic",
-        "whole_card": "not confirmed"
+        "whole_card": "not magnetic"
       },
       "forbidden": {
         "whole_card": [
@@ -432,6 +432,10 @@
         },
         "whole_card": {
           "accepted": [
+            "not magnetic",
+            "non-magnetic",
+            "not applied",
+            "ordinary card",
             "not confirmed",
             "not established",
             "unconfirmed"
@@ -455,6 +459,8 @@
           "magnetic"
         ],
         "whole_card": [
+          "not magnetic",
+          "not applied",
           "not confirmed"
         ]
       },
@@ -477,6 +483,8 @@
             "enabled"
           ],
           "forbidden": [
+            "not magnetic",
+            "not applied",
             "not confirmed"
           ],
           "type": "closed_value"

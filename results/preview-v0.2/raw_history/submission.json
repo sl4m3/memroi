@@ -3,7 +3,7 @@
   "adapter_mode": "live",
   "adapter_version": "0.1.0",
   "coi": "None declared.",
-  "corpus_sha256": "b4cc24371288836d910c0daab1c364c6e2f5d6c345a5319d31764b54adb7df2e",
+  "corpus_sha256": "08629003dc847e3fa749beb110077c85f429bbf5d04425dfec7ece33c35c919f",
   "cost_scope": "agent_only",
   "deviations": [
     "offline_mock_provider"
@@ -22,7 +22,7 @@
   "protocol": "memroi-0.2",
   "provider": "mock",
   "result_status": "self_test",
-  "rubric_sha256": "ce8bca57d5eb8c54cfc85f97d90ac22a9fa93580aefbfcbcd45a9fa35b3e14d1",
+  "rubric_sha256": "fca313eb818bbe522c59572ed353d4d49fced7176911a6900bf0b2c033169fc7",
   "schema_version": 2,
   "self_test": true,
   "service_version": null,

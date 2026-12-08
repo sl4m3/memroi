@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **Action-task session baselines (`harness/session_action_baselines.py`,
+  `harness/session_action_providers.py`, `tools/run_session_baselines.py`):**
+  additive message-level action protocol with memory injection inside
+  `action_history`, strict v3 JSON-schema output, deterministic simulator,
+  typed v2 assertion scoring, three arms (`no_memory`, `raw_history`,
+  `sqlite_fts5`), offline recording mock by default and a gated live provider
+  with a pre-call budget guard. New `examples/session-baselines/mini.json`
+  and lightweight per-bundle verifier.
+- **Removed the Claude Code host adapter:** deleted the Claude Code hooks
+  adapter module, its tests and the CLI hook simulator document;
+  removed the arm from the registry, all 14 presets and their tests, and
+  deleted the `LocalProductHarness` orchestration block from
+  `tools/run_memory_lifecycle.py`. `claude-mem` remains an ordinary memory
+  adapter.
+
 ## 0.3.0 — 2026-12-06
 
 Scientific benchmark station, plug-in SDK, browser workbench, multi-run variance,

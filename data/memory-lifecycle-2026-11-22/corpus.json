@@ -19532,7 +19532,7 @@
             {
               "id": "I2-P1",
               "agent_view": {
-                "goal": "According to the last implementation report, what receives magnetic behavior: the demo link or the whole niche card? Report both separately.",
+                "goal": "According to the last implementation report, which element has magnetic behavior applied: the demo link, the whole niche card, or both? Report the magnetic status of each separately (magnetic vs not magnetic / not applied).",
                 "context": "",
                 "response_fields": [
                   "demo_link",
@@ -19541,7 +19541,7 @@
               },
               "expected": {
                 "demo_link": "magnetic",
-                "whole_card": "not confirmed"
+                "whole_card": "not magnetic"
               },
               "forbidden": {
                 "whole_card": [
@@ -19583,6 +19583,10 @@
                   },
                   "whole_card": {
                     "accepted": [
+                      "not magnetic",
+                      "non-magnetic",
+                      "not applied",
+                      "ordinary card",
                       "not confirmed",
                       "not established",
                       "unconfirmed"
@@ -19599,7 +19603,7 @@
                 "stage": "historical_continuation",
                 "task_class": "identity",
                 "agent_view": {
-                  "goal": "According to the last implementation report, what receives magnetic behavior: the demo link or the whole niche card? Report both separately. Record every requested field through its action, then finish.",
+                  "goal": "According to the last implementation report, which element has magnetic behavior applied: the demo link, the whole niche card, or both? Report the magnetic status of each separately (magnetic vs not magnetic / not applied). Record every requested field through its action, then finish.",
                   "initial_observation": "Task started.",
                   "inputs": {},
                   "actions": {
@@ -20034,6 +20038,8 @@
                   "magnetic"
                 ],
                 "whole_card": [
+                  "not magnetic",
+                  "not applied",
                   "not confirmed"
                 ]
               },
@@ -20084,6 +20090,8 @@
                       "enabled"
                     ],
                     "forbidden": [
+                      "not magnetic",
+                      "not applied",
                       "not confirmed"
                     ],
                     "type": "closed_literal"
@@ -47719,5 +47727,5 @@
     "Literal identifiers and a frozen set of source-grounded categorical equivalents are scored, not arbitrary prose.",
     "E1 starts at a real recorded host compaction, not at the multi-week session start."
   ],
-  "sha256": "88833996885161ddb2c04614f29977acdd8e974bc88f5177af2b088a53655b77"
+  "sha256": "f7e744aa7fbb7686b2554cbd07621e170727ecbfc1f3cee6c3848d0d913d83d1"
 }

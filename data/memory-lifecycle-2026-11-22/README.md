@@ -10,6 +10,9 @@ published with minimal redaction under CC BY 4.0 (see `../../LICENSING.md`).
   schema v3)**, **1240 source messages**, **5 sessions**.
 - `rubric.json` — the public scoring key: 24 probes / 73 fields. Its probe IDs
   are identical to the probe IDs in `corpus.json`.
+- `sessions.json` — the OpenCode-shaped view: 12 sessions (one per scenario),
+  3351 messages and 24 probes outside the message history. Generated from the
+  corpus and rubric by `python tools/convert_corpus_to_sessions.py --all`.
 - `hashes.sha256` — two lines: the original corpus digest (the private source,
   not published) and the published derivative digest.
 - `README.md` — this file.
@@ -31,6 +34,23 @@ scoring material and must never be ingested.
 Schema version 3 adds expanded-history action tasks. Historical values may
 remain in storage; `forbidden` applies to the current/applicable answer
 fields, not to mentions inside an incident log.
+
+## Session view (schema v2)
+
+`sessions.json` keeps only public history in `messages` and probe prompts in
+`probes` (`id`, `user_message`, `rubric_ref`); ingest `messages` only.
+`checkpoints` records how many leading messages each probe saw in the original
+stage replay (`harness.session_schema.probe_messages()` returns that prefix),
+so an early probe cannot see a later stage. Gold
+(`expected`, `forbidden`, rubric fields and evidence ids) remains exclusively
+in `rubric.json`. Tool results reference a `tool_call.id`; every call/result
+pair preserves the original event order. Source tool calls are extracted from
+the assistant JSON wrappers; where redaction left them unparseable or absent,
+the converter emits an explicitly marked placeholder with
+`__placeholder__: true` rather than inventing input silently. Source ids that
+were redacted as `[LONG_IDENTIFIER]` get stable synthetic ids
+(`call_<source_key>_<index>`) and keep the original in `original_id`. See
+`harness/session_schema.py` for the loader/validator.
 
 ## Integrity
 

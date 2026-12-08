@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -26,6 +27,8 @@ class CogneeAdapter:
     version = "1.6.10"
     docs_url = "https://docs.cognee.ai/api-reference/introduction"
     license = "Apache-2.0"
+    _pool_lock = threading.Lock()
+    _pool_counter = 0
 
     def __init__(
         self,
@@ -55,9 +58,15 @@ class CogneeAdapter:
             not bool(self.api_key) if only_context is None else only_context
         )
         self.timeout_s = timeout_s
+        raw_pools = os.environ.get("MEMROI_COGNEE_WORKER_POOLS", "").strip()
+        self._worker_pools: list[str] | None = (
+            [str(u).rstrip("/") for u in json.loads(raw_pools)] if raw_pools else None
+        )
+        self._init_done = False
         self._meter = UsageMeter()
         self._store: dict[str, list[str]] = {}
         self.reset()
+        self._init_done = True
 
     @property
     def fallback(self) -> bool:
@@ -83,6 +92,14 @@ class CogneeAdapter:
 
     def reset(self) -> None:
         """Fresh dataset namespace per scenario; no data survives."""
+        if self._worker_pools:
+            if not self._init_done:
+                self.base_url = self._worker_pools[0]
+            else:
+                with type(self)._pool_lock:
+                    idx = type(self)._pool_counter
+                    type(self)._pool_counter += 1
+                self.base_url = self._worker_pools[idx % len(self._worker_pools)]
         self.dataset = f"{self.dataset_prefix}-{uuid.uuid4().hex[:12]}"
         self._store = {}
 
@@ -97,8 +114,15 @@ class CogneeAdapter:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace").strip()
+                if raw_err:
+                    detail = f": {' '.join(raw_err.split())[:240]}"
+            except OSError:
+                pass
             raise RuntimeError(
-                f"cognee request to {request.full_url} failed with HTTP {exc.code}"
+                f"cognee request to {request.full_url} failed with HTTP {exc.code}{detail}"
             ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise RuntimeError(f"cognee request to {request.full_url} failed") from exc
@@ -134,19 +158,27 @@ class CogneeAdapter:
         return self._open(request)
 
     def ingest(self, events: list[dict[str, Any]]) -> None:
+        if not events:
+            return
         contents = [str(event.get("content", "")) for event in events]
         if self.fallback:
             self._store.setdefault(self.dataset, []).extend(contents)
             return
         # No session_id: with it Cognee only fills a session cache and files
         # are silently not parsed (HTTP 200 "session_stored", see D0).
-        fields = [("raw_data", content) for content in contents]
-        fields.extend(
-            [
-                ("datasetName", self.dataset),
-                ("run_in_background", "false"),
-            ]
+        doc_content = (
+            contents[0]
+            if len(events) == 1
+            else "\n".join(
+                f"{event.get('role', 'user')}: {content}"
+                for event, content in zip(events, contents)
+            )
         )
+        fields = [
+            ("raw_data", doc_content),
+            ("datasetName", self.dataset),
+            ("run_in_background", "false"),
+        ]
         self._post_multipart("/api/v1/remember", fields)
 
     def retrieve(self, query: str, top_k: int = 8) -> list[str]:

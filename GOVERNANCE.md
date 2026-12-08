@@ -8,6 +8,18 @@ MemROI measures a question, not a vendor. The eight v0.2 arms —
 attempt limit and metering boundary. No arm has a privileged path, budget,
 data or retrieval setting. The harness works without any commercial product.
 
+## Separate action-task contour
+
+The action-task session baselines are an additive contour, not a replacement
+for the event-contour results above. They reimplement a public protocol
+compatibly in MemROI; no LedgerMind lab code is imported at runtime. The real
+corpus keeps its frozen `action_task` / `assertion_rubric` and the six frozen
+data-file hashes are rechecked after every run. The mini config is an offline
+self-test with render-time derived tasks (`task_derived: true`) and a recording
+provider; it is never presented as an accuracy measurement. Any live run needs
+explicit flags and a positive budget cap, and its bundle records the provider
+name, token method and both prompt/catalogue digests.
+
 ## Conflict of interest
 
 Stanislav, the project owner, also maintains LedgerMind. Its `local/` is

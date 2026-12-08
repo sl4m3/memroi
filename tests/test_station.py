@@ -687,6 +687,43 @@ class StationEndToEndTest(unittest.TestCase):
             md = render_markdown(compare_bundles([arm_dir], verify=True))
             self.assertIn("Dropped Rounds", md)
 
+    def test_parallel_scenario_concurrency_preserves_order_and_verifies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            from harness.bundle_verify import verify_bundle
+            from harness.spec import experiment_spec_from_dict
+            from harness.station import run_experiment
+
+            spec = experiment_spec_from_dict(
+                {
+                    "name": "par-exp",
+                    "suite": "real",
+                    "scenario_filter": ["I1", "I2"],
+                    "agent_llm": {"provider": "mock"},
+                    "memory_llm": {"provider": "mock"},
+                    "execution": {
+                        "agent_mode": "action_loop",
+                        "ingest_granularity": "round",
+                        "scenario_concurrency": 2,
+                    },
+                    "arms": [{"adapter": "sqlite_fts5", "mode": "live"}],
+                }
+            )
+            out_dir = Path(tmp) / "runs"
+            res = run_experiment(spec, out_dir)
+            m = res["arms"][0]
+            self.assertEqual(m["probes_total"], 4)
+            arm_dir = out_dir / "par-exp" / "sqlite_fts5"
+            probe_rows = [
+                json.loads(line)
+                for line in (arm_dir / "probes.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                [r["probe_id"] for r in probe_rows],
+                ["I1-P1", "I1-P2", "I2-P1", "I2-P2"],
+            )
+            self.assertTrue(verify_bundle(arm_dir).ok)
+
 
 if __name__ == "__main__":
     unittest.main()
