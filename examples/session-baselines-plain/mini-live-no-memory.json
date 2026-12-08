@@ -1,9 +1,0 @@
-{
-  "schema_version": 1,
-  "name": "mini-plain-live-no-memory",
-  "preset": "presets/calibration.json",
-  "out_dir": "../memroi-runs/session-plain-mini-no-memory",
-  "mode": "live",
-  "arms": ["no_memory"],
-  "allow_live": true
-}

@@ -1,9 +1,0 @@
-{
-  "schema_version": 1,
-  "name": "real-plain-live-no-memory",
-  "preset": "presets/all.json",
-  "out_dir": "../memroi-runs/session-plain-real-no-memory",
-  "mode": "live",
-  "arms": ["no_memory"],
-  "allow_live": true
-}

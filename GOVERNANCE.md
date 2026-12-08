@@ -1,66 +1,213 @@
-# Governance — MemROI v0.2
+# Governance — MemROI Standard
 
-## Neutrality
+## Model
 
-MemROI measures a question, not a vendor. The eight v0.2 arms —
-`raw_history`, `mem0`, `reme`, `cognee`, `hindsight`, `supermemory_local`,
-`claude_mem` and `ledgermind` — use the same corpus, rubric, evaluator,
-attempt limit and metering boundary. No arm has a privileged path, budget,
-data or retrieval setting. The harness works without any commercial product.
+MemROI is an audited public leaderboard with a single steward. The
+maintainer (Stanislav, the project owner) holds sole control of the
+rulebook, this document, and listing decisions. Credibility does not
+come from an independent institution; it comes from reproducibility:
 
-## Separate action-task contour
+- every listed result is backed by a public bundle;
+- the deterministic verifier recomputes scores from `probes.jsonl`
+  without trusting the author of the bundle, and anyone can run it;
+- season rules are frozen before the season and never changed
+  retroactively, so no result can be rescored after the fact;
+- disputes, audit outcomes, and sanctions are published with reasons.
 
-The action-task session baselines are an additive contour, not a replacement
-for the event-contour results above. They reimplement a public protocol
-compatibly in MemROI; no LedgerMind lab code is imported at runtime. The real
-corpus keeps its frozen `action_task` / `assertion_rubric` and the six frozen
-data-file hashes are rechecked after every run. The mini config is an offline
-self-test with render-time derived tasks (`task_derived: true`) and a recording
-provider; it is never presented as an accuracy measurement. Any live run needs
-explicit flags and a positive budget cap, and its bundle records the provider
-name, token method and both prompt/catalogue digests.
+If the steward abandons the project or violates the published
+season rulebook, forking the standard is legitimate: everything is
+openly licensed precisely so the community is never locked in.
 
-## Conflict of interest
+## Equal treatment — no exceptions
 
-Stanislav, the project owner, also maintains LedgerMind. Its `local/` is
-BUSL-1.1, its Rust Core is closed, and any live run is owner-only. An archived
-pilot arm used it. This is disclosed here, in `README.md` (`Author &
-Disclosure`), in `THIRD_PARTY_NOTICES.md`, and at the top of the pilot
-appendix. The pilot is an internal author's run, explicitly not a leaderboard.
-No v0.2 preview bundle is a competitive result, and no live LedgerMind result
-is published. Reviewers should treat any neutrality claim as a claim about the
-protocol, not about the author's affiliations.
+Every measured system participates under identical rules, tiers,
+and dispute rights. This includes LedgerMind, maintained by the
+steward alongside MemROI. There is no exhibition-only status, no
+special scrutiny tier for any individual arm, and no recusal
+regime: a dispute about LedgerMind follows the same process, on
+the same evidence, as a dispute about any other system.
 
-## Parity rule
+What protects the leaderboard is uniformity, not exemptions:
 
-A submitted result is valid only if it uses the published corpus, public
-rubric, declared model and prompt hash, fixed budget, `top_k=8`, single
-attempt, shared metering and the published evaluator. Any deviation belongs
-in `deviations[]`; undisclosed deviation is grounds for withdrawal. Fallback
-and mock modes are never parity: preview bundles carry
-`parity_status: "non-parity"` and `result_status: "self_test"`.
+- the **Gold tier requires independent reproduction by a third
+  party for every arm without exception** — including LedgerMind.
+  Until reproduced, an arm stays at Silver like any other;
+- any challenger can reproduce any listed result from its public
+  bundle and the open verifier, and a demonstrated mismatch moves
+  the result under the same sanctions ladder as everyone else.
 
-There is no v0.2 leaderboard. Live smoke and real bundles are deferred to
-v0.2.x, after pinned images, keys and an approved budget exist, and only after
-independent runs. A public comparison would require external reproduction and
-variance, which are goals for v1.0.
+Reviewers should treat neutrality claims as claims about the
+protocol and the published procedure, not about the author's
+affiliations.
 
-## Dispute process
+## Conflict of interest (disclosed)
 
-1. Open an issue with the probe id, the disputed field and the recorded
-   answer.
-2. The maintainer responds with the rubric entry and normalisation rule.
-3. If the rubric itself is wrong, corrected gold is published as a new
-   protocol version; past results are not silently rescored.
-4. Unresolved disputes are recorded in `CHANGELOG.md` with both readings.
+Stanislav, the project owner, also maintains LedgerMind. Its
+`local/` is BUSL-1.1, its Rust Core is closed, and any live run is
+owner-only. This is disclosed here, in `README.md`
+(`Author & Disclosure`), in `THIRD_PARTY_NOTICES.md`, and at the top
+of the archived pilot appendix. The archived pilot is an internal
+author's run, explicitly not a leaderboard. No v0.2 preview bundle
+is a competitive result.
 
-## Advisory board
+The disclosure is a statement of fact for reviewers, not a request
+for trust: the safeguard is that every rule below applies to
+LedgerMind exactly as written for everyone else.
 
-v1.0 will establish an advisory board with at least one member unaffiliated
-with the author and with any measured system. Until then, governance is the
-owner's responsibility and this disclosure is the safeguard.
+## Roles
 
-## Changes to the protocol
+One person wears three procedural hats, each with a published
+checklist and a public log entry, so no step is invisible:
 
-Protocol changes require a version bump, an updated `CITATION.cff`, and a
-migration note in `CHANGELOG.md`. Scoring changes are never applied retroactively.
+- **Steward** — owns the rulebook, season calendar, and final
+  listing decisions, always with a written rationale.
+- **Auditor** — runs the deterministic verifier on every bundle;
+  human review covers exceptions only (parity deviations, metering
+  anomalies, adapter code/config disclosure).
+- **Registrar** — maintains the submission registry and audit log,
+  assigns trust tiers, and opens challenge windows.
+
+An advisory board may be established (see `README` roadmap). Its
+members are unaffiliated with the author and with any measured
+system. The board is consultative: opinions are published, it
+holds no veto, and it grants no exceptions. Final decisions remain
+the steward's, with reasons on record.
+
+## Seasons and the rulebook
+
+- Each leaderboard season runs under one frozen rulebook version
+  (`RULES-<season>.md` in this repository): protocol version,
+  divisions, corpus and held-out commitments, budgets, tiers,
+  and procedures.
+- Protocol changes require a version bump, an updated
+  `CITATION.cff`, and a migration note in `CHANGELOG.md`.
+- Scoring changes are never applied retroactively. Mid-season
+  corrections are limited to public errata that do not change any
+  recorded score; anything else waits for the next season.
+- Season dates, held-out rotation dates, and challenge windows
+  are announced before the season starts.
+
+## Submissions and trust tiers
+
+A valid submission uses the published corpus and rubric for its
+division, a declared model and prompt hash, the fixed budget and
+attempt limits of the season rulebook, shared metering, and the
+published evaluator. Any deviation belongs in `deviations[]`;
+an undisclosed deviation is grounds for withdrawal. Fallback and
+mock modes are never parity: offline bundles carry
+`parity_status: "non-parity"` and `result_status: "self_test"`
+and are not leaderboard entries.
+
+Trust tiers (uniform for all arms):
+
+- **Gold** — public bundle passes the deterministic verifier,
+  metering scope is declared per the rulebook, and the result
+  has been independently reproduced by a third party who is not
+  the submitter. Reproduction may be voluntary or bounty-funded
+  (below); without it the result is not Gold.
+- **Silver** — public bundle passes the deterministic verifier
+  and metering scope is declared, but no independent
+  reproduction yet.
+- **Bronze** — self-reported metrics without a public bundle.
+  Displayed only with an explicit unverified label; never mixed
+  into headline rankings with Gold/Silver.
+
+Entry to the leaderboard is free. Submitters pay for their own
+runs. Reproduction costs are covered by the published bounty
+program when funded; the budget and payouts are public.
+
+## Challenge and dispute process
+
+Any participant or reader may challenge any listed result:
+
+1. Within the season's published challenge window (default
+   14 days from listing), open an issue with the probe id, the
+   disputed field, and the recorded answer — or a reproduction
+   bundle demonstrating a mismatch.
+2. The steward responds with the rubric entry and normalisation
+   rule, and with the verifier output on the challenged bundle.
+3. If the rubric itself is wrong, corrected gold is published as
+   a new protocol version; past results are not silently
+   rescored.
+4. One appeal is allowed with new evidence (for example, an
+   independent reproduction). Unresolved disputes are recorded
+   in `CHANGELOG.md` and the audit log with both readings.
+
+Outcomes — upheld, corrected, downgraded, withdrawn — are entered
+in the audit log with evidence. The same process applies to every
+arm, including the steward's own.
+
+## Sanctions
+
+Applied uniformly, in escalating order, each with a published
+rationale: warning → trust-tier downgrade → withdrawal from the
+season → ban from the next season. Undisclosed parity deviations,
+hardcoding of probe ids or answers, and non-reproducible Gold
+claims are sanctionable offences; a reproduction mismatch ends
+the tier claim, whoever the arm belongs to.
+
+## Private held-out custody (hash commitment)
+
+Private held-out sets are committed before each season:
+
+- SHA-256 digests of every private set are published before the
+  season starts; the sets themselves stay secret.
+- After the season, the sets are revealed. Anyone can recompute
+  the digests and confirm the sets were not altered mid-season.
+- Rotation dates are pre-announced in the rulebook. Burning a
+  set early (e.g. after a suspected leak) is a public act with a
+  stated reason; the commitment digest still anchors what was
+  committed.
+
+The steward is the sole custodian. The commitment scheme bounds
+what custody can do: sets cannot be swapped retroactively, and
+rotation limits the value of any leak.
+
+## Money and bounties
+
+- Leaderboard entry is free; pay-to-list does not exist.
+- Reproduction bounties pay third parties — never the submitter —
+  for a verified reproduction of a listed arm. Rates, budget,
+  and payouts are published; unfunded periods simply leave
+  results at Silver.
+- Grants and sponsorships, if accepted, are disclosed with their
+  conditions. No sponsor gets rule, tier, or listing privileges.
+
+## Transparency artifacts
+
+Per season, the following are public in this repository:
+
+- the frozen rulebook (`RULES-<season>.md`) and its digests;
+- held-out commitment digests and, after the season, the sets;
+- the submission registry with tiers and metering scopes;
+- `AUDIT_LOG.md`: listing decisions, challenges, sanctions, and
+  reproduction reports, each with evidence links.
+
+## Succession
+
+Sole control is a known bus-factor risk. A successor steward is
+designated in project records outside this file, with transfer
+of repository, domain, trademark, and accounts triggered by
+abandonment or incapacity. Until a transfer, "the community can
+fork" (see Model) is the standing safeguard, and it is stated
+plainly so participants can judge the risk themselves.
+
+## The action-task protocol
+
+MemROI has a single protocol: the Codex-style action-task session
+protocol (system prompt, compact task JSON, alternating assistant
+action JSON and user action-result JSON, memory injected inside
+`action_history`). All other historical contours were removed in
+the single-path consolidation; past releases remain in git history
+and `CHANGELOG.md` as history, not as runnable paths.
+
+The protocol is reimplemented compatibly in MemROI from the
+observable wire contract; no LedgerMind lab code is imported at
+runtime. The real corpus keeps its frozen `action_task` /
+`assertion_rubric` and the six frozen data-file hashes are
+rechecked after every run. The mini config is an offline
+self-test with render-time derived tasks (`task_derived: true`)
+and a recording provider; it is never presented as an accuracy
+measurement. Any live run needs explicit flags and a positive
+budget cap, and its bundle records the provider name, token
+method and both prompt/catalogue digests.

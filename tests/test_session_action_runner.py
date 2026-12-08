@@ -393,7 +393,7 @@ def test_live_payload_has_route_reasoning_and_usage(monkeypatch) -> None:
     task, contract = _mini_task_and_contract()
     provider = OpenAICompatibleChatProvider(
         base_url="https://openrouter.ai/api/v1",
-        model="meta/muse-ember",
+        model="meta/muse-ember-1.1:free",
         api_key_env="MEMROI_PAYLOAD_TEST_KEY",
         guard=BudgetGuard(max_calls=2, budget_cap_usd=1.0),
         reasoning_effort="low",
@@ -465,7 +465,7 @@ def test_live_retries_once_without_reasoning_on_http_400(monkeypatch) -> None:
     task, contract = _mini_task_and_contract()
     provider = OpenAICompatibleChatProvider(
         base_url="https://openrouter.ai/api/v1",
-        model="meta/muse-ember",
+        model="meta/muse-ember-1.1:free",
         api_key_env="MEMROI_RETRY_TEST_KEY",
         guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
         reasoning_effort="low",
@@ -505,7 +505,7 @@ def test_action_json_is_parsed_from_prose_thought_and_code_fence(monkeypatch) ->
     ]
     provider = OpenAICompatibleChatProvider(
         base_url="https://openrouter.ai/api/v1",
-        model="meta/muse-ember",
+        model="meta/muse-ember-1.1:free",
         api_key_env="MEMROI_PARSE_TEST_KEY",
         guard=BudgetGuard(max_calls=3, budget_cap_usd=1.0),
         reasoning_effort="low",
@@ -556,7 +556,7 @@ def test_length_finish_reason_does_not_mask_invalid_action_json(monkeypatch) -> 
     )
     provider = OpenAICompatibleChatProvider(
         base_url="https://openrouter.ai/api/v1",
-        model="meta/muse-ember",
+        model="meta/muse-ember-1.1:free",
         api_key_env="MEMROI_LENGTH_TEST_KEY",
         guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
         reasoning_effort="low",
@@ -660,7 +660,7 @@ def test_transient_http_error_retries_then_succeeds(monkeypatch) -> None:
     sleeps: list[float] = []
     provider = OpenAICompatibleChatProvider(
         base_url="https://openrouter.ai/api/v1",
-        model="meta/muse-ember",
+        model="meta/muse-ember-1.1:free",
         api_key_env="MEMROI_TRANSIENT_TEST_KEY",
         guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
         reasoning_effort="low",
@@ -708,7 +708,7 @@ def test_transient_http_error_stops_after_two_retries(monkeypatch) -> None:
     sleeps: list[float] = []
     provider = OpenAICompatibleChatProvider(
         base_url="https://openrouter.ai/api/v1",
-        model="meta/muse-ember",
+        model="meta/muse-ember-1.1:free",
         api_key_env="MEMROI_TRANSIENT_TEST_KEY",
         guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
         reasoning_effort="low",
@@ -728,20 +728,21 @@ def test_transient_http_error_stops_after_two_retries(monkeypatch) -> None:
     assert sleeps == [0.0, 0.0]
     assert len(provider.records) == 3
     assert all(row["status"] == "failed" for row in provider.records)
-    assert provider.guard.calls == 0
+    # The logical call reserved one budget slot up front; its in-call
+    # retries are attempts, not separate reservations.
+    assert provider.guard.calls == 1
 
 
-def test_preset_config_provides_live_constants_and_derived_max_calls(
+def test_live_config_provides_live_constants_and_derived_max_calls(
     tmp_path: Path, monkeypatch
 ) -> None:
     config = runner.load_config(
         ROOT / "examples/session-baselines/mini-live-no-memory.json"
     )
-    assert config["preset"] == "presets/calibration.json"
     assert config["provider"] == "openai_compatible"
-    assert config["model"] == "meta/muse-ember"
-    assert config["base_url"] == "https://openrouter.ai/api/v1"
-    assert config["route"] == "google-vertex/global"
+    assert config["model"] == "muse-ember-1.1"
+    assert config["base_url"] == "https://api.meta.ai/v1"
+    assert config["route"] is None
     assert config["allow_fallbacks"] is False
     assert config["reasoning_effort"] == "low"
     assert config["temperature"] == 0.0
@@ -751,8 +752,8 @@ def test_preset_config_provides_live_constants_and_derived_max_calls(
     assert config["context_budget_tokens"] == 1_000_000
     assert config["memory_injection_budget_tokens"] == 4096
     assert config["top_k"] == 8
-    assert config["input_rate_usd_per_million"] == pytest.approx(0.10)
-    assert config["output_rate_usd_per_million"] == pytest.approx(0.50)
+    assert config["input_rate_usd_per_million"] == pytest.approx(0.07)
+    assert config["output_rate_usd_per_million"] == pytest.approx(0.35)
     assert config["sessions"].endswith("examples/mini-15-rounds/sessions.json")
     assert config["arms"] == ["no_memory"]
     assert config["max_calls"] is None
@@ -760,9 +761,8 @@ def test_preset_config_provides_live_constants_and_derived_max_calls(
         ROOT / "examples/session-baselines/real-live-no-memory.json"
     )
     assert real["sessions"].endswith("data/memory-lifecycle-2026-11-22/sessions.json")
-    assert real["preset"] == "presets/all.json"
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-env-key")
+    monkeypatch.setenv("MODEL_API_KEY", "dummy-env-key")
     monkeypatch.setattr(
         runner,
         "create_chat_provider",
@@ -777,28 +777,26 @@ def test_preset_config_provides_live_constants_and_derived_max_calls(
     assert summary["provider"] == "openai_compatible"
 
 
-def test_config_overlay_overrides_preset_values(tmp_path: Path) -> None:
-    preset_only = runner.load_config(
+def test_config_overlay_overrides_default_values(tmp_path: Path) -> None:
+    base = runner.load_config(
         ROOT / "examples/session-baselines/mini-live-no-memory.json"
     )
-    assert preset_only["reasoning_effort"] == "low"
-    overlay = {
-        "schema_version": 1,
-        "name": "override-test",
-        "preset": "presets/calibration.json",
-        "out_dir": str(tmp_path),
-        "mode": "live",
-        "arms": ["no_memory"],
-        "allow_live": True,
-        "model": "other-model",
-        "reasoning_effort": "minimal",
-    }
+    assert base["reasoning_effort"] == "low"
+    overlay = dict(base)
+    overlay.update(
+        {
+            "name": "override-test",
+            "out_dir": str(tmp_path),
+            "model": "other-model",
+            "reasoning_effort": "minimal",
+        }
+    )
     path = tmp_path / "overlay.json"
     path.write_text(json.dumps(overlay), encoding="utf-8")
     merged = runner.load_config(path)
     assert merged["model"] == "other-model"
     assert merged["reasoning_effort"] == "minimal"
-    assert merged["route"] == "google-vertex/global"
+    assert merged["route"] is None
     assert merged["top_k"] == 8
 
 
@@ -808,11 +806,11 @@ def test_token_file_fallback_never_leaks_into_artifacts(
     token_value = "dummy-token-from-file-for-test"
     token_file = tmp_path / "token.txt"
     token_file.write_text(token_value + "\n", encoding="utf-8")
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("MODEL_API_KEY", raising=False)
     config = runner.load_config(
         ROOT / "examples/session-baselines/mini-live-no-memory.json"
     )
-    config["openrouter_token_file"] = str(token_file)
+    config["provider_token_file"] = str(token_file)
     config["out_dir"] = str(tmp_path / "runs")
     monkeypatch.setattr(
         runner,
@@ -822,7 +820,7 @@ def test_token_file_fallback_never_leaks_into_artifacts(
         ),
     )
     summary = runner.run(config)
-    assert os.environ.get("OPENROUTER_API_KEY") == token_value
+    assert os.environ.get("MODEL_API_KEY") == token_value
     bundle_dir = tmp_path / "runs" / config["name"] / "no_memory"
     for path in [bundle_dir / name for name in BUNDLE_FILES]:
         assert token_value not in path.read_text(encoding="utf-8")

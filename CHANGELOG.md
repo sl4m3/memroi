@@ -2,23 +2,29 @@
 
 ## Unreleased
 
-- **Plain Chat Completions session baselines (canonical basic protocol):**
-  new `harness/session_plain_{protocol,scoring,providers,baselines}.py` and
-  `tools/run_session_baselines_plain.py` with `sessions.json` + `rubric.json`
-  sources, three arms, one call per probe, deterministic prompt reducer
-  (`reduced_v1`), deterministic extractor with `unparseable` → `manual_review`,
-  one-shot `developer→system` fallback, offline mock by default and gated
-  live provider. Bundles are labelled `protocol: "plain"` and verified by
-  `verify_plain_bundle()`; live configs are added but not executed offline.
-  See `docs/PLAIN_SESSION_BASELINES.md`.
-- **Action-task session baselines remain parity:** bundles now carry
-  `protocol: "action_task"`; OpenRouter uses nested `reasoning.effort`,
-  `finish_reason=length` triggers one `max_tokens × 4` retry, reasoning
-  tokens are reported in manifest/metrics without a hard gate.
-- **Legacy event/station contour deprecated (not removed):**
-  `harness/station.py`, `<system-reminder>` in `harness/agent.py` and
-  `tools/run_memory_lifecycle.py` remain for compatibility; removal is a
-  separate planned change.
+- **Single-path consolidation (Codex action-task only):** removed every
+  contour not related to the Codex-style action-task imitation — the
+  plain single-turn protocol, the legacy v0.1 runner and all memory
+  adapters (plus the `lab/` compose stack), the v0.3 station
+  (CLI/UI/compare/proxy/billing), the lifecycle presets and runner,
+  preview/smoke/pilot result bundles, and station documentation.
+  The benchmark now has one runner
+  (`tools/run_session_baselines.py`), one protocol (`action_task`),
+  and three built-in memory backends (`no_memory`, `raw_history`,
+  `sqlite_fts5`). Historical releases below are unchanged history.
+- **Provider quota limiter and atomic budget reservation (retained):**
+  live providers acquire TPM/RPM tokens from a shared
+  `ProviderQuotaLimiter` (`provider_rpm`/`provider_tpm`) before every
+  HTTP attempt, and `BudgetGuard.reserve()` consumes the call slot
+  atomically before the attempt. Live configs in
+  `examples/session-baselines/` are self-contained (direct Meta Model
+  API `https://api.meta.ai/v1`, model `muse-ember-1.1`, flat
+  `reasoning_effort`, pinned Standard rates input $0.07/M / output
+  $0.35/M, `api_key_env: MODEL_API_KEY`, `provider_token_file`; the
+  legacy `openrouter_token_file` key is still folded in). Meta
+  documents a free promotional window for this model until
+  2026-12-15; afterwards the pinned rates apply. Offline mock
+  verification is unchanged.
 - **Action-task session baselines (`harness/session_action_baselines.py`,
   `harness/session_action_providers.py`, `tools/run_session_baselines.py`):**
   additive message-level action protocol with memory injection inside

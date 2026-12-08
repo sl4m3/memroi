@@ -1,6 +1,0 @@
-# The Mem0 adapter in adapters/mem0.py is a thin REST client built on the
-# Python standard library (urllib + json). It needs no Python client package;
-# mem0ai/httpx are intentionally not required.
-#
-# The Mem0 OSS service itself is provided by the compose stack in lab/.
-# See README.md and THIRD_PARTY_NOTICES.md for the pinned service version.

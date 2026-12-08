@@ -6,9 +6,9 @@ read-only probes P1–P3. `agent_view` contains only the goal, context and
 response fields; gold is not exposed to the agent.
 
 `corpus.json` and `rubric.json` are **CC0 1.0**. No real names, paths or
-customer data appear here. The same harness and evaluator are used as for the
-real corpus; only the corpus flag `synthetic: true` changes validation (no
-hardcoded 12/24 counts).
+customer data appear here. The same action-task harness and evaluator are
+used as for the real corpus; only the corpus flag `synthetic: true`
+changes validation (no hardcoded 12/24 counts).
 
 `sessions.json` is the OpenCode-shaped view of this fixture: one session
 (`LF`), 18 messages and three probes kept outside the history. `checkpoints`
@@ -21,14 +21,15 @@ calls, so those five results point at explicitly marked placeholder calls
 
 ## Run
 
-```bash
-python examples/mini-15-rounds/run.py --adapter raw_history \
-  --output /tmp/memroi-mini-raw.json
+The mini fixture runs through the action-task session baselines
+(offline recording mock, no keys, no network):
 
-# Optional Mem0 service (see ../../lab/docker-compose.yml)
-python examples/mini-15-rounds/run.py --adapter mem0 \
-  --output /tmp/memroi-mini-mem0.json
+```bash
+python tools/run_session_baselines.py \
+  --config examples/session-baselines/mini.json
 ```
 
-Expected summary for the offline fixture: `{"passed": 3, "failed": 0}`.
-This is a harness self-test, not an accuracy result.
+Each of the three arms (`no_memory`, `raw_history`, `sqlite_fts5`)
+writes a bundle (`manifest.json`, `metrics.json`, `probes.jsonl`,
+`calls.jsonl`) under the config's `out_dir`. This is a harness
+self-test (`task_derived: true`), not an accuracy result.

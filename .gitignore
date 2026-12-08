@@ -13,12 +13,10 @@ dist/
 out/
 *.jsonl
 !data/**/*.jsonl
-!results/preview-v0.2/**/*.jsonl
 
 # Local secrets and configuration
 .env
 .env.*
-lab/.env
 redaction-rules.local.json
 *.pem
 *.key

@@ -56,32 +56,21 @@ from harness.session_action_providers import (  # noqa: E402
 )
 
 VALID_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
-PRESET_MAPPING: dict[str, str] = {
-    "model": "model",
-    "base_url": "base_url",
-    "route": "route",
-    "allow_fallbacks": "allow_fallbacks",
-    "agent_max_tokens": "max_output_tokens",
-    "max_actions": "max_actions",
-    "budget_cap_usd": "budget_cap_usd",
-    "openrouter_token_file": "openrouter_token_file",
-    "agent_reasoning_effort": "reasoning_effort",
-    "temperature": "temperature",
-    "timeout_s": "timeout_s",
-    "sessions": "sessions",
-    "corpus": "corpus",
-    "rubric": "rubric",
-    "top_k": "top_k",
-    "injection_budget_tokens": "memory_injection_budget_tokens",
-    "context_budget_tokens": "context_budget_tokens",
-    "input_rate_usd_per_million": "input_rate_usd_per_million",
-    "output_rate_usd_per_million": "output_rate_usd_per_million",
-}
+
+
+def canonicalize_token_file_key(config: dict[str, Any]) -> dict[str, Any]:
+    """Fold the legacy ``openrouter_token_file`` key into ``provider_token_file``."""
+
+    if "openrouter_token_file" in config:
+        legacy_value = config.pop("openrouter_token_file")
+        config.setdefault("provider_token_file", legacy_value)
+    return config
+
+
 DEFAULTS: dict[str, Any] = {
     "schema_version": 1,
     "name": "session-baselines",
     "arms": list(VALID_ARMS),
-    "preset": None,
     "model": None,
     "language": DEFAULT_LANGUAGE,
     "top_k": DEFAULT_TOP_K,
@@ -101,9 +90,11 @@ DEFAULTS: dict[str, Any] = {
     "max_calls": None,
     "allow_live": False,
     "mock_reject_probe_ids": [],
-    "base_url": "https://openrouter.ai/api/v1",
-    "api_key_env": "OPENROUTER_API_KEY",
-    "openrouter_token_file": None,
+    "base_url": "https://api.meta.ai/v1",
+    "api_key_env": "MODEL_API_KEY",
+    "provider_rpm": None,
+    "provider_tpm": None,
+    "provider_token_file": None,
 }
 
 
@@ -113,22 +104,14 @@ def resolve_config_path(value: str | Path) -> Path:
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
-    """Merge a preset (base) with the explicit config overlay (override)."""
+    """Load one self-contained run config over the built-in defaults."""
 
     overlay = load_json(path)
-    preset: dict[str, Any] = {}
-    preset_path = overlay.get("preset")
-    if preset_path:
-        preset = load_json(resolve_config_path(str(preset_path)))
     config = dict(DEFAULTS)
-    for preset_key, target_key in PRESET_MAPPING.items():
-        if preset_key in preset:
-            config[target_key] = preset[preset_key]
-    if "provider" in preset:
-        config["provider"] = preset["provider"]
     config.update(overlay)
+    canonicalize_token_file_key(config)
     config["mode"] = str(config["mode"])
-    if "provider" not in overlay and "provider" not in preset:
+    if "provider" not in overlay:
         config["provider"] = (
             "openai_compatible" if config["mode"] == "live" else "recording_mock"
         )
@@ -151,6 +134,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
     config["max_calls"] = (
         None if config["max_calls"] is None else int(config["max_calls"])
     )
+    for key in ("provider_rpm", "provider_tpm"):
+        config[key] = None if config.get(key) is None else int(config[key])
     config["timeout_s"] = float(config["timeout_s"])
     config["temperature"] = float(config["temperature"])
     config["budget_cap_usd"] = float(config["budget_cap_usd"])
@@ -166,18 +151,20 @@ def ensure_api_key(config: Mapping[str, Any]) -> None:
 
     if config["mode"] != "live":
         return
-    env_name = str(config.get("api_key_env") or "OPENROUTER_API_KEY")
+    env_name = str(config.get("api_key_env") or "MODEL_API_KEY")
     if os.environ.get(env_name):
         return
-    token_file = config.get("openrouter_token_file")
+    token_file = config.get("provider_token_file") or config.get(
+        "openrouter_token_file"
+    )
     if not token_file:
         raise SessionActionError(
-            f"{env_name} is not set and openrouter_token_file is missing"
+            f"{env_name} is not set and provider_token_file is missing"
         )
     path = resolve_config_path(str(token_file))
     token = path.read_text(encoding="utf-8").strip()
     if not token:
-        raise SessionActionError(f"openrouter token file is empty: {path}")
+        raise SessionActionError(f"provider token file is empty: {path}")
     os.environ[env_name] = token
 
 

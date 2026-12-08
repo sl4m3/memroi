@@ -1,8 +1,0 @@
-{
-  "schema_version": 1,
-  "name": "real-session-plain",
-  "preset": "presets/all.json",
-  "out_dir": "../memroi-runs/session-plain-real",
-  "mode": "offline",
-  "arms": ["no_memory", "raw_history", "sqlite_fts5"]
-}

@@ -2,12 +2,10 @@
 
 | Layer | License |
 |---|---|
-| `harness/`, `adapters/`, `tools/`, Python in `examples/` | Apache-2.0 (`LICENSE`) |
-| Documentation, `results/**/*.md`, `rubric.json` files | CC BY 4.0 |
+| `harness/`, `tools/` | Apache-2.0 (`LICENSE`) |
+| Documentation, `rubric.json` files | CC BY 4.0 |
 | Real corpus `data/memory-lifecycle-2026-11-22/corpus.json` | CC BY 4.0 |
 | Synthetic `examples/mini-15-rounds/{corpus.json,rubric.json}` | CC0 1.0 |
-| Third-party adapters and services | Their own licenses, see `THIRD_PARTY_NOTICES.md`; separate processes only |
-| Preview bundles `results/preview-v0.2/**` | CC BY 4.0 (self-test metadata and documentation) |
 
 Code uses Apache-2.0: an OSI/FSF-approved license with an explicit patent
 grant. MPL-2.0 is an acceptable alternative but is not adopted here. Variants

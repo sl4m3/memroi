@@ -8,18 +8,17 @@ every request. No provider is constructed for network access in offline mode.
 
 from __future__ import annotations
 
+import email.utils
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
-from .providers.openai_compatible import (
-    _retry_after_seconds,
-    parse_json_object_response,
-)
 from .session_action_baselines import (
     ACTION_PROTOCOL,
     AGENT_PROTOCOL_VERSION,
@@ -32,6 +31,63 @@ from .session_action_baselines import (
 
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
 _MAX_TRANSIENT_RETRIES = 2
+_MAX_RETRY_DELAY_S = 60.0
+
+_REASONING_BLOCK = re.compile(
+    r"<(?:think|thought|analysis)\b[^>]*>.*?</(?:think|thought|analysis)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_CODE_FENCE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_json_object_response(content: Any) -> dict[str, Any]:
+    """Parse a provider message content payload into a JSON object."""
+
+    if isinstance(content, dict):
+        return dict(content)
+    if isinstance(content, str):
+        cleaned = _REASONING_BLOCK.sub("", content).strip()
+        fence = _CODE_FENCE.match(cleaned)
+        if fence:
+            cleaned = fence.group(1).strip()
+        parsed: Any
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start == -1 or end <= start:
+                raise
+            parsed = json.loads(cleaned[start : end + 1])
+        if isinstance(parsed, dict):
+            return dict(parsed)
+    raise ValueError("agent provider returned a non-object answer")
+
+
+def _retry_after_seconds(headers: Any, attempt: int) -> float:
+    default_delay = min(_MAX_RETRY_DELAY_S, 1.0 * (2**attempt))
+    if headers is None:
+        return default_delay
+    raw = headers.get("Retry-After")
+    if not raw:
+        return default_delay
+    text = str(raw).strip()
+    try:
+        return min(_MAX_RETRY_DELAY_S, max(0.0, float(text)))
+    except ValueError:
+        pass
+    try:
+        target = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return default_delay
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    delta = (target - datetime.now(timezone.utc)).total_seconds()
+    return min(_MAX_RETRY_DELAY_S, max(0.0, delta))
+
 
 _LENGTH_MARKERS = (
     "context_length_exceeded",
@@ -81,28 +137,152 @@ class BudgetGuard:
         self.cap_usd = float(budget_cap_usd)
         self.calls = 0
         self.spent_usd = 0.0
+        self._lock = threading.Lock()
 
     def check(self) -> None:
-        if self.calls >= self.max_calls:
-            raise BudgetExceeded(
-                f"call budget exhausted ({self.calls}/{self.max_calls})"
-            )
-        if self.cap_usd > 0 and self.spent_usd >= self.cap_usd:
-            raise BudgetExceeded(
-                f"dollar budget exhausted (${self.spent_usd:.6f} >= ${self.cap_usd:.6f})"
-            )
+        with self._lock:
+            if self.calls >= self.max_calls:
+                raise BudgetExceeded(
+                    f"call budget exhausted ({self.calls}/{self.max_calls})"
+                )
+            if self.cap_usd > 0 and self.spent_usd >= self.cap_usd:
+                raise BudgetExceeded(
+                    f"dollar budget exhausted (${self.spent_usd:.6f} >= ${self.cap_usd:.6f})"
+                )
 
     def record(self, cost_usd: float = 0.0) -> None:
-        self.calls += 1
-        self.spent_usd += max(0.0, float(cost_usd))
+        with self._lock:
+            self.calls += 1
+            self.spent_usd += max(0.0, float(cost_usd))
+
+    def reserve(self) -> None:
+        """Atomically check the budgets and consume one call slot.
+
+        Providers must reserve before the HTTP attempt and settle the cost
+        with :meth:`record_cost` afterwards. Under concurrency the slot is
+        already counted while the call is in flight, so parallel workers
+        cannot all pass the check against the same remaining budget. A
+        failed call keeps its reserved slot; only calls that never reach a
+        provider (e.g. simulated context rejections raised beforehand) do
+        not consume budget.
+        """
+
+        with self._lock:
+            if self.calls >= self.max_calls:
+                raise BudgetExceeded(
+                    f"call budget exhausted ({self.calls}/{self.max_calls})"
+                )
+            if self.cap_usd > 0 and self.spent_usd >= self.cap_usd:
+                raise BudgetExceeded(
+                    f"dollar budget exhausted (${self.spent_usd:.6f} >= ${self.cap_usd:.6f})"
+                )
+            self.calls += 1
+
+    def record_cost(self, cost_usd: float = 0.0) -> None:
+        """Settle the USD spent by a previously reserved call."""
+
+        with self._lock:
+            self.spent_usd += max(0.0, float(cost_usd))
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "max_calls": self.max_calls,
-            "budget_cap_usd": self.cap_usd,
-            "calls": self.calls,
-            "spent_usd": self.spent_usd,
-        }
+        with self._lock:
+            return {
+                "max_calls": self.max_calls,
+                "budget_cap_usd": self.cap_usd,
+                "calls": self.calls,
+                "spent_usd": self.spent_usd,
+            }
+
+
+_QUOTA_TOKEN_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
+
+
+def estimate_prompt_tokens(messages: Any) -> int:
+    """Cheap deterministic prompt-size estimate for quota accounting."""
+
+    text = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+    return len(_QUOTA_TOKEN_RE.findall(text))
+
+
+class ProviderQuotaLimiter:
+    """Token-bucket TPM/RPM limiter shared across parallel workers.
+
+    Worker parallelism is configured elsewhere and is never reduced here;
+    when the provider quota is exhausted, acquiring a call waits for
+    refilled tokens, so the quota is the bottleneck.
+    """
+
+    def __init__(
+        self,
+        *,
+        rpm: int | None = None,
+        tpm: int | None = None,
+        clock: Any = time.monotonic,
+        sleep: Any = time.sleep,
+    ) -> None:
+        if rpm is not None and int(rpm) <= 0:
+            raise SessionActionError("provider_rpm must be positive")
+        if tpm is not None and int(tpm) <= 0:
+            raise SessionActionError("provider_tpm must be positive")
+        self.rpm = int(rpm) if rpm is not None else None
+        self.tpm = int(tpm) if tpm is not None else None
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._rpm_tokens = float(self.rpm) if self.rpm else 0.0
+        self._tpm_tokens = float(self.tpm) if self.tpm else 0.0
+        self._last_refill = float(self._clock())
+
+    @property
+    def enabled(self) -> bool:
+        return self.rpm is not None or self.tpm is not None
+
+    def _refill_locked(self) -> None:
+        now = float(self._clock())
+        elapsed = max(0.0, now - self._last_refill)
+        self._last_refill = now
+        if elapsed <= 0:
+            return
+        if self.rpm is not None:
+            self._rpm_tokens = min(
+                float(self.rpm), self._rpm_tokens + elapsed * self.rpm / 60.0
+            )
+        if self.tpm is not None:
+            self._tpm_tokens = min(
+                float(self.tpm), self._tpm_tokens + elapsed * self.tpm / 60.0
+            )
+
+    def acquire(self, estimated_tokens: int = 1) -> None:
+        if not self.enabled:
+            return
+        cost = max(1, int(estimated_tokens or 1))
+        if self.tpm is not None:
+            cost = min(cost, self.tpm)
+        while True:
+            with self._lock:
+                self._refill_locked()
+                wait = 0.0
+                if self.rpm is not None and self._rpm_tokens < 1.0:
+                    wait = max(wait, (1.0 - self._rpm_tokens) / (self.rpm / 60.0))
+                if self.tpm is not None and self._tpm_tokens < cost:
+                    wait = max(wait, (cost - self._tpm_tokens) / (self.tpm / 60.0))
+                if wait <= 0:
+                    if self.rpm is not None:
+                        self._rpm_tokens -= 1.0
+                    if self.tpm is not None:
+                        self._tpm_tokens -= cost
+                    return
+            self._sleep(wait)
+
+
+def make_provider_quota_limiter(
+    config: dict[str, Any],
+) -> ProviderQuotaLimiter | None:
+    rpm = config.get("provider_rpm")
+    tpm = config.get("provider_tpm")
+    if rpm is None and tpm is None:
+        return None
+    return ProviderQuotaLimiter(rpm=rpm, tpm=tpm)
 
 
 @runtime_checkable
@@ -201,7 +381,7 @@ class RecordingMockProvider:
                 "context_length_exceeded: simulated length rejection for this probe"
             )
         if self.guard is not None:
-            self.guard.check()
+            self.guard.reserve()
         names, fields, memory = _catalog_from_messages(messages)
         issued = self._issued.setdefault(task_id, {})
         remaining = self.max_actions
@@ -256,7 +436,7 @@ class RecordingMockProvider:
             }
         )
         if self.guard is not None:
-            self.guard.record(0.0)
+            self.guard.record_cost(0.0)
         return action
 
     @staticmethod
@@ -291,6 +471,7 @@ class OpenAICompatibleChatProvider:
         reasoning_effort: str | None = None,
         route: str | None = None,
         allow_fallbacks: bool = False,
+        quota_limiter: ProviderQuotaLimiter | None = None,
         sleep_fn: Any = time.sleep,
     ) -> None:
         if not model:
@@ -313,6 +494,7 @@ class OpenAICompatibleChatProvider:
         self.reasoning_style = reasoning_style(base_url)
         self.route = str(route) if route else None
         self.allow_fallbacks = bool(allow_fallbacks)
+        self.quota_limiter = quota_limiter
         self.sleep_fn = sleep_fn
         self.records: list[dict[str, Any]] = []
 
@@ -439,7 +621,7 @@ class OpenAICompatibleChatProvider:
         step: int,
         output_contract: dict[str, Any],
     ) -> dict[str, Any]:
-        self.guard.check()
+        self.guard.reserve()
         record = self._base_record(messages, task_id, step, output_contract)
         reasoning_retry = False
         transient_retries = 0
@@ -456,6 +638,8 @@ class OpenAICompatibleChatProvider:
                 schema=output_contract["json_schema"],
                 max_tokens=max_tokens,
             )
+            if self.quota_limiter is not None:
+                self.quota_limiter.acquire(estimate_prompt_tokens(messages))
             try:
                 body = self._post(payload)
             except urllib.error.HTTPError as exc:
@@ -554,7 +738,7 @@ class OpenAICompatibleChatProvider:
             / 1_000_000
             for item in usage_records
         )
-        self.guard.record(cost)
+        self.guard.record_cost(cost)
         self._note_content(record, body)
         record["usage"] = usage_records[-1]
         record["usage_attempts"] = usage_records
@@ -585,7 +769,10 @@ def create_chat_provider(
     *,
     guard: BudgetGuard,
     mock_reject_probe_ids: set[str] | None = None,
+    quota_limiter: ProviderQuotaLimiter | None = None,
 ) -> ChatProvider:
+    # ``quota_limiter=None`` builds one from the config; parallel runners
+    # pass a single shared instance so every worker draws on one bucket.
     mode = str(config.get("mode") or "offline")
     provider_name = str(config.get("provider") or "recording_mock")
     if mode == "offline":
@@ -615,7 +802,7 @@ def create_chat_provider(
     if not config.get("reasoning_effort"):
         raise SessionActionError("live mode requires an explicit reasoning_effort")
     return OpenAICompatibleChatProvider(
-        base_url=str(config.get("base_url") or "https://openrouter.ai/api/v1"),
+        base_url=str(config.get("base_url") or "https://api.meta.ai/v1"),
         model=str(config["model"]),
         api_key_env=str(config["api_key_env"]),
         guard=guard,
@@ -627,4 +814,5 @@ def create_chat_provider(
         reasoning_effort=str(config["reasoning_effort"]),
         route=config.get("route"),
         allow_fallbacks=bool(config.get("allow_fallbacks", False)),
+        quota_limiter=quota_limiter or make_provider_quota_limiter(config),
     )
