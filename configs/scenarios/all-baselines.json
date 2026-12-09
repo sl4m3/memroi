@@ -9,6 +9,7 @@
   "mode": "live",
   "provider": "openai_compatible",
   "allow_live": true,
+  "judge_enabled": true,
   "arms": [
     "no_memory",
     "raw_history",

@@ -1239,6 +1239,11 @@ class FTS5Backend:
         )
 
     def close(self) -> None:
+        # No on-disk store to retain or delete: the index is an
+        # in-memory ``:memory:`` database (see harness.run_retention
+        # for the global retention policy over filesystem traces);
+        # closing the connection just releases the ephemeral index.
+        # The runner-written trace JSON is unaffected.
         self._conn.close()
 
 

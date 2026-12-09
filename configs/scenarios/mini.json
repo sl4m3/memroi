@@ -11,6 +11,7 @@
   "mode": "live",
   "provider": "openai_compatible",
   "allow_live": true,
+  "judge_enabled": true,
   "arms": [
     "no_memory",
     "raw_history",
@@ -29,5 +30,6 @@
     "LF"
   ],
   "workers": 4,
+  "ledgermind_shards": 4,
   "generation_concurrency": 50
 }

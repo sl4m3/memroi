@@ -9,6 +9,7 @@ can be made. Live mode requires every explicit gate described in the config.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import inspect
 import json
 import os
@@ -152,6 +153,7 @@ DEFAULTS: dict[str, Any] = {
     "ledgermind_hook_sha256": "",
     "ledgermind_core_sha256": "",
     "ledgermind": {},
+    "ledgermind_shards": None,
     "_ledgermind_config": None,
 }
 
@@ -207,6 +209,19 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 raise SessionActionError(
                     f"live config must explicitly set {key} in the scenario file"
                 )
+        if (
+            "ledgermind" in (config.get("arms") or [])
+            and overlay.get("ledgermind_shards") is None
+        ):
+            raise SessionActionError(
+                "live config with ledgermind arm must explicitly set "
+                "ledgermind_shards in the scenario file"
+            )
+        if overlay.get("judge_enabled") is not True:
+            raise SessionActionError(
+                "live scoring must be semantic judge (judge_enabled=true in the "
+                "scenario file); literal scoring is not a benchmark result"
+            )
     # Hooks are part of the measured run configuration, not provider
     # constants: hooks_file is read only from the scenario overlay.
     config["hooks_file"] = overlay.get("hooks_file")
@@ -403,6 +418,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
     config["max_actions"] = int(config["max_actions"])
     config["workers"] = _workers_of(config)
     config["generation_concurrency"] = _generation_concurrency_of(config)
+    config["ledgermind_shards"] = _ledgermind_shards_of(config)
     config["max_output_tokens"] = int(config["max_output_tokens"])
     config["top_k"] = int(config["top_k"])
     config["context_budget_tokens"] = int(config["context_budget_tokens"])
@@ -467,6 +483,15 @@ def _generation_concurrency_of(config: Mapping[str, Any]) -> int | None:
     return int(value)
 
 
+def _ledgermind_shards_of(config: Mapping[str, Any]) -> int | None:
+    value = config.get("ledgermind_shards")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SessionActionError("ledgermind_shards must be a positive integer")
+    return int(value)
+
+
 def validate_config(config: Mapping[str, Any]) -> None:
     unknown = [arm for arm in config["arms"] if arm not in VALID_ARMS]
     if unknown:
@@ -483,6 +508,10 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "_mem0_memory_factory"
             )
     if "ledgermind" in config["arms"]:
+        if config.get("ledgermind_shards") is not None:
+            # Strict type (bool/str/0 rejected) — same rule as
+            # generation_concurrency below.
+            _ledgermind_shards_of(config)
         if not config.get("_ledgermind_config"):
             raise SessionActionError(
                 "ledgermind arm requires ledgermind_file with a resolvable "
@@ -775,12 +804,182 @@ def _make_mem0_backend(
     )
 
 
-def ledgermind_work_root(config: Mapping[str, Any], arm: str) -> Path:
-    return Path(config["out_dir"]) / str(config["name"]) / "ledgermind_work"
+def ledgermind_work_root(
+    config: Mapping[str, Any], arm: str, shard_index: int | None = None
+) -> Path:
+    root = Path(config["out_dir"]) / str(config["name"]) / "ledgermind_work"
+    if shard_index is None:
+        return root
+    return root / f"shard-{shard_index}"
+
+
+def _ledgermind_shard_resolved(base: Any, shards_eff: int) -> Any:
+    """Per-shard resolved config with split Core generation concurrency.
+
+    The template ``generation_concurrency`` (50) is divided across the
+    simultaneously-live shard servers (ceil; 50/4 -> 13) so the
+    aggregate stays what it is today. With a single shard the base
+    object is returned unchanged (digest/manifest do not move). The
+    runner-side generation gate is NOT split — it stays one per arm.
+    """
+
+    if base is None or shards_eff <= 1:
+        return base
+    per_shard = -(-int(base.generation_concurrency) // int(shards_eff))
+    return dataclasses.replace(base, generation_concurrency=per_shard)
 
 
 def _ledgermind_space_ids(jobs: list[dict[str, Any]]) -> list[str]:
     return list(dict.fromkeys(f"memroi-{job['probe_id']}" for job in jobs))
+
+
+def _ledgermind_family_mode(config: Mapping[str, Any]) -> bool:
+    """Single predicate for the family (scenario-sharded) ledgermind mode.
+
+    Used by the parallel dispatch (S5) and the derived-calls formula (S6)
+    so the two conditions can never drift apart. Offline configs without
+    ``ledgermind_shards`` (and sequential ``workers=1``) keep the legacy
+    per-probe path.
+    """
+
+    return (
+        "ledgermind" in (config.get("arms") or ())
+        and _ledgermind_shards_of(config) is not None
+        and _workers_of(config) > 1
+    )
+
+
+def _ledgermind_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group jobs into scenario families with per-probe round deltas.
+
+    A family is one ``scenario_id`` whose probes (in checkpoint order:
+    ``(len(messages), original index)``) form a single cumulative
+    conversation in one ``memory_space``. Each entry carries only the
+    rounds to ingest for that probe: the round-level suffix against the
+    previous probe.
+
+    Continuity is validated before any server starts (fail-fast):
+    messages of each probe must be a message-prefix continuation of the
+    previous probe. Normally ``rounds_{k-1}`` is an exact round prefix
+    of ``rounds_k`` and the delta is the round suffix. The corpus also
+    contains mid-round checkpoints (probe k-1 ends inside a round that
+    probe k continues: e.g. family E2 on the real corpus) where the
+    previous probe's last round is a strict message prefix of the next
+    probe's corresponding round; there the full extended boundary round
+    is re-ingested as the delta head (``boundary_repeat``) so no
+    continuation content is lost — at the cost of one duplicate
+    submission for that family (counted in ``rounds_planned``).
+    """
+
+    grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    order: list[str] = []
+    for index, job in enumerate(jobs):
+        scenario_id = str(job["scenario_id"])
+        if scenario_id not in grouped:
+            grouped[scenario_id] = []
+            order.append(scenario_id)
+        grouped[scenario_id].append((index, job))
+    families: list[dict[str, Any]] = []
+    for scenario_id in order:
+        entries_sorted = sorted(
+            grouped[scenario_id], key=lambda pair: (len(pair[1]["messages"]), pair[0])
+        )
+        entries: list[dict[str, Any]] = []
+        prev_messages: list[Any] | None = None
+        prev_rounds: list[list[dict[str, Any]]] | None = None
+        prev_probe_id = ""
+        rounds_planned = 0
+        total_rounds = 0
+        for index, job in entries_sorted:
+            probe_id = str(job["probe_id"])
+            messages = job["messages"]
+            rounds = split_rounds(messages)
+            boundary_repeat = False
+            if prev_messages is None:
+                delta = list(rounds)
+            else:
+                assert prev_rounds is not None
+                if list(messages[: len(prev_messages)]) != list(prev_messages):
+                    raise SessionActionError(
+                        f"ledgermind family {scenario_id}: probe {probe_id} "
+                        f"messages are not a continuation of probe "
+                        f"{prev_probe_id}"
+                    )
+                if prev_rounds == rounds[: len(prev_rounds)]:
+                    delta = list(rounds[len(prev_rounds) :])
+                elif (
+                    prev_rounds
+                    and len(prev_rounds) <= len(rounds)
+                    and prev_rounds[:-1] == rounds[: len(prev_rounds) - 1]
+                    and rounds[len(prev_rounds) - 1][: len(prev_rounds[-1])]
+                    == prev_rounds[-1]
+                    and len(rounds[len(prev_rounds) - 1]) > len(prev_rounds[-1])
+                ):
+                    # Mid-round checkpoint: probe k-1 stopped inside the
+                    # boundary round and probe k continues it. Re-ingest
+                    # the full extended boundary round (plus any later
+                    # rounds) so the continuation is not lost.
+                    delta = list(rounds[len(prev_rounds) - 1 :])
+                    boundary_repeat = True
+                else:
+                    raise SessionActionError(
+                        f"ledgermind family {scenario_id}: probe {probe_id} "
+                        f"rounds are not a continuation of probe {prev_probe_id}"
+                    )
+            rounds_planned += len(delta)
+            total_rounds = len(rounds)
+            entries.append(
+                {
+                    "job_index": index,
+                    "job": job,
+                    "delta_rounds": delta,
+                    "boundary_repeat": boundary_repeat,
+                }
+            )
+            prev_messages = list(messages)
+            prev_rounds = rounds
+            prev_probe_id = probe_id
+        families.append(
+            {
+                "scenario_id": scenario_id,
+                "space_id": f"memroi-{scenario_id}",
+                "entries": entries,
+                # Semantic rounds of the family's last probe (unique
+                # rounds); rounds_planned counts actual submissions
+                # (== total_rounds + boundary repeats).
+                "total_rounds": total_rounds,
+                "rounds_planned": rounds_planned,
+            }
+        )
+    return families
+
+
+def _assign_ledgermind_families(
+    families: list[dict[str, Any]], shards: int
+) -> list[list[dict[str, Any]]]:
+    """LPT-assign families to shards by ``total_rounds`` load.
+
+    Families are taken in descending load (tie-break ``scenario_id``
+    ascending); each goes to the least-loaded shard (tie-break smaller
+    shard index). The effective shard count is
+    ``min(shards, len(families))`` — empty shards never start. The
+    result is a pure, deterministic function of the families.
+    """
+
+    if isinstance(shards, bool) or not isinstance(shards, int) or shards < 1:
+        raise SessionActionError("ledgermind_shards must be a positive integer")
+    if not families:
+        return []
+    shards_eff = min(shards, len(families))
+    assignment: list[list[dict[str, Any]]] = [[] for _ in range(shards_eff)]
+    loads = [0] * shards_eff
+    for family in sorted(
+        families, key=lambda fam: (-int(fam["total_rounds"]), str(fam["scenario_id"]))
+    ):
+        target = min(range(shards_eff), key=lambda i: (loads[i], i))
+        assignment[target].append(family)
+        loads[target] += int(family["total_rounds"])
+    return assignment
 
 
 def _make_ledgermind_server(
@@ -788,9 +987,17 @@ def _make_ledgermind_server(
     jobs: list[dict[str, Any]],
     *,
     run_token: str,
+    space_ids: list[str] | None = None,
+    workdir: str | Path | None = None,
+    resolved_config: Any = None,
 ) -> Any:
     factory = config.get("_ledgermind_server_factory")
-    space_ids = _ledgermind_space_ids(jobs)
+    if space_ids is None:
+        space_ids = _ledgermind_space_ids(jobs)
+    if workdir is None:
+        workdir = ledgermind_work_root(config, "ledgermind")
+    if resolved_config is None:
+        resolved_config = config["_ledgermind_config"]
     if factory is not None:
         try:
             parameters = [
@@ -813,16 +1020,16 @@ def _make_ledgermind_server(
         if has_var_kw or "space_ids" in names:
             kwargs["space_ids"] = space_ids
         if has_var_kw or "workdir" in names:
-            kwargs["workdir"] = ledgermind_work_root(config, "ledgermind")
+            kwargs["workdir"] = workdir
         if has_var_kw or "run_token" in names:
             kwargs["run_token"] = run_token
         if has_var_kw or "resolved_config" in names or len(parameters) >= 1:
-            return factory(config["_ledgermind_config"], **kwargs)
+            return factory(resolved_config, **kwargs)
         return factory(**kwargs)
     return LedgerMindLocalServer(
-        config["_ledgermind_config"],
+        resolved_config,
         space_ids=space_ids,
-        workdir=ledgermind_work_root(config, "ledgermind"),
+        workdir=workdir,
         run_token=run_token,
     )
 
@@ -836,13 +1043,18 @@ def _make_ledgermind_backend(
     run_lock: threading.Lock,
     run_token: str,
     guard: BudgetGuard,
+    workdir: str | Path | None = None,
+    memory_space_id: str | None = None,
+    prior_rounds_submitted: int = 0,
 ) -> Any:
     factory = config.get("_ledgermind_backend_factory") or config.get(
         "_ledgermind_hook_factory"
     )
     kwargs: dict[str, Any] = {
         "probe_id": str(job["probe_id"]),
-        "workdir": ledgermind_work_root(config, "ledgermind"),
+        "workdir": workdir
+        if workdir is not None
+        else ledgermind_work_root(config, "ledgermind"),
         "budget_tokens": config["memory_injection_budget_tokens"],
         "top_k": config["top_k"],
         "server": server,
@@ -858,6 +1070,13 @@ def _make_ledgermind_backend(
             parameters = []
         names = {p.name for p in parameters}
         has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        # Family-facade arguments are forwarded only to factories that
+        # declare them (or accept **kwargs); strict legacy fakes keep
+        # working unchanged.
+        if has_var_kw or "memory_space_id" in names:
+            kwargs["memory_space_id"] = memory_space_id
+        if has_var_kw or "prior_rounds_submitted" in names:
+            kwargs["prior_rounds_submitted"] = prior_rounds_submitted
         positional = [
             p
             for p in parameters
@@ -866,6 +1085,8 @@ def _make_ledgermind_backend(
         if has_var_kw or "resolved_config" in names or len(positional) >= 1:
             return factory(config["_ledgermind_config"], **kwargs)
         return factory(**kwargs)
+    kwargs["memory_space_id"] = memory_space_id
+    kwargs["prior_rounds_submitted"] = prior_rounds_submitted
     return LedgerMindBackend(
         config["_ledgermind_config"],
         **kwargs,
@@ -883,6 +1104,55 @@ def _update_ledgermind_manifest_core(config: Any, server: Any) -> None:
         config["ledgermind_core_sha256"] = core_sha
     if core_source:
         block["core_source"] = core_source
+
+
+def _update_ledgermind_manifest_shards(
+    config: Any, shard_infos: list[dict[str, Any]]
+) -> None:
+    """Record the shard topology in ``config["ledgermind"]["shards"]``.
+
+    All shard servers run the same Core binary from the same template;
+    a sha/source mismatch between shards is a topology error, not a
+    manifest detail. Template-level top keys (including the template
+    ``generation_concurrency``) are preserved for bundle compatibility;
+    the effective per-shard concurrency lives in each shard entry.
+    """
+
+    block = config.get("ledgermind") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    identities = {
+        (
+            str(info.get("core_binary_sha256") or ""),
+            str(info.get("core_source") or ""),
+        )
+        for info in shard_infos
+    }
+    if len(identities) > 1:
+        raise SessionActionError(
+            "ledgermind shard servers disagree on Core binary "
+            f"(sha256/source): {sorted(identities)!r}"
+        )
+    if identities:
+        ((core_sha, core_source),) = identities
+        if core_sha:
+            block["core_binary_sha256"] = core_sha
+            config["ledgermind_core_sha256"] = core_sha
+        if core_source:
+            block["core_source"] = core_source
+    block["shards"] = [
+        {
+            "index": int(info["index"]),
+            "generation_concurrency": int(info["generation_concurrency"]),
+            "core_binary_sha256": str(info.get("core_binary_sha256") or ""),
+            "core_source": str(info.get("core_source") or ""),
+            "workdir": str(info["workdir"]),
+            "memory_space_ids": list(info["memory_space_ids"]),
+            "families": list(info["families"]),
+            "rounds_planned": int(info["rounds_planned"]),
+        }
+        for info in shard_infos
+    ]
 
 
 def _aggregate_ledgermind_stats(
@@ -1333,6 +1603,10 @@ def _run_arm_parallel(
     """
 
     workers = _workers_of(config)
+    if arm == "ledgermind" and _ledgermind_family_mode(config):
+        return _run_ledgermind_family_parallel(
+            config, arm, jobs, hashes, derived, guard, generation_gate
+        )
     limiter = (
         generation_gate.limiter
         if generation_gate is not None
@@ -1580,6 +1854,36 @@ def _run_arm_parallel(
                 ledgermind_server.close()
             except Exception:
                 pass
+    return _assemble_and_write_arm_bundle(
+        config,
+        arm,
+        jobs,
+        hashes,
+        derived,
+        guard,
+        generation_gate,
+        results,
+    )
+
+
+def _assemble_and_write_arm_bundle(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None,
+    results: Mapping[int, tuple[dict[str, Any], list[dict[str, Any]], Any]],
+) -> dict[str, Any]:
+    """Assemble per-job results into the arm bundle (job order).
+
+    Shared tail of the legacy parallel path and the ledgermind family
+    path: traces/calls are re-ordered by job index regardless of
+    execution scheduling, memory stats are aggregated over the
+    per-probe rows that carry them.
+    """
+
     traces = [results[index][0] for index in range(len(jobs))]
     calls: list[dict[str, Any]] = []
     for index in range(len(jobs)):
@@ -1631,6 +1935,330 @@ def _run_arm_parallel(
     }
 
 
+def _run_ledgermind_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+) -> dict[str, Any]:
+    """Family-parallel ledgermind execution (shard pool, schema A).
+
+    Families (one ``scenario_id`` = one cumulative ``memory_space``)
+    are LPT-assigned to a pool of shard servers that run concurrently;
+    within a shard, families execute sequentially under a per-shard
+    lock (v1: the whole family stays on its shard). Each probe facade
+    ingests only its round delta into the family space, waits for the
+    cumulative terminal, then recalls. Live capture runs only for the
+    last probe of a family — earlier probes' live rounds would
+    otherwise contaminate the shared family memory seen by later
+    probes. One ``BudgetGuard``/``GenerationGate``/judge client and
+    one round counter are shared by the whole arm; results are
+    reassembled in job order by ``_assemble_and_write_arm_bundle``.
+    """
+
+    workers = _workers_of(config)
+    families = _ledgermind_families(jobs)
+    declared_shards = _ledgermind_shards_of(config)
+    assert declared_shards is not None  # guaranteed by _ledgermind_family_mode
+    assignment = _assign_ledgermind_families(families, declared_shards)
+    shards_eff = len(assignment)
+    shard_resolved = _ledgermind_shard_resolved(
+        config.get("_ledgermind_config"), shards_eff
+    )
+    arm_token = uuid.uuid4().hex[:8]
+
+    limiter = (
+        generation_gate.limiter
+        if generation_gate is not None
+        else make_provider_quota_limiter(dict(config))
+    )
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(config, guard, generation_gate)
+    ledgermind_run_counter: dict[str, int] = {"rounds": 0}
+    ledgermind_run_lock = threading.Lock()
+    shard_locks = [threading.Lock() for _ in range(shards_eff)]
+    shard_servers: list[Any] = []
+    shard_tokens: list[str] = []
+    shard_workdirs: list[Path] = []
+    prepared: dict[tuple[int, str], Any] = {}
+
+    def process_family(
+        shard_index: int, family: dict[str, Any]
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        server = shard_servers[shard_index]
+        run_token = shard_tokens[shard_index]
+        workdir = shard_workdirs[shard_index]
+        with shard_locks[shard_index]:
+            prior = 0
+            poison_kind: str | None = None
+            poison_exc: BaseException | None = None
+            entries = family["entries"]
+            for position, entry in enumerate(entries):
+                job = entry["job"]
+                index = entry["job_index"]
+                is_last = position == len(entries) - 1
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=str(job["scenario_id"]),
+                    )
+                if poison_exc is not None:
+                    # An earlier probe of this family failed its
+                    # ingest/recall: the cumulative seeded state is
+                    # unusable, so later probes are not executed.
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                prepared_key = (shard_index, str(family["scenario_id"]))
+                if position == 0 and prepared_key in prepared:
+                    backend = prepared.pop(prepared_key)
+                else:
+                    backend = _make_ledgermind_backend(
+                        config,
+                        job,
+                        server=server,
+                        run_counter=ledgermind_run_counter,
+                        run_lock=ledgermind_run_lock,
+                        run_token=run_token,
+                        guard=guard,
+                        workdir=workdir,
+                        memory_space_id=str(family["space_id"]),
+                        prior_rounds_submitted=prior,
+                    )
+                try:
+                    ingest_rounds = getattr(backend, "ingest_rounds", None)
+                    if callable(ingest_rounds):
+                        ingest_rounds(entry["delta_rounds"])
+                    else:
+                        backend.ingest(
+                            [
+                                message
+                                for round_messages in entry["delta_rounds"]
+                                for message in round_messages
+                            ]
+                        )
+                    memory = backend.recall(query)
+                except MemoryBackendError as exc:
+                    try:
+                        stats: Any = backend.stats()
+                    except Exception:
+                        stats = None
+                    backend.close()
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stats,
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    try:
+                        stats = backend.stats()
+                    except Exception:
+                        stats = None
+                    backend.close()
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stats,
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                live_capture_obj = None
+                if is_last:
+                    live_capture_method = getattr(backend, "live_capture", None)
+                    if callable(live_capture_method):
+                        live_capture_obj = live_capture_method()
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=live_capture_obj,
+                    )
+                except ProviderError as exc:
+                    stats = backend.stats()
+                    backend.close()
+                    prior += int(stats.get("rounds_submitted") or 0)
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        stats,
+                    )
+                    continue
+                stats = backend.stats()
+                backend.close()
+                prior += int(stats.get("rounds_submitted") or 0)
+                out[index] = (result["trace"], list(result["calls"]), stats)
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        # Start shard servers sequentially (each start blocks until
+        # READY, so starts stagger naturally); any failure closes the
+        # shards already up and aborts before probes run.
+        for shard_index, fam_list in enumerate(assignment):
+            token = f"{arm_token}-s{shard_index}"
+            workdir = ledgermind_work_root(config, arm, shard_index)
+            shard_jobs = [
+                entry["job"] for family in fam_list for entry in family["entries"]
+            ]
+            server = _make_ledgermind_server(
+                config,
+                shard_jobs,
+                run_token=token,
+                space_ids=[str(family["space_id"]) for family in fam_list],
+                workdir=workdir,
+                resolved_config=shard_resolved,
+            )
+            shard_servers.append(server)
+            shard_tokens.append(token)
+            shard_workdirs.append(workdir)
+            server.start()
+        shard_infos = [
+            {
+                "index": shard_index,
+                "generation_concurrency": int(
+                    getattr(shard_resolved, "generation_concurrency", 0) or 0
+                ),
+                "core_binary_sha256": getattr(server, "core_sha256", "") or "",
+                "core_source": getattr(server, "core_source", "") or "",
+                "workdir": f"shard-{shard_index}",
+                "memory_space_ids": [str(family["space_id"]) for family in fam_list],
+                "families": [str(family["scenario_id"]) for family in fam_list],
+                "rounds_planned": sum(
+                    int(family["rounds_planned"]) for family in fam_list
+                ),
+            }
+            for shard_index, (server, fam_list) in enumerate(
+                zip(shard_servers, assignment)
+            )
+        ]
+        _update_ledgermind_manifest_shards(config, shard_infos)
+        # Fail-fast prepare: construct + prepare the first probe facade
+        # of each shard's first family before the probe loop.
+        for shard_index, fam_list in enumerate(assignment):
+            first_family = fam_list[0]
+            first_job = first_family["entries"][0]["job"]
+            backend = _make_ledgermind_backend(
+                config,
+                first_job,
+                server=shard_servers[shard_index],
+                run_counter=ledgermind_run_counter,
+                run_lock=ledgermind_run_lock,
+                run_token=shard_tokens[shard_index],
+                guard=guard,
+                workdir=shard_workdirs[shard_index],
+                memory_space_id=str(first_family["space_id"]),
+                prior_rounds_submitted=0,
+            )
+            backend.prepare()
+            prepared[(shard_index, str(first_family["scenario_id"]))] = backend
+        with ThreadPoolExecutor(max_workers=min(workers, shards_eff)) as pool:
+            futures = []
+            max_depth = max((len(fam_list) for fam_list in assignment), default=0)
+            for depth in range(max_depth):
+                for shard_index, fam_list in enumerate(assignment):
+                    if depth < len(fam_list):
+                        futures.append(
+                            pool.submit(process_family, shard_index, fam_list[depth])
+                        )
+            for future in as_completed(futures):
+                results.update(future.result())
+    finally:
+        for backend in prepared.values():
+            try:
+                backend.close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in shard_servers:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
 def run(config: Mapping[str, Any]) -> dict[str, Any]:
     jobs, hashes, derived = build_jobs(config)
     config = dict(config)
@@ -1648,14 +2276,22 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
         # LedgerMind rounds reserve one guard call each at ingest (plus one
         # live Stop per probe): count every round of every job. With an
         # explicit max_calls in the scenario, guard exhaustion surfaces as
-        # per-probe memory_error traces instead of a crash.
+        # per-probe memory_error traces instead of a crash. In family
+        # mode each family's rounds are submitted once (deltas) and only
+        # the last probe of a family reserves a live Stop.
         if (
             "ledgermind" in config["arms"]
             and config.get("_ledgermind_config") is not None
         ):
-            derived_calls += sum(
-                len(split_rounds(job["messages"])) for job in jobs
-            ) + len(jobs)
+            if _ledgermind_family_mode(config):
+                family_rows = _ledgermind_families(jobs)
+                derived_calls += sum(
+                    int(row["rounds_planned"]) for row in family_rows
+                ) + len(family_rows)
+            else:
+                derived_calls += sum(
+                    len(split_rounds(job["messages"])) for job in jobs
+                ) + len(jobs)
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):
             derived_calls += len(jobs)

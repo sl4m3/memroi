@@ -10,6 +10,7 @@
   "mode": "live",
   "provider": "openai_compatible",
   "allow_live": true,
+  "judge_enabled": true,
   "arms": [
     "mem0_oss"
   ],

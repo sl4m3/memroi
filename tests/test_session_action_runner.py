@@ -56,6 +56,7 @@ def config_for(tmp_path: Path, **overrides: object) -> dict:
         workers=1,
         generation_concurrency=None,
         budget_cap_usd=0.0,
+        judge_enabled=False,
     )
     config.pop("_mem0_config", None)
     config.pop("_ledgermind_config", None)
@@ -930,8 +931,12 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
     config["out_dir"] = str(tmp_path)
     # Isolate the single-arm derivation this test pins (36 = 3 probes * 12):
     # the canonical live config carries all five arms and parallel workers.
+    # The semantic judge is stripped here: this test pins the agent-only
+    # derivation with a mocked agent provider (judge slots are pinned in
+    # test_semantic_judge.py).
     config["arms"] = ["no_memory"]
     config["workers"] = 1
+    config["judge_enabled"] = False
     summary = runner.run(config)
     bundle = read_bundle(tmp_path, config["name"], "no_memory")
     assert bundle["metrics"]["budget_guard"]["max_calls"] == 36

@@ -238,6 +238,22 @@ def test_fts5_ranking_no_fallback_and_whole_record_packing() -> None:
     assert all(part in text for part in chunks[:2])
 
 
+def test_baseline_arms_have_no_on_disk_store_to_delete(tmp_path, monkeypatch) -> None:
+    # Retention audit pin: no_memory/raw_history hold no store and have
+    # no close/cleanup at all; sqlite_fts5 keeps an in-memory index.
+    # None of them creates or deletes filesystem traces — evidence is
+    # the runner-written trace JSON (see harness/run_retention.py).
+    monkeypatch.chdir(tmp_path)
+    assert not hasattr(sab.NoMemoryBackend(), "close")
+    assert not hasattr(sab.RawHistoryBackend([], context_budget_tokens=4096), "close")
+    backend = sab.FTS5Backend(
+        [{"role": "user", "content": "alpha fact"}], top_k=8, budget=4096
+    )
+    assert backend.recall("alpha").item_count == 1
+    backend.close()
+    assert list(tmp_path.iterdir()) == []  # no store file created/removed
+
+
 def test_evaluate_action_task_v2_semantics() -> None:
     rubric = {
         "version": 2,

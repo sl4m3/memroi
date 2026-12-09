@@ -40,6 +40,7 @@ from harness.session_action_baselines import (
     SessionActionError,
     pack_complete_context,
 )
+from harness.run_retention import KEEP_STORE_DEFAULT
 from harness.session_action_providers import BudgetGuard
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -910,7 +911,17 @@ class _LiveCapturer:
 
 
 class LedgerMindBackend:
-    """Per-probe LedgerMind backend over the Codex hook subprocess."""
+    """Per-probe LedgerMind backend over the Codex hook subprocess.
+
+    Retention invariant (benchmark evidence): ``close()`` retention
+    is governed solely by the global ``KEEP_STORE_DEFAULT`` constant
+    (``harness/run_retention.py``) — ``"always"`` preserves the full
+    run trace (the probe directory: spool, transcripts, lifecycle
+    config) after every run, on success and on error alike. There is
+    no per-instance policy knob; the shipped path never removes the
+    probe directory (the removal in ``close()`` runs only if the
+    global constant itself were changed to a non-retaining policy).
+    """
 
     name = "ledgermind"
 
@@ -924,18 +935,25 @@ class LedgerMindBackend:
         top_k: int,
         server: Any,
         hook_runner: HookRunner | None = None,
-        keep_store: str = "on_error",
         run_token: str | None = None,
         run_counter: dict[str, int] | None = None,
         run_lock: threading.Lock | None = None,
         guard: BudgetGuard | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
+        memory_space_id: str | None = None,
+        prior_rounds_submitted: int = 0,
     ) -> None:
         if budget_tokens <= 0 or top_k <= 0:
             raise SessionActionError("ledgermind backend budgets must be positive")
-        if keep_store not in ("never", "on_error", "always"):
-            raise SessionActionError(f"unknown keep_store policy: {keep_store}")
+        if (
+            isinstance(prior_rounds_submitted, bool)
+            or not isinstance(prior_rounds_submitted, int)
+            or prior_rounds_submitted < 0
+        ):
+            raise SessionActionError(
+                "prior_rounds_submitted must be a non-negative integer"
+            )
         self.config = resolved_config
         self.probe_id = str(probe_id)
         # Absolute spool/config/transcript paths are load-bearing: hook
@@ -949,7 +967,15 @@ class LedgerMindBackend:
         self.top_k = int(top_k)
         self.server = server
         self._hook_runner = hook_runner
-        self.keep_store = keep_store
+        # Family facades share one memory space across probes of a
+        # scenario: ``memory_space_id`` overrides the per-probe default
+        # and ``prior_rounds_submitted`` counts rounds earlier facades
+        # of the same family already submitted to that space (the
+        # server-side terminal count is cumulative over the space).
+        self._memory_space_override = (
+            str(memory_space_id) if memory_space_id is not None else None
+        )
+        self._prior_rounds_submitted = int(prior_rounds_submitted)
         self.run_token = run_token or uuid.uuid4().hex[:8]
         self._run_counter = run_counter if run_counter is not None else {"rounds": 0}
         self._run_lock = run_lock if run_lock is not None else threading.Lock()
@@ -969,7 +995,13 @@ class LedgerMindBackend:
 
     @property
     def memory_space_id(self) -> str:
+        if self._memory_space_override is not None:
+            return self._memory_space_override
         return f"memroi-{self.probe_id}"
+
+    @property
+    def prior_rounds_submitted(self) -> int:
+        return self._prior_rounds_submitted
 
     @property
     def _probe_dir(self) -> Path:
@@ -1322,7 +1354,9 @@ class LedgerMindBackend:
     def _claim_round_slot(self) -> None:
         limits = self.config.limits
         if (
-            self._stats.rounds_submitted + self._stats.rounds_hook_failed
+            self._prior_rounds_submitted
+            + self._stats.rounds_submitted
+            + self._stats.rounds_hook_failed
             >= limits.max_rounds_per_probe
         ):
             self._stats.cap_exceeded = True
@@ -1351,8 +1385,23 @@ class LedgerMindBackend:
     # -- ingest -------------------------------------------------------------
 
     def ingest(self, messages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        return self._ingest_rounds(split_rounds(messages))
+
+    def ingest_rounds(
+        self, rounds: Sequence[Sequence[Mapping[str, Any]]]
+    ) -> dict[str, Any]:
+        """Ingest already-split rounds without re-splitting.
+
+        Family facades submit round suffixes (deltas) computed from the
+        full probe messages; splitting the bare suffix again as
+        messages would glue a continuation onto the wrong round
+        boundary, so deltas enter here as rounds directly.
+        """
+
+        return self._ingest_rounds([list(round_messages) for round_messages in rounds])
+
+    def _ingest_rounds(self, rounds: list[list[Mapping[str, Any]]]) -> dict[str, Any]:
         self.prepare()
-        rounds = split_rounds(messages)
         self._stats.rounds = len(rounds)
         telemetry_path = Path(self.server.home) / "provider-telemetry.jsonl"
         seed_session = self._session_id("seed")
@@ -1472,10 +1521,15 @@ class LedgerMindBackend:
         if not callable(wait):
             return
         limits = self.config.limits
+        # The server-side terminal count is cumulative over the whole
+        # memory space; a family facade must therefore wait for
+        # prior facades' rounds plus its own, and report only its
+        # local delta as rounds_terminal.
+        expected_total = self._prior_rounds_submitted + self._stats.rounds_submitted
         try:
             result = wait(
                 self.memory_space_id,
-                self._stats.rounds_submitted,
+                expected_total,
                 terminal_timeout_s=limits.terminal_timeout_s,
                 probe_deadline_s=limits.probe_deadline_s,
                 interval_s=limits.poll_interval_s,
@@ -1504,13 +1558,14 @@ class LedgerMindBackend:
             terminal = int(result)
         else:
             terminal = 0
-        self._stats.rounds_terminal = terminal
-        if terminal < self._stats.rounds_submitted:
+        local_terminal = terminal - self._prior_rounds_submitted
+        self._stats.rounds_terminal = local_terminal
+        if local_terminal < self._stats.rounds_submitted:
             submitted = self._stats.rounds_submitted
             self._fail(
                 f"ledgermind: rounds missing at terminal wait for probe "
                 f"{self.probe_id}: submitted={submitted} "
-                f"terminal={terminal} missing={submitted - terminal} "
+                f"terminal={local_terminal} missing={submitted - local_terminal} "
                 f"delivered={self._stats.rounds_delivered}"
             )
 
@@ -1751,8 +1806,8 @@ class LedgerMindBackend:
         if self._closed:
             return
         self._closed = True
-        keep = self.keep_store == "always" or (
-            self.keep_store == "on_error" and self._error is not None
+        keep = KEEP_STORE_DEFAULT == "always" or (
+            KEEP_STORE_DEFAULT == "on_error" and self._error is not None
         )
         probe_dir = self._probe_dir
         if not keep and probe_dir.exists():

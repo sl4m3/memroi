@@ -39,6 +39,7 @@ from harness.session_action_baselines import (
     pack_complete_context,
     token_count,
 )
+from harness.run_retention import KEEP_STORE_DEFAULT
 from harness.session_action_providers import GenerationGate, estimate_prompt_tokens
 
 MEM0AI_PIN = "2.2.1"
@@ -1010,7 +1011,15 @@ class _Counters:
 
 
 class Mem0OssBackend:
-    """Per-probe mem0 backend: fresh local store, host-forced rounds ingest."""
+    """Per-probe mem0 backend: fresh local store, host-forced rounds ingest.
+
+    Retention invariant (benchmark evidence): ``close()`` retention is
+    governed solely by the global ``KEEP_STORE_DEFAULT`` constant
+    (``harness/run_retention.py``) — ``"always"`` preserves the full
+    probe store after every run, on success and on error alike. There
+    is no per-instance policy knob; the shipped path never deletes
+    traces.
+    """
 
     name = "mem0_oss"
 
@@ -1023,7 +1032,6 @@ class Mem0OssBackend:
         budget_tokens: int,
         top_k: int,
         memory_factory: Callable[[dict[str, Any]], Any] | None = None,
-        keep_store: str = "on_error",
         run_token: str | None = None,
         run_counter: dict[str, int] | None = None,
         run_lock: threading.Lock | None = None,
@@ -1032,15 +1040,12 @@ class Mem0OssBackend:
     ) -> None:
         if budget_tokens <= 0 or top_k <= 0:
             raise SessionActionError("mem0_oss backend budgets must be positive")
-        if keep_store not in ("never", "on_error", "always"):
-            raise SessionActionError(f"unknown keep_store policy: {keep_store}")
         self.config = resolved_config
         self.probe_id = str(probe_id)
         self.workdir = Path(workdir)
         self.budget_tokens = int(budget_tokens)
         self.top_k = int(top_k)
         self._factory = memory_factory
-        self.keep_store = keep_store
         self.run_token = run_token or uuid.uuid4().hex[:8]
         self._run_counter = run_counter if run_counter is not None else {"add_calls": 0}
         # Guards run_counter reservations when several probe backends of one
@@ -1593,8 +1598,8 @@ class Mem0OssBackend:
                 except Exception:
                     pass
             self._memory = None
-        keep = self.keep_store == "always" or (
-            self.keep_store == "on_error" and self._error is not None
+        keep = KEEP_STORE_DEFAULT == "always" or (
+            KEEP_STORE_DEFAULT == "on_error" and self._error is not None
         )
         store = self._store_dir
         if not keep and store.exists():

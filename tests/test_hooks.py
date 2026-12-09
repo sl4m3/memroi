@@ -50,6 +50,7 @@ def _offline_scenario(scenario: dict) -> dict:
     scenario.pop("ledgermind_file", None)
     scenario.pop("workers", None)
     scenario.pop("generation_concurrency", None)
+    scenario.pop("judge_enabled", None)
     return scenario
 
 
@@ -63,6 +64,7 @@ def _offline_in_memory(config: dict) -> dict:
         workers=1,
         generation_concurrency=None,
         budget_cap_usd=0.0,
+        judge_enabled=False,
     )
     config.pop("_mem0_config", None)
     config.pop("_ledgermind_config", None)

@@ -32,6 +32,7 @@ from typing import Any, Callable
 
 from harness.ledgermind_backend import ROOT, ResolvedLedgerMindConfig
 from harness.mem0_oss_backend import MemoryBackendError
+from harness.run_retention import KEEP_STORE_DEFAULT
 from harness.session_action_baselines import SessionActionError
 
 TERMINAL_ROUND_STATUSES = frozenset(
@@ -47,7 +48,6 @@ FAILED_ROUND_STATUSES = frozenset(
     {"failed", "knowledge_resolution_failed", "execution_semantic_failed"}
 )
 
-_LAB_ARTIFACT_GLOB = "artifacts/**/memory/**/.harness/core/bin/ledgermind-core"
 _BINDINGS_JEV = (
     ("operational", "generation-operational"),
     ("object_resolution", "generation-object-resolution"),
@@ -73,20 +73,29 @@ def resolve_core_binary(
     """Resolve the Core binary; returns (path, source kind, sha256).
 
     Order: explicit config path -> installed
-    ``~/.local/share/ledgermind/bin/ledgermind-core`` -> ``which`` ->
-    freshest lab-artifact binary (mtime desc, executable only). The binary
-    is re-signed by ``copy_signed_core`` at seed time, so only the
-    executable itself is needed.
+    ``~/.local/share/ledgermind/bin/ledgermind-core`` -> ``which``.
+    An explicit path is pinned: if it is missing or not executable the
+    resolver raises immediately instead of silently falling back to a
+    different build (which would corrupt the measurement). Only when
+    ``explicit`` is None does the installed/PATH fallback run.
+    The binary is re-signed by ``copy_signed_core`` at seed time, so only
+    the executable itself is needed. ``local_python`` is accepted for
+    call-site compatibility and ignored.
     """
 
-    candidates: list[tuple[Path, str]] = []
-    checked: list[str] = []
-    if explicit:
+    # No silent fallback to a lab-artifact binary: a stale/foreign build
+    # would silently corrupt the measurement.
+    if explicit is not None:
         path = Path(explicit).expanduser()
         if not path.is_absolute():
             path = ROOT / path
-        candidates.append((path, "config"))
-        checked.append(f"config:{path}")
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            raise SessionActionError(
+                f"ledgermind: explicit Core binary is not an executable file: {path}"
+            )
+        return path, "config", _sha256_file(path)
+    candidates: list[tuple[Path, str]] = []
+    checked: list[str] = []
     installed = Path.home() / ".local/share/ledgermind/bin/ledgermind-core"
     candidates.append((installed, "installed"))
     checked.append(f"installed:{installed}")
@@ -94,33 +103,9 @@ def resolve_core_binary(
     if which:
         candidates.append((Path(which), "path"))
         checked.append(f"path:{which}")
-    lab_artifacts: list[Path] = []
-    if local_python:
-        python_path = Path(local_python).expanduser()
-        if not python_path.is_absolute():
-            python_path = ROOT / python_path
-        # <lab>/.venv/bin/python -> lab root is two parents above .venv.
-        # Lexical parents only: the venv python is a symlink to the real
-        # interpreter, and resolve() would leave the lab tree entirely.
-        lab_root = python_path.parents[2]
-        if lab_root is not None:
-            artifacts_root = lab_root / "artifacts"
-            if artifacts_root.is_dir():
-                lab_artifacts = [
-                    path
-                    for path in artifacts_root.glob(
-                        "**/.harness/core/bin/ledgermind-core"
-                    )
-                    if path.is_file() and os.access(path, os.X_OK)
-                ]
-                lab_artifacts.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-                checked.append(f"lab-artifacts:{artifacts_root}")
     for path, kind in candidates:
         if path.is_file() and os.access(path, os.X_OK):
             return path, kind, _sha256_file(path)
-    if lab_artifacts:
-        path = lab_artifacts[0]
-        return path, "lab-artifact", _sha256_file(path)
     raise SessionActionError(
         "ledgermind: no executable Core binary found; checked: " + ", ".join(checked)
     )
@@ -217,7 +202,19 @@ def _terminate_pid(pid: int, *, sleep_fn: Callable[[float], None]) -> None:
 
 
 class LedgerMindLocalServer:
-    """One Local+Core instance for a whole arm (spaces bound per probe)."""
+    """One Local+Core instance for a whole arm (spaces bound per probe).
+
+    Retention invariant (benchmark evidence): ``close()`` retention
+    is governed solely by the global ``KEEP_STORE_DEFAULT`` constant
+    (``harness/run_retention.py``) — ``"always"`` preserves the full
+    run trace (the whole ``root`` tree: home with
+    ``rounds.db``/``secrets.json``, core ``knowledge.db``, provider
+    telemetry, logs) after every run, on success and on error alike.
+    There is no per-instance policy knob and no ``close()`` override;
+    the shipped path never removes the home (the removal in
+    ``close()`` runs only if the global constant itself were changed
+    to a non-retaining policy).
+    """
 
     def __init__(
         self,
@@ -226,14 +223,11 @@ class LedgerMindLocalServer:
         space_ids: list[str],
         workdir: str | Path,
         run_token: str | None = None,
-        keep_store: str = "on_error",
         driver_factory: Callable[[dict[str, Any], Path], dict[str, Any]] | None = None,
         driver_script: str | Path | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        if keep_store not in ("never", "on_error", "always"):
-            raise SessionActionError(f"unknown keep_store policy: {keep_store}")
         self.config = resolved_config
         self.space_ids: list[str] = list(dict.fromkeys(space_ids))
         # Absolute paths only: the driver writes the seeded home config
@@ -243,7 +237,6 @@ class LedgerMindLocalServer:
         # a minimal config that fails validation.
         self.workdir = Path(workdir).expanduser().resolve()
         self.run_token = run_token or uuid.uuid4().hex[:8]
-        self.keep_store = keep_store
         self._driver_factory = driver_factory
         self._driver_script = (
             Path(driver_script).expanduser().resolve() if driver_script else None
@@ -475,7 +468,7 @@ class LedgerMindLocalServer:
             self._kill_pidfile_local()
         self._started = False
 
-    def close(self, *, keep_home: bool | None = None) -> None:
+    def close(self) -> None:
         self._restore_signal_handlers()
         if self.pid is not None:
             _terminate_pid(self.pid, sleep_fn=self._sleep)
@@ -483,11 +476,9 @@ class LedgerMindLocalServer:
         else:
             self._kill_pidfile_local()
         self._started = False
-        keep = keep_home
-        if keep is None:
-            keep = self.keep_store == "always" or (
-                self.keep_store == "on_error" and self._dirty
-            )
+        keep = KEEP_STORE_DEFAULT == "always" or (
+            KEEP_STORE_DEFAULT == "on_error" and self._dirty
+        )
         if keep:
             return
         if self.root.exists():

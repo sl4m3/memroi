@@ -126,6 +126,7 @@ def test_v2_offline_jobs_use_rubric_v3(tmp_path: Path) -> None:
     config = runner.load_config(ROOT / "configs" / "scenarios" / "all.json")
     config["mode"] = "offline"
     config["provider"] = "recording_mock"
+    config["judge_enabled"] = False
     config["arms"] = ["no_memory", "raw_history", "sqlite_fts5"]
     config["out_dir"] = str(tmp_path)
     jobs, _hashes, derived = runner.build_jobs(config)

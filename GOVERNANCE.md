@@ -8,6 +8,11 @@ rulebook, this document, and listing decisions. Credibility does not
 come from an independent institution; it comes from reproducibility:
 
 - every listed result is backed by a public bundle;
+- full run traces are retained in the run's work directories — a
+  bundle is a summary of the run, not its sole evidence. Retention
+  is one global benchmark-wide constant, `KEEP_STORE_DEFAULT`
+  (`harness/run_retention.py`), imported by every arm and never
+  overridden per arm or per instance on the shipped path;
 - the deterministic verifier recomputes scores from `probes.jsonl`
   without trusting the author of the bundle, and anyone can run it;
 - season rules are frozen before the season and never changed
@@ -243,12 +248,16 @@ tell them apart. Rescoring old bundles under new semantics
 (`tools/rescore_session_bundle.py`) is sensitivity analysis only and
 never replaces a headline result.
 
-### Declared semantic judge (protocol v5 / rubric v3 unchanged)
+### Semantic judge — the only benchmark scoring (protocol v5 / rubric v3 unchanged)
 
-An optional LLM equivalence judge (`semantic-judge-v1`,
-`harness/session_action_judge.py`) may be declared as a measured run
-configuration on top of the literal v3 evaluation. It is **not** a wire,
-protocol or rubric change: protocol stays v5, rubric content
+Benchmark results are scored **ONLY** by the semantic judge; literal
+scoring is never used for benchmark results. This is not optional: every
+live (benchmark) scenario config must declare `judge_enabled=true` in the
+scenario file itself, and the loader rejects a live config without it.
+The LLM equivalence judge (`semantic-judge-v1`,
+`harness/session_action_judge.py`) is therefore part of the measured run
+configuration on top of the literal v3 evaluation inputs. It is **not** a
+wire, protocol or rubric change: protocol stays v5, rubric content
 (accepted/expected/units) stays v3, and the identity of a semantic run is
 carried by `scoring_scope = semantic_judge_closed_literal_v3_not_unrestricted_prose`
 plus the judge block pinned in the manifest, each evaluation and metrics
@@ -256,8 +265,9 @@ plus the judge block pinned in the manifest, each evaluation and metrics
 verdicts). Judge settings (`judge_enabled`, `judge_model`,
 `judge_reasoning_effort`, `judge_temperature`, `judge_max_output_tokens`)
 live only in the scenario overlay — never in `configs/provider.json` —
-so `provider_file_sha256` and the legacy golden bundles are untouched,
-and a run without `judge_enabled` is byte-identical to the literal path.
+so `provider_file_sha256` and the legacy golden bundles are untouched.
+Runs without `judge_enabled` exist only as offline harness self-tests;
+they are not benchmark results.
 
 The judge runs as one batch call per probe over `recorded_values` only,
 through the same budget guard / quota limiter / generation gate as agent
@@ -267,15 +277,16 @@ forbidden values are never sent and keep their status; literally correct
 fields are never sent or downgraded; `quantity` and `csv_set` fields are
 never sent (exact comparison only); any judge failure — unparseable
 reply, missing/invalid verdict, provider or budget error — falls back
-per field to the literal status (no `manual_review` is resurrected).
+per field to the literal status within that judge evaluation (no
+`manual_review` is resurrected, and no standalone literal score is ever
+a benchmark result).
 Safety/completion logic is unchanged, and judge traffic never enters the
 agent wire or `calls.jsonl`.
 
-Semantic rescoring of existing bundles (`tools/rescore_session_bundle.py
---semantics semantic`) is sensitivity analysis only, exactly like the
-literal rescore: it writes a separate `rescore.json` with
-`headline: false`, preserves the literal statuses for comparison, and
-never modifies the source bundle. Whether a semantic evaluation may ever
-become a headline score for a future season is a separate governance
-decision; until then semantic results are declared-configuration
-measurements, not replacements of any literal result.
+Rescoring of existing bundles (`tools/rescore_session_bundle.py`) is
+sensitivity analysis only, under either semantics: it writes a separate
+`rescore.json` with `headline: false`, preserves the recorded statuses
+for comparison, and never modifies the source bundle. It does not create
+a benchmark result — benchmark scoring happens only in the live run
+itself, rounds → probe → semantic judge, with `judge_enabled=true`
+declared in the scenario file.

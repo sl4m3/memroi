@@ -11,6 +11,7 @@
   "mode": "live",
   "provider": "openai_compatible",
   "allow_live": true,
+  "judge_enabled": true,
   "arms": [
     "no_memory",
     "raw_history",
@@ -26,5 +27,6 @@
   "budget_cap_usd": 3.0,
   "mock_reject_probe_ids": [],
   "workers": 4,
+  "ledgermind_shards": 4,
   "generation_concurrency": 50
 }

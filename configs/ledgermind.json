@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hook_binary": "/home/stanislav/Проекты/ledgermind/ledgermind/integrations/.venv/bin/ledgermind-integrations",
   "local_python": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/lab/.venv/bin/python",
-  "core_binary": null,
+  "core_binary": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/core/target/release/ledgermind-core",
   "generation": {
     "profile": "memory_write_v5",
     "model": null,

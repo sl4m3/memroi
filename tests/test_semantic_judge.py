@@ -62,6 +62,7 @@ def _trim_offline(config: dict) -> dict:
         workers=1,
         generation_concurrency=None,
         budget_cap_usd=0.0,
+        judge_enabled=False,
     )
     config.pop("_mem0_config", None)
     config.pop("_ledgermind_config", None)
@@ -929,7 +930,17 @@ def test_judge_keys_come_only_from_scenario_overlay(tmp_path):
         encoding="utf-8",
     )
     # Provider-file judge_* values are ignored without an overlay say-so.
-    config = runner.load_config(_scenario_payload(tmp_path, provider_path))
+    # (Offline: a live overlay without judge_enabled=true is now rejected
+    # by the loader gate before judge_* resolution.)
+    config = runner.load_config(
+        _scenario_payload(
+            tmp_path,
+            provider_path,
+            mode="offline",
+            provider="recording_mock",
+            allow_live=False,
+        )
+    )
     assert config["judge_enabled"] is False
     assert config["judge_model"] is None
     assert config["judge_reasoning_effort"] == "minimal"

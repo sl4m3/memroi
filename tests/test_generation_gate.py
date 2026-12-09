@@ -68,6 +68,7 @@ def config_for(tmp_path: Path, **overrides: object) -> dict:
         workers=1,
         generation_concurrency=None,
         budget_cap_usd=0.0,
+        judge_enabled=False,
     )
     config.pop("_mem0_config", None)
     config.pop("_ledgermind_config", None)

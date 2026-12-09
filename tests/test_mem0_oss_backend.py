@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from harness import mem0_oss_backend as mob  # noqa: E402
+from harness import run_retention  # noqa: E402
 from harness import session_action_baselines as sab  # noqa: E402
 
 MINI = ROOT / "examples" / "mini-15-rounds"
@@ -517,12 +518,21 @@ def test_probe_isolation_scopes_and_stores(tmp_path, monkeypatch):
     assert (tmp_path / "P1-tok12345").is_dir()
     assert (tmp_path / "P2-tok12345").is_dir()
     b1.close()
-    assert not (tmp_path / "P1-tok12345").exists()
+    # Global retention (KEEP_STORE_DEFAULT): the default close keeps
+    # the probe store — traces are benchmark evidence, never deleted
+    # on success. (Previously this asserted the old on_error default
+    # removed P1's store; the policy knob was removed by user decision
+    # in favour of the single global constant.)
+    assert (tmp_path / "P1-tok12345").exists()
     assert (tmp_path / "P2-tok12345").exists()
     b2.close()
+    assert (tmp_path / "P2-tok12345").exists()
 
 
-def test_close_keeps_store_on_error(tmp_path, monkeypatch):
+def test_close_retains_store_on_error(tmp_path, monkeypatch):
+    # Renamed from test_close_keeps_store_on_error: retention is no
+    # longer an on_error policy — the global KEEP_STORE_DEFAULT
+    # ("always") retains the store on the error path too.
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     backend, fake, _ = make_backend(
         tmp_path, "P1", script={"add_errors": [RuntimeError("boom")]}
@@ -531,6 +541,36 @@ def test_close_keeps_store_on_error(tmp_path, monkeypatch):
         backend.ingest(mini_messages("P1"))
     backend.close()
     assert (tmp_path / "P1-tok12345").is_dir()
+
+
+def test_default_close_retains_probe_traces(tmp_path, monkeypatch):
+    # Analogue of the ledgermind retention test: default (global)
+    # retention — a successful close keeps the probe store untouched.
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    backend, fake, _ = make_backend(tmp_path, "P1")
+    backend.ingest(mini_messages("P1"))
+    store = tmp_path / "P1-tok12345"
+    assert store.is_dir()
+    assert run_retention.KEEP_STORE_DEFAULT == "always"
+    assert not hasattr(backend, "keep_store")  # no per-instance knob
+    # Real mem0 writes its qdrant files under the store; the fake
+    # factory does not, so leave a stand-in trace file to prove the
+    # default close does not touch store contents.
+    (store / "qdrant" / "trace.bin").write_bytes(b"mem0-trace-bytes")
+    files_before = {
+        str(path.relative_to(store)): path.read_bytes()
+        for path in sorted(store.rglob("*"))
+        if path.is_file()
+    }
+    assert files_before == {"qdrant/trace.bin": b"mem0-trace-bytes"}
+    backend.close()
+    files_after = {
+        str(path.relative_to(store)): path.read_bytes()
+        for path in sorted(store.rglob("*"))
+        if path.is_file()
+    }
+    assert files_after == files_before  # retained, byte-identical
+    assert fake.closed is True  # memory itself is still closed
 
 
 def test_reset_cleans_only_own_directory(tmp_path, monkeypatch):
@@ -844,6 +884,7 @@ def _mem0_runner_config(tmp_path: Path, factory) -> dict:
         workers=1,
         generation_concurrency=None,
         budget_cap_usd=0.0,
+        judge_enabled=False,
     )
     config.pop("_ledgermind_config", None)
     config["ledgermind_file"] = None
@@ -948,6 +989,7 @@ def _scenario_dict(tmp_path: Path, **extra) -> Path:
         "rubric": "examples/mini-15-rounds/rubric.json",
         "mode": "live",
         "allow_live": True,
+        "judge_enabled": True,
         "model": "muse-ember-1.1",
         "budget_cap_usd": 1.0,
         "reasoning_effort": "low",

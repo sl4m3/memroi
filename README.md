@@ -22,13 +22,14 @@ coding-agent (Codex-style) action loop:
 - memory is injected inside `action_history` immediately after
   `initial_observation` — there are no developer messages, reminder
   tags, or suffixes;
-- the simulator is deterministic; scoring uses typed assertion rules
-  with `correct` / `incorrect` / `manual_review` statuses (a review is
-  not a success), never an LLM judge. The current corpus
+- the simulator is deterministic; benchmark scoring is done **only**
+  by the semantic judge — literal scoring is never used for benchmark
+  results (see "Live runs" below). Typed assertion rules remain the
+  rubric inputs and hard guards to the judge. The current corpus
   (`data/memory-lifecycle-2026-11-22-v2/`, rubric v3, protocol v5) has no
   `manual_review`: fields are literal/typed-quantity/csv-set only and the
-  sole canonical refusal is `unknown`. The frozen v1 corpus stays on
-  rubric v2 / protocol v4 legacy scoring.
+  sole canonical refusal is `unknown`. The frozen v1 corpus stays
+  verifiable under the preserved rubric v2 / protocol v4 legacy branch.
 
 This is a compatible reimplementation of the observable LedgerMind
 benchmark protocol in MemROI; no LedgerMind source is imported
@@ -131,23 +132,36 @@ The three all-size block configs (`all-baselines.json`, `all-mem0.json`,
 `all-ledgermind.json`) split the all-arms `all.json` run by arm group so
 each block can be launched (and budgeted) separately. All five configs
 declare `workers`, `generation_concurrency`, and `budget_cap_usd`
-explicitly in the scenario file; the loader rejects a live config that
-omits any of them instead of silently falling back to defaults.
+explicitly in the scenario file, and set `judge_enabled: true` there;
+the loader rejects a live config that omits any of them (or does not
+enable the semantic judge) instead of silently falling back to defaults.
 
 ## Live runs
 
 Live Chat Completions require explicit gates in a self-contained JSON
 config (see `configs/scenarios/mini.json`):
 `mode: live`, `allow_live: true`, a model, a positive
-`budget_cap_usd`, `max_calls`, `api_key_env`, and an explicit
-`reasoning_effort`, with a budget check before every call. The
+`budget_cap_usd`, `max_calls`, `api_key_env`, an explicit
+`reasoning_effort`, and `judge_enabled: true`, with a budget check
+before every call. `judge_enabled: true` is mandatory for live configs:
+benchmark results are scored only by the semantic judge
+(rounds → probe → judge), and the loader does not support a literal
+scoring path for live configs — a missing or `false` `judge_enabled` is
+rejected at load time. Judge settings live only in the scenario overlay;
+without an explicit `judge_model` the judge falls back to the config's
+`model` (from `configs/provider.json`). The
 canonical live configs target the direct Meta Model API
 (`https://api.meta.ai/v1`, model `muse-ember-1.1`, no route pin, flat
 `reasoning_effort`, rates input $0.07/M and output $0.35/M tokens).
 The key is read from the environment variable named by `api_key_env`
 (`MODEL_API_KEY`) or from the file named by `provider_token_file`,
 and is never written to a bundle. Offline mock runs construct no
-network client.
+network client. Live runs of **every arm** retain their full traces
+(probe stores, server homes, telemetry, spool and transcripts) in
+the run work directories after every run, success or error alike —
+one global retention policy for all arms (the `KEEP_STORE_DEFAULT`
+constant in `harness/run_retention.py`, never overridden per arm on
+the shipped path); the bundle is a summary, not the sole evidence.
 
 ## Hooks
 

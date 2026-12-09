@@ -10,6 +10,7 @@ live test at the bottom of this file.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import os
 import sqlite3
@@ -27,9 +28,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from harness import ledgermind_backend as lmb  # noqa: E402
+from harness import run_retention  # noqa: E402
 from harness import session_action_baselines as sab  # noqa: E402
 from harness.ledgermind_server import LedgerMindLocalServer  # noqa: E402
-from harness.mem0_oss_backend import MemoryBackendError  # noqa: E402
+from harness import ledgermind_server as lms  # noqa: E402
+from harness import mem0_oss_backend as mob  # noqa: E402
+from harness.mem0_oss_backend import Mem0OssBackend, MemoryBackendError  # noqa: E402
 from harness.session_action_providers import BudgetGuard  # noqa: E402
 from tools import run_session_baselines as runner  # noqa: E402
 
@@ -51,6 +55,7 @@ def _trim_offline(config: dict) -> dict:
         workers=1,
         generation_concurrency=None,
         budget_cap_usd=0.0,
+        judge_enabled=False,
     )
     config.pop("_mem0_config", None)
     config["mem0_file"] = None
@@ -547,6 +552,71 @@ def test_ingest_emission_sequence_transcript_and_counters(tmp_path, monkeypatch)
     backend.close()
 
 
+def test_default_backend_close_retains_probe_traces(tmp_path, monkeypatch):
+    # Default retention (benchmark evidence): a successful close keeps
+    # the probe dir (spool/transcripts/lifecycle) untouched.
+    hook = write_fake_hook(tmp_path)
+    backend, _server, _records = make_backend(tmp_path, monkeypatch, hook)
+    backend.ingest(multi_turn_messages())
+    probe_dir = tmp_path / "work" / f"P1-{backend.run_token}"
+    files_before = {
+        str(path.relative_to(probe_dir)): path.read_bytes()
+        for path in sorted(probe_dir.rglob("*"))
+        if path.is_file()
+    }
+    assert files_before  # spool/transcripts/lifecycle traces exist
+    assert any("transcripts" in name for name in files_before)
+    # Global retention: the single KEEP_STORE_DEFAULT constant governs,
+    # there is no per-instance keep_store attribute/policy knob.
+    assert run_retention.KEEP_STORE_DEFAULT == "always"
+    assert not hasattr(backend, "keep_store")
+    backend.close()
+    files_after = {
+        str(path.relative_to(probe_dir)): path.read_bytes()
+        for path in sorted(probe_dir.rglob("*"))
+        if path.is_file()
+    }
+    assert files_after == files_before  # retained, byte-identical
+    # Second default backend (previously the explicit keep_store="never"
+    # API case): the per-instance policy knob was removed by user
+    # decision — close now retains under the global constant too.
+    backend2, _server2, _records2 = make_backend(
+        tmp_path,
+        monkeypatch,
+        hook,
+        workdir_name="second-default",
+    )
+    backend2.ingest(multi_turn_messages())
+    probe_dir2 = tmp_path / "second-default" / f"P1-{backend2.run_token}"
+    files_before2 = {
+        str(path.relative_to(probe_dir2)): path.read_bytes()
+        for path in sorted(probe_dir2.rglob("*"))
+        if path.is_file()
+    }
+    assert files_before2
+    backend2.close()
+    files_after2 = {
+        str(path.relative_to(probe_dir2)): path.read_bytes()
+        for path in sorted(probe_dir2.rglob("*"))
+        if path.is_file()
+    }
+    assert files_after2 == files_before2  # retained, byte-identical
+
+
+def test_retention_is_one_global_constant_for_all_arms():
+    # Globality: one constant in harness.run_retention governs every
+    # stored-trace arm; no class exposes a per-instance retention knob
+    # (constructor parameter or close() override parameter).
+    assert run_retention.KEEP_STORE_DEFAULT == "always"
+    for module in (mob, lmb, lms):
+        assert module.KEEP_STORE_DEFAULT is run_retention.KEEP_STORE_DEFAULT
+    for cls in (Mem0OssBackend, lmb.LedgerMindBackend, LedgerMindLocalServer):
+        params = inspect.signature(cls.__init__).parameters
+        assert "keep_store" not in params, cls.__name__
+    close_params = inspect.signature(LedgerMindLocalServer.close).parameters
+    assert "keep_home" not in close_params
+
+
 def test_ingest_all_hook_failures_raises(tmp_path, monkeypatch):
     hook = write_fake_hook(tmp_path)
     backend, _server, _records = make_backend(tmp_path, monkeypatch, hook, mode="fail")
@@ -944,12 +1014,21 @@ def test_server_manager_fake_driver_lifecycle(tmp_path):
         server.close()
         procs[0].wait(timeout=10)
         assert procs[0].poll() is not None
-        assert not server.root.exists()  # clean home removed (not dirty)
+        # Default retention: a clean successful close keeps the full
+        # home trace untouched (benchmark evidence, never deleted).
+        # Governed by the one global constant; no per-instance knob.
+        assert run_retention.KEEP_STORE_DEFAULT == "always"
+        assert not hasattr(server, "keep_store")
+        assert server.root.exists()
+        assert (server.home / "server.token").read_text(encoding="utf-8") == (
+            "fake-token\n"
+        )
     finally:
         for proc in procs:
             if proc.poll() is None:
                 proc.kill()
-    # Dirty server (error) keeps its home under on_error.
+    # Dirty server (previously the explicit on_error policy case): a
+    # dirty close keeps its home — now simply via the global constant.
     server2 = LedgerMindLocalServer(
         resolved_config(str(hook), raw),
         space_ids=["memroi-P1"],
@@ -967,6 +1046,127 @@ def test_server_manager_fake_driver_lifecycle(tmp_path):
         for proc in procs:
             if proc.poll() is None:
                 proc.kill()
+    # Previously the explicit never policy case (close removed the
+    # home): the per-instance knob was removed by user decision, so a
+    # default close now retains the home under the global constant.
+    server3 = LedgerMindLocalServer(
+        resolved_config(str(hook), raw),
+        space_ids=["memroi-P1"],
+        workdir=tmp_path / "mgr",
+        run_token="mgr3",
+        driver_factory=fake_driver,
+    )
+    try:
+        server3.start()
+        server3.close()
+        procs[-1].wait(timeout=10)
+        assert server3.root.exists()
+        assert (server3.home / "server.token").read_text(encoding="utf-8") == (
+            "fake-token\n"
+        )
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_resolve_core_binary_ignores_lab_artifacts(tmp_path, monkeypatch):
+    from harness.ledgermind_server import resolve_core_binary
+
+    lab_python = tmp_path / "lab" / ".venv" / "bin" / "python"
+    lab_python.parent.mkdir(parents=True)
+    lab_python.write_text("", encoding="utf-8")
+    artifact = (
+        tmp_path
+        / "lab"
+        / "artifacts"
+        / "old-run"
+        / "memory"
+        / ".harness"
+        / "core"
+        / "bin"
+        / "ledgermind-core"
+    )
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(b"stale-artifact-core")
+    artifact.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    with pytest.raises(sab.SessionActionError) as excinfo:
+        resolve_core_binary(None, local_python=lab_python)
+    message = str(excinfo.value)
+    assert "no executable Core binary found" in message
+    installed = home / ".local/share/ledgermind/bin/ledgermind-core"
+    assert f"installed:{installed}" in message
+    assert str(artifact) not in message
+    assert "lab-artifact" not in message
+
+
+def test_resolve_core_binary_priority_config_installed_path(tmp_path, monkeypatch):
+    from harness.ledgermind_server import resolve_core_binary
+
+    def fake_core(path: Path, payload: bytes) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        path.chmod(0o755)
+        return path
+
+    home = tmp_path / "home"
+    installed = fake_core(
+        home / ".local/share/ledgermind/bin/ledgermind-core", b"installed-core"
+    )
+    on_path = fake_core(tmp_path / "bin" / "ledgermind-core", b"path-core")
+    explicit = fake_core(tmp_path / "explicit" / "ledgermind-core", b"explicit-core")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("shutil.which", lambda name: str(on_path))
+    path, source, _sha = resolve_core_binary(explicit)
+    assert (path, source) == (explicit, "config")
+    path, source, _sha = resolve_core_binary(None)
+    assert (path, source) == (installed, "installed")
+    installed.unlink()
+    path, source, _sha = resolve_core_binary(None)
+    assert (path, source) == (on_path, "path")
+
+
+def test_resolve_core_binary_explicit_missing_no_fallback(tmp_path, monkeypatch):
+    from harness.ledgermind_server import resolve_core_binary
+
+    home = tmp_path / "home"
+    installed = home / ".local/share/ledgermind/bin/ledgermind-core"
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(b"installed-core")
+    installed.chmod(0o755)
+    missing = tmp_path / "explicit" / "ledgermind-core"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    with pytest.raises(sab.SessionActionError) as excinfo:
+        resolve_core_binary(missing)
+    message = str(excinfo.value)
+    assert "explicit" in message
+    assert str(missing) in message
+
+
+def test_resolve_core_binary_explicit_not_executable_no_fallback(tmp_path, monkeypatch):
+    from harness.ledgermind_server import resolve_core_binary
+
+    home = tmp_path / "home"
+    installed = home / ".local/share/ledgermind/bin/ledgermind-core"
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(b"installed-core")
+    installed.chmod(0o755)
+    explicit = tmp_path / "explicit" / "ledgermind-core"
+    explicit.parent.mkdir(parents=True)
+    explicit.write_bytes(b"explicit-core")
+    explicit.chmod(0o644)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    with pytest.raises(sab.SessionActionError) as excinfo:
+        resolve_core_binary(explicit)
+    message = str(excinfo.value)
+    assert "explicit" in message
+    assert str(explicit) in message
 
 
 # ---------------------------------------------------------------------------
@@ -1121,8 +1321,12 @@ def test_server_start_fails_loudly_when_resolution_env_unset(
     from harness import ledgermind_server as lms
 
     hook = write_fake_hook(tmp_path)
+    core = tmp_path / "ledgermind-core"
+    core.write_bytes(b"fake-core")
+    core.chmod(0o755)
     raw = valid_raw(str(hook))
     raw["local_python"] = str(lab_python)
+    raw["core_binary"] = str(core)
     raw["generation"]["api_key_env"] = "MODEL_API_KEY"
     raw["resolution_decision_api_key_env"] = "OPENROUTER_API_KEY"
     raw["resolution_decision_api_key_token_file"] = None
@@ -2056,4 +2260,5 @@ def test_live_mini_ledgermind_recall_nonempty(tmp_path):
             backend.close()
     finally:
         server.close()
-    assert not server.root.exists()
+    # Default retention: the full run trace stays as benchmark evidence.
+    assert server.root.exists()
