@@ -36,6 +36,8 @@ from harness.session_action_baselines import (  # noqa: E402
     build_manifest,
     checkpoint_message_count,
     digest_file,
+    digest_json,
+    digest_text,
     frozen_assertion_rubric,
     frozen_task,
     iter_corpus_probes,
@@ -47,6 +49,7 @@ from harness.session_action_baselines import (  # noqa: E402
     verify_action_bundle,
     write_bundle,
 )
+from harness.hooks import HookDispatcher, load_hook_registry  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
     ProviderError,
@@ -98,6 +101,9 @@ DEFAULTS: dict[str, Any] = {
     "prompt_cache_key": False,
     "scenarios": None,
     "provider_file_sha256": "",
+    "hooks_file": None,
+    "hooks_file_sha256": "",
+    "hooks": [],
 }
 
 
@@ -106,7 +112,7 @@ def resolve_config_path(value: str | Path) -> Path:
     return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
 
 
-def _resolve_provider_file(ref: str, config_path: str | Path) -> Path:
+def _resolve_sidecar_file(ref: str, config_path: str | Path, label: str) -> Path:
     ref_path = Path(ref).expanduser()
     if ref_path.is_absolute():
         candidates = [ref_path]
@@ -118,8 +124,12 @@ def _resolve_provider_file(ref: str, config_path: str | Path) -> Path:
         ]
     found = next((c for c in candidates if c.is_file()), None)
     if found is None:
-        raise SessionActionError(f"provider_file not found: {ref}")
+        raise SessionActionError(f"{label} not found: {ref}")
     return found
+
+
+def _resolve_provider_file(ref: str, config_path: str | Path) -> Path:
+    return _resolve_sidecar_file(ref, config_path, "provider_file")
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -141,6 +151,22 @@ def load_config(path: str | Path) -> dict[str, Any]:
         config["provider_file_sha256"] = digest_file(provider_path)
     config.update(overlay)
     canonicalize_token_file_key(config)
+    # Hooks are part of the measured run configuration, not provider
+    # constants: hooks_file is read only from the scenario overlay.
+    config["hooks_file"] = overlay.get("hooks_file")
+    config["hooks_file_sha256"] = ""
+    config["hooks"] = []
+    config.pop("_hooks_registry", None)
+    if config["hooks_file"] is not None:
+        hooks_ref = config["hooks_file"]
+        if not isinstance(hooks_ref, str) or not hooks_ref.strip():
+            raise SessionActionError("hooks_file must be a non-empty string")
+        hooks_path = _resolve_sidecar_file(hooks_ref, path, "hooks_file")
+        registry = load_hook_registry(hooks_path)
+        config["hooks_file"] = hooks_ref
+        config["hooks_file_sha256"] = registry.hooks_file_sha256
+        config["hooks"] = registry.manifest_hooks()
+        config["_hooks_registry"] = registry
     # Memory backends in this contour are local and make no model calls:
     # reasoning effort belongs to the agent alone. Accept the explicit
     # agent_* name from provider/scenario configs.
@@ -414,6 +440,12 @@ def _provider_error_trace(
     return trace
 
 
+def _attach_hook_events(trace: dict[str, Any], dispatcher: Any) -> dict[str, Any]:
+    if dispatcher is not None and getattr(dispatcher, "records", None):
+        trace["hook_events"] = list(dispatcher.records)
+    return trace
+
+
 def run_arm(
     config: Mapping[str, Any],
     arm: str,
@@ -429,9 +461,19 @@ def run_arm(
     )
     traces: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
+    hooks_registry = config.get("_hooks_registry")
     try:
         for job in jobs:
             query = retrieval_query(job["task"])
+            dispatcher = None
+            if hooks_registry is not None and hooks_registry.entries:
+                dispatcher = HookDispatcher(
+                    hooks_registry,
+                    probe_id=str(job["probe_id"]),
+                    task_id=str(job["task"].get("id") or job["probe_id"]),
+                    arm=arm,
+                    scenario_id=str(job["scenario_id"]),
+                )
             try:
                 if arm == "no_memory":
                     memory = NoMemoryBackend().recall(query)
@@ -451,8 +493,26 @@ def run_arm(
                     finally:
                         backend.close()
             except ContextOverflow as exc:
-                traces.append(_empty_overflow_trace(job, arm, exc))
+                traces.append(
+                    _attach_hook_events(
+                        _empty_overflow_trace(job, arm, exc), dispatcher
+                    )
+                )
                 continue
+            if dispatcher is not None:
+                dispatcher.emit(
+                    "memory_recalled",
+                    step=None,
+                    fields={
+                        "backend": str(memory.diagnostics.get("backend") or arm),
+                        "tokens": memory.tokens,
+                        "item_count": memory.item_count,
+                        "omitted_count": memory.omitted_count,
+                        "diagnostics_digest": digest_json(memory.diagnostics),
+                        "memory_text_digest": digest_text(memory.text),
+                        "query_digest": digest_text(query),
+                    },
+                )
             calls_start = len(provider.records)
             try:
                 result = run_action_probe(
@@ -463,9 +523,14 @@ def run_arm(
                     arm=arm,
                     language=config["language"],
                     max_actions=config["max_actions"],
+                    hooks=dispatcher,
                 )
             except ProviderError as exc:
-                traces.append(_provider_error_trace(job, arm, exc))
+                traces.append(
+                    _attach_hook_events(
+                        _provider_error_trace(job, arm, exc), dispatcher
+                    )
+                )
                 calls.extend(provider.records[calls_start:])
                 continue
             traces.append(result["trace"])

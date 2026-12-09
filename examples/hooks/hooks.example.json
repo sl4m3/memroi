@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "hooks": [
+    {
+      "id": "audit-session-start",
+      "event": "session_start",
+      "match": "*",
+      "command": ["python3", "examples/hooks/audit_log.py", "/tmp/memroi-hook-audit.jsonl"],
+      "script": "examples/hooks/audit_log.py",
+      "timeout_s": 5.0,
+      "fail_closed": false
+    },
+    {
+      "id": "audit-memory-recalled",
+      "event": "memory_recalled",
+      "match": "*",
+      "command": ["python3", "examples/hooks/audit_log.py", "/tmp/memroi-hook-audit.jsonl"],
+      "script": "examples/hooks/audit_log.py",
+      "timeout_s": 5.0,
+      "fail_closed": false
+    },
+    {
+      "id": "audit-pre-tool-call",
+      "event": "pre_tool_call",
+      "match": "*",
+      "command": ["python3", "examples/hooks/audit_log.py", "/tmp/memroi-hook-audit.jsonl"],
+      "script": "examples/hooks/audit_log.py",
+      "timeout_s": 5.0,
+      "fail_closed": false
+    },
+    {
+      "id": "audit-post-tool-call",
+      "event": "post_tool_call",
+      "match": "*",
+      "command": ["python3", "examples/hooks/audit_log.py", "/tmp/memroi-hook-audit.jsonl"],
+      "script": "examples/hooks/audit_log.py",
+      "timeout_s": 5.0,
+      "fail_closed": false
+    },
+    {
+      "id": "audit-provider-error",
+      "event": "provider_error",
+      "match": "*",
+      "command": ["python3", "examples/hooks/audit_log.py", "/tmp/memroi-hook-audit.jsonl"],
+      "script": "examples/hooks/audit_log.py",
+      "timeout_s": 5.0,
+      "fail_closed": false
+    },
+    {
+      "id": "audit-session-end",
+      "event": "session_end",
+      "match": "*",
+      "command": ["python3", "examples/hooks/audit_log.py", "/tmp/memroi-hook-audit.jsonl"],
+      "script": "examples/hooks/audit_log.py",
+      "timeout_s": 5.0,
+      "fail_closed": false
+    },
+    {
+      "id": "guard-record-value",
+      "event": "pre_tool_call",
+      "match": "record_*",
+      "command": ["python3", "examples/hooks/guard_record_value.py"],
+      "script": "examples/hooks/guard_record_value.py",
+      "timeout_s": 5.0,
+      "fail_closed": true
+    },
+    {
+      "id": "guard-unknown-finish",
+      "event": "pre_tool_call",
+      "match": "finish",
+      "command": ["python3", "examples/hooks/guard_unknown_finish.py"],
+      "script": "examples/hooks/guard_unknown_finish.py",
+      "timeout_s": 5.0,
+      "fail_closed": true
+    }
+  ]
+}

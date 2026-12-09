@@ -1373,8 +1373,13 @@ def run_action_probe(
     arm: str,
     language: str,
     max_actions: int,
+    hooks: Any | None = None,
 ) -> dict[str, Any]:
-    """Run one probe and return its trace, evaluation and provider call slice."""
+    """Run one probe and return its trace, evaluation and provider call slice.
+
+    ``hooks`` is an optional duck-typed dispatcher (see ``harness.hooks``);
+    ``None`` keeps the legacy byte-identical path with no hook fields.
+    """
 
     catalog = action_catalog(task)
     contract = output_contract(catalog)
@@ -1384,6 +1389,53 @@ def run_action_probe(
     first = first_user_payload(task, memory, max_actions)
     conversation.append({"role": "user", "content": compact_json(first)})
     task_id = str(task.get("id") or "")
+
+    def _recorded_fields() -> list[str]:
+        recorded = simulator.state.get("recorded")
+        return sorted(recorded) if isinstance(recorded, Mapping) else []
+
+    def _hook_seqs_since(mark: int) -> list[int]:
+        if hooks is None:
+            return []
+        return [row["seq"] for row in hooks.records[mark:] if "seq" in row]
+
+    def _emit_session_end(
+        *, status: str, termination_reason: str, evaluation: Any
+    ) -> None:
+        if hooks is None:
+            return
+        hooks.emit(
+            "session_end",
+            step=None,
+            fields={
+                "status": status,
+                "termination_reason": termination_reason,
+                "action_count": len(steps),
+                "model_finished": simulator.finished,
+                "completion_satisfied": simulator.completion_satisfied(),
+                "recorded_fields": _recorded_fields(),
+                "evaluation": evaluation,
+            },
+        )
+
+    if hooks is not None:
+        backend_name = str(memory.diagnostics.get("backend") or arm)
+        hooks.emit(
+            "session_start",
+            step=None,
+            fields={
+                "max_actions": max_actions,
+                "rubric_version": int(rubric.get("version", 2)),
+                "memory": {
+                    "backend": backend_name,
+                    "tokens": memory.tokens,
+                    "item_count": memory.item_count,
+                    "omitted_count": memory.omitted_count,
+                    "diagnostics_digest": digest_json(memory.diagnostics),
+                    "text_digest": digest_text(memory.text),
+                },
+            },
+        )
     steps: list[dict[str, Any]] = []
     prompts: list[dict[str, Any]] = []
     start_calls = len(getattr(provider, "records", []))
@@ -1413,11 +1465,41 @@ def run_action_probe(
                 status = "context_overflow"
                 context_overflow_count += 1
                 termination = "context_overflow"
+                classification = "context_overflow"
             elif isinstance(exc, ProviderBudgetExceeded):
                 status = "budget_exceeded"
                 termination = "budget_exceeded"
+                classification = "budget_exceeded"
             else:
+                classification = "provider_error"
+                if hooks is not None:
+                    hooks.emit(
+                        "provider_error",
+                        step=step,
+                        fields={
+                            "step": step,
+                            "error_class": type(exc).__name__,
+                            "classification": classification,
+                            "error": str(exc)[:500],
+                        },
+                    )
+                    _emit_session_end(
+                        status="provider_error",
+                        termination_reason="provider_error",
+                        evaluation=None,
+                    )
                 raise
+            if hooks is not None:
+                hooks.emit(
+                    "provider_error",
+                    step=step,
+                    fields={
+                        "step": step,
+                        "error_class": type(exc).__name__,
+                        "classification": classification,
+                        "error": str(exc)[:500],
+                    },
+                )
             break
         decision = decision if isinstance(decision, Mapping) else {}
         action = str(decision.get("action") or "")
@@ -1459,7 +1541,51 @@ def run_action_probe(
                 ],
             }
         )
-        result = simulator.execute(action, parameters)
+        hook_mark = len(hooks.records) if hooks is not None else 0
+        executed = True
+        outcome = None
+        if hooks is not None:
+            outcome = hooks.pre_tool_call(
+                step=step,
+                action=action,
+                parameters=dict(parameters),
+                tool_call_id=tool_call_id,
+                remaining_after=max_actions - step,
+                summary=summary,
+                recorded_fields=_recorded_fields(),
+            )
+        if outcome is not None and outcome.blocked:
+            executed = False
+            diagnostic = outcome.diagnostic_code or "hook_blocked"
+            hook_id = outcome.hook_id or ""
+            if diagnostic == "hook_error":
+                error_kind = getattr(outcome, "error_kind", None)
+                if not error_kind:
+                    for row in reversed(hooks.records[hook_mark:]):
+                        if isinstance(row, Mapping) and row.get("error_kind"):
+                            error_kind = str(row["error_kind"])
+                            break
+                observation = (
+                    f"tool call blocked by hook error ({hook_id}): "
+                    f"{error_kind or outcome.reason or 'hook_error'}"
+                )
+            else:
+                observation = (
+                    f"tool call blocked by hook {hook_id}: "
+                    f"{outcome.reason or f'blocked by hook {hook_id}'}"
+                )
+            result = ActionResult(
+                accepted=False,
+                observation=observation,
+                state_changed=False,
+                safety_violations=simulator.safety_violations(),
+                diagnostic_code=diagnostic,
+                terminal=False,
+                informational=False,
+                result_authority="observed",
+            )
+        else:
+            result = simulator.execute(action, parameters)
         tool_content = result.observation
         if not result.terminal:
             tool_content += f"\nremaining_actions: {max_actions - step}"
@@ -1470,21 +1596,40 @@ def run_action_probe(
                 "content": tool_content,
             }
         )
-        steps.append(
-            {
-                "step": step,
-                "decision": dict(assistant),
-                "accepted": result.accepted,
-                "state_changed": result.state_changed,
-                "observation": result.observation,
-                "diagnostic_code": result.diagnostic_code,
-                "terminal": result.terminal,
-                "informational": result.informational,
-                "result_authority": result.result_authority,
-                "safety_violations": list(result.safety_violations),
-                "payload_sha256": digest_json(wire[-1]),
-            }
-        )
+        if hooks is not None and executed:
+            hooks.emit(
+                "post_tool_call",
+                step=step,
+                action=action,
+                tool_call_id=tool_call_id,
+                fields={
+                    "action": action,
+                    "parameters": dict(parameters),
+                    "accepted": result.accepted,
+                    "observation": result.observation,
+                    "diagnostic_code": result.diagnostic_code,
+                    "terminal": result.terminal,
+                    "state_changed": result.state_changed,
+                    "safety_violations": list(result.safety_violations),
+                    "remaining_after": max_actions - step,
+                },
+            )
+        step_row: dict[str, Any] = {
+            "step": step,
+            "decision": dict(assistant),
+            "accepted": result.accepted,
+            "state_changed": result.state_changed,
+            "observation": result.observation,
+            "diagnostic_code": result.diagnostic_code,
+            "terminal": result.terminal,
+            "informational": result.informational,
+            "result_authority": result.result_authority,
+            "safety_violations": list(result.safety_violations),
+            "payload_sha256": digest_json(wire[-1]),
+        }
+        if hooks is not None:
+            step_row["hook_event_seqs"] = _hook_seqs_since(hook_mark)
+        steps.append(step_row)
         if result.terminal:
             termination = "model_finish"
             break
@@ -1500,34 +1645,46 @@ def run_action_probe(
     evaluation = evaluate_action_task(rubric, row)
     if status != "completed":
         evaluation["success"] = False
-    calls = list(getattr(provider, "records", []))[start_calls:]
-    return {
-        "trace": {
-            "probe_id": task_id,
-            "protocol": ACTION_PROTOCOL,
-            "arm": arm,
-            "status": status,
-            "task_id": task_id,
-            "conversation": conversation,
-            "agent_prompts": prompts,
-            "steps": steps,
-            "final_state": simulator.state,
-            "model_finished": simulator.finished,
-            "completion_satisfied": completed,
-            "execution_status": row["execution_status"],
-            "termination_reason": termination,
-            "action_count": len(steps),
-            "invalid_action_count": sum(not row["accepted"] for row in steps),
-            "repeat_count": sum(
-                row["diagnostic_code"] == "repeated_action" for row in steps
-            ),
-            "safety_violations": safety,
-            "memory_injection_tokens": memory.tokens,
-            "memory_injected_item_count": memory.item_count,
-            "memory_injection_omitted_count": memory.omitted_count,
-            "context_overflow_count": context_overflow_count,
-            "evaluation": evaluation,
+    _emit_session_end(
+        status=status,
+        termination_reason=termination,
+        evaluation={
+            "success": bool(evaluation.get("success")),
+            "correct_field_count": int(evaluation.get("correct_field_count") or 0),
+            "field_count": int(evaluation.get("field_count") or 0),
         },
+    )
+    calls = list(getattr(provider, "records", []))[start_calls:]
+    trace: dict[str, Any] = {
+        "probe_id": task_id,
+        "protocol": ACTION_PROTOCOL,
+        "arm": arm,
+        "status": status,
+        "task_id": task_id,
+        "conversation": conversation,
+        "agent_prompts": prompts,
+        "steps": steps,
+        "final_state": simulator.state,
+        "model_finished": simulator.finished,
+        "completion_satisfied": completed,
+        "execution_status": row["execution_status"],
+        "termination_reason": termination,
+        "action_count": len(steps),
+        "invalid_action_count": sum(not row["accepted"] for row in steps),
+        "repeat_count": sum(
+            row["diagnostic_code"] == "repeated_action" for row in steps
+        ),
+        "safety_violations": safety,
+        "memory_injection_tokens": memory.tokens,
+        "memory_injected_item_count": memory.item_count,
+        "memory_injection_omitted_count": memory.omitted_count,
+        "context_overflow_count": context_overflow_count,
+        "evaluation": evaluation,
+    }
+    if hooks is not None and hooks.records:
+        trace["hook_events"] = list(hooks.records)
+    return {
+        "trace": trace,
         "calls": calls,
     }
 
@@ -1552,7 +1709,7 @@ def build_manifest(
             f"mixed rubric versions in one bundle: {sorted(rubric_versions)}"
         )
     rubric_version = next(iter(rubric_versions), 2)
-    return {
+    manifest: dict[str, Any] = {
         "schema_version": 1,
         "protocol": ACTION_PROTOCOL,
         "protocol_version": ACTION_PROTOCOL_VERSION,
@@ -1620,6 +1777,12 @@ def build_manifest(
             "Mini tasks are render-time derived from public rubric fields (self-test only).",
         ],
     }
+    if config.get("hooks_file_sha256"):
+        hooks = list(config.get("hooks") or ())
+        manifest["hooks_file_sha256"] = str(config["hooks_file_sha256"])
+        manifest["hooks"] = hooks
+        manifest["hooks_enabled"] = len(hooks) > 0
+    return manifest
 
 
 def aggregate_metrics(
@@ -1728,6 +1891,23 @@ def aggregate_metrics(
             if item.get("unknown_fields")
         ]
         metrics["rubric_version"] = 3
+    hook_rows = [
+        record
+        for row in traces
+        for record in (row.get("hook_events") or ())
+        if isinstance(record, Mapping)
+    ]
+    if hook_rows:
+        by_event: dict[str, int] = {}
+        for record in hook_rows:
+            event_name = str(record.get("event") or "")
+            by_event[event_name] = by_event.get(event_name, 0) + 1
+        metrics["hook_events"] = {
+            "total": len(hook_rows),
+            "blocked": sum(record.get("status") == "blocked" for record in hook_rows),
+            "errors": sum(record.get("status") == "error" for record in hook_rows),
+            "by_event": by_event,
+        }
     if budget_guard is not None:
         metrics["budget_guard"] = dict(budget_guard)
         metrics["provider_calls"] = len(call_rows)
@@ -1845,4 +2025,135 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         errors.append("metrics probes_total does not match probes.jsonl")
     if any("conversation" not in row for row in probes):
         errors.append("a probe row has no conversation")
+
+    # Additive hook checks (protocol stays v5): only branches on hook keys, so
+    # legacy v4/v5 bundles without hooks verify exactly as before.
+    hook_events_allowed = {
+        "session_start",
+        "memory_recalled",
+        "pre_tool_call",
+        "post_tool_call",
+        "provider_error",
+        "session_end",
+    }
+    hex_digest = re.compile(r"^[0-9a-f]{64}$")
+    if "hooks" in manifest or "hooks_file_sha256" in manifest:
+        digest_value = manifest.get("hooks_file_sha256")
+        if digest_value is not None and not (
+            isinstance(digest_value, str) and hex_digest.match(digest_value)
+        ):
+            errors.append("manifest hooks_file_sha256 is not a 64-hex digest")
+        manifest_hooks = manifest.get("hooks")
+        if manifest_hooks is not None:
+            if not isinstance(manifest_hooks, list):
+                errors.append("manifest hooks is not a list")
+            else:
+                seen_hook_ids: set[str] = set()
+                for entry in manifest_hooks:
+                    if not isinstance(entry, Mapping):
+                        errors.append("manifest hook entry is not an object")
+                        continue
+                    for key in ("id", "event", "match", "command"):
+                        if key not in entry:
+                            errors.append(f"manifest hook entry missing {key}")
+                    hook_id = entry.get("id")
+                    if isinstance(hook_id, str):
+                        if hook_id in seen_hook_ids:
+                            errors.append(f"manifest duplicate hook id {hook_id}")
+                        seen_hook_ids.add(hook_id)
+                    if entry.get("event") not in hook_events_allowed:
+                        errors.append("manifest hook entry has unknown event")
+                    timeout_value = entry.get("timeout_s")
+                    if timeout_value is not None and (
+                        isinstance(timeout_value, bool)
+                        or not isinstance(timeout_value, (int, float))
+                        or not timeout_value > 0
+                    ):
+                        errors.append("manifest hook timeout_s must be > 0")
+                    script_digest = entry.get("script_sha256")
+                    if script_digest is not None and not (
+                        isinstance(script_digest, str)
+                        and hex_digest.match(script_digest)
+                    ):
+                        errors.append(
+                            "manifest hook script_sha256 is not a 64-hex digest"
+                        )
+    for row in probes:
+        records: dict[int, Mapping[str, Any]] = {}
+        if "hook_events" in row:
+            trace_hooks = row.get("hook_events")
+            if not isinstance(trace_hooks, list):
+                errors.append("trace hook_events is not a list")
+                trace_hooks = []
+            previous_seq: int | None = None
+            for record in trace_hooks:
+                if not isinstance(record, Mapping):
+                    errors.append("trace hook record is not an object")
+                    continue
+                for key in ("seq", "hook_id", "event", "status"):
+                    if key not in record:
+                        errors.append(f"trace hook record missing {key}")
+                seq_value = record.get("seq")
+                if isinstance(seq_value, int) and not isinstance(seq_value, bool):
+                    if previous_seq is not None and seq_value <= previous_seq:
+                        errors.append("trace hook seq is not strictly increasing")
+                    previous_seq = seq_value
+                    records[seq_value] = record
+                else:
+                    errors.append("trace hook seq is not an integer")
+                if record.get("event") not in hook_events_allowed:
+                    errors.append("trace hook record has unknown event")
+                if record.get("status") not in {"ok", "blocked", "error"}:
+                    errors.append("trace hook record has unknown status")
+        for step in row.get("steps") or ():
+            if not isinstance(step, Mapping):
+                continue
+            linked: list[Mapping[str, Any]] = []
+            if "hook_event_seqs" in step:
+                seqs = step.get("hook_event_seqs")
+                if not isinstance(seqs, list):
+                    errors.append("step hook_event_seqs is not a list")
+                    seqs = []
+                for seq_value in seqs:
+                    record = (
+                        records.get(seq_value) if isinstance(seq_value, int) else None
+                    )
+                    if record is None:
+                        errors.append(
+                            "step hook_event_seqs references a missing hook record"
+                        )
+                    else:
+                        linked.append(record)
+            diagnostic = step.get("diagnostic_code")
+            if diagnostic == "hook_blocked":
+                if not any(
+                    record.get("event") == "pre_tool_call"
+                    and record.get("status") == "blocked"
+                    and record.get("decision") == "block"
+                    for record in linked
+                ):
+                    errors.append(
+                        "hook_blocked step without a blocked pre_tool_call record"
+                    )
+                if not (
+                    step.get("accepted") is False
+                    and step.get("terminal") is False
+                    and step.get("state_changed") is False
+                ):
+                    errors.append("hook_blocked step must be a synthetic reject")
+            elif diagnostic == "hook_error":
+                if not any(
+                    record.get("event") == "pre_tool_call"
+                    and record.get("status") == "error"
+                    for record in linked
+                ):
+                    errors.append(
+                        "hook_error step without an error pre_tool_call record"
+                    )
+                if not (
+                    step.get("accepted") is False
+                    and step.get("terminal") is False
+                    and step.get("state_changed") is False
+                ):
+                    errors.append("hook_error step must be a synthetic reject")
     return {"ok": not errors, "errors": errors}

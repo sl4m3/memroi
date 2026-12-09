@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **External subprocess hooks (`hooks_file`):** scenario configs may
+  declare a hook registry (`configs/hooks.json` empty by default,
+  `examples/hooks/hooks.example.json` as a full example). Six events
+  (`memory_recalled`, `session_start`, `pre_tool_call`, `post_tool_call`,
+  `provider_error`, `session_end`) fire as JSON stdin → JSON stdout
+  subprocess calls; `pre_tool_call` may `allow`/`block` (synthetic
+  `hook_blocked`/`hook_error` rejects that never reach the simulator),
+  everything else is observe-only, with no parameter `modify` and no
+  context injection. Registry identity and script digests are pinned in
+  the manifest and invocations are recorded in traces/metrics. No
+  protocol bump (wire unchanged, stays v5): bundles without `hooks_file`
+  are byte-identical to before and legacy v4/v5 bundles still verify.
+  The memory-necessity gate remains hook-free.
 - **Memory-necessary corpus v2 + rubric v3 (protocol v5):** new frozen
   season dataset `data/memory-lifecycle-2026-11-22-v2/` (12 scenarios,
   24 probes, 65 fields; events/sources byte-identical to v1) where every

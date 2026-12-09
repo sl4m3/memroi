@@ -212,6 +212,20 @@ measurement. Any live run needs explicit flags and a positive
 budget cap, and its bundle records the provider name, token
 method and both prompt/catalogue digests.
 
+External hooks declared via a scenario config's `hooks_file` are part
+of the measured configuration of a run, not of the protocol: the wire
+is unchanged (protocol stays v5), while the registry and every
+declared script are pinned in the manifest (`hooks_file_sha256` and
+per-entry `script_sha256`; argv tokens resolving to local files under
+the repository root, registry directory or cwd must be declared,
+while absolute paths outside those bases are exempt), and every
+invocation is recorded in the
+trace. A hooked bundle is therefore a declared-configuration bundle;
+hooks that are not declared in the manifest are an undisclosed
+deviation under the existing rules, exactly like an undeclared change
+to the memory backend or prompt. The memory-necessity gate is
+hook-free by construction and its results are unaffected.
+
 ## Rubric v3 and memory-necessary corpora
 
 Agent protocol v5 (rubric v3) is the current scoring season:

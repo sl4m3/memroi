@@ -125,6 +125,49 @@ The key is read from the environment variable named by `api_key_env`
 and is never written to a bundle. Offline mock runs construct no
 network client.
 
+## Hooks
+
+A scenario config may reference a hook registry with `hooks_file`
+(resolved like `provider_file`, read only from the scenario overlay).
+Hooks are external subprocess commands (`shell=False`, `cwd` = repo
+root, environment allowlist without provider secrets): one JSON payload
+on stdin, one JSON decision object on stdout, per invocation.
+The committed default `configs/hooks.json` is an empty registry, and
+`examples/hooks/hooks.example.json` is a full example (also wired into
+`configs/scenarios/mini-hooks.json`).
+
+Events, in probe order: `memory_recalled` (after recall, in the runner),
+`session_start`, `pre_tool_call`, `post_tool_call` (only when the
+simulator actually executed), `provider_error` (exactly once per failed
+provider act), and `session_end` (once, idempotent). `pre_tool_call`
+hooks may `allow` or `block`: a block is a synthetic reject
+(`diagnostic_code="hook_blocked"`, or `"hook_error"` for a fail-closed
+hook failure) delivered to the model as a `role=tool` observation; the
+simulator is not called, so `seen`/`state`/`finished` stay untouched
+and a blocked `finish` is not terminal. There is no parameter `modify`
+and no `additional_context` injection — the parameters on the wire are
+exactly what the model sent. All other events are observe-only.
+Matching is glob (`fnmatchcase`) on the action name for the tool events.
+
+Policy: 5 s timeout per call (registry ceiling 60 s), 64 KiB stdout cap,
+`fail_closed=true` by default only for `pre_tool_call` (explicit `true`
+on observe events is a load error; observe events always fail open).
+The registry is validated before any provider call, must declare via
+`script` every argv token that resolves to a local file under the
+repository root, the registry directory or the cwd (absolute paths
+outside those bases, e.g. system interpreters, are exempt and not
+pinned), and its identity is pinned in the
+manifest (`hooks_file_sha256`, per-entry `script_sha256`,
+`hooks_enabled`); hook invocations are recorded in the trace
+(`hook_events` plus per-step `hook_event_seqs`), and `metrics` gains a
+`hook_events` block. The wire protocol stays v5: without `hooks_file`
+nothing changes (no hook keys anywhere, bundles byte-identical), and
+legacy v4/v5 bundles verify exactly as before. Hook scripts are trusted
+operator code — no sandbox is promised. See
+`examples/hooks/README.md` for the script contract and
+`harness/hooks.py` for the dispatcher. The memory-necessity gate
+(`tools/memory_necessity_gate.py`) never uses hooks.
+
 ## Repository map
 
 - `harness/session_action_baselines.py` — protocol, backends,
