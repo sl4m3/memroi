@@ -36,6 +36,31 @@ from tools import run_session_baselines as runner  # noqa: E402
 MINI = ROOT / "examples" / "mini-15-rounds"
 MINI_CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 
+
+def _trim_offline(config: dict) -> dict:
+    """Trim the shipped live mini config back to the offline contour.
+
+    The fake-server tests inject their own ledgermind config/factory and
+    drive the recording-mock agent offline; the shipped mem0 sidecar and
+    live gates are trimmed away in memory.
+    """
+    config.update(
+        mode="offline",
+        provider="recording_mock",
+        allow_live=False,
+        workers=1,
+        generation_concurrency=None,
+        budget_cap_usd=0.0,
+    )
+    config.pop("_mem0_config", None)
+    config["mem0_file"] = None
+    config["mem0_file_sha256"] = ""
+    config["mem0_config_digest"] = ""
+    config["mem0ai_version"] = ""
+    config["mem0"] = {}
+    return config
+
+
 FAKE_HOOK_BODY = """
 import json, os, sys, time
 
@@ -955,7 +980,7 @@ def test_runner_offline_full_run_with_fake_hook_and_server(tmp_path, monkeypatch
     monkeypatch.setenv("FAKE_LM_RECORD", str(record_path))
     monkeypatch.setenv("FAKE_LM_MODE", "normal")
     monkeypatch.setenv("FAKE_LM_CONTEXT", CANNED_CONTEXT)
-    config = runner.load_config(MINI_CONFIG)
+    config = _trim_offline(runner.load_config(MINI_CONFIG))
     config["out_dir"] = str(tmp_path)
     config["arms"] = ["ledgermind"]
     config["_ledgermind_config"] = resolved_config(str(hook))
@@ -1014,7 +1039,7 @@ def test_runner_offline_parallel_run_with_fake_hook_and_server(tmp_path, monkeyp
     )
     monkeypatch.setenv("FAKE_LM_MODE", "normal")
     monkeypatch.setenv("FAKE_LM_CONTEXT", CANNED_CONTEXT)
-    config = runner.load_config(MINI_CONFIG)
+    config = _trim_offline(runner.load_config(MINI_CONFIG))
     config["out_dir"] = str(tmp_path)
     config["arms"] = ["ledgermind"]
     config["workers"] = 2
@@ -1883,9 +1908,7 @@ def test_shipped_template_and_scenario_seed_and_lifecycle(tmp_path, monkeypatch)
     from harness.ledgermind_server import driver_spec
 
     # Shipped template + shipped mini scenario through the real loader.
-    scenario_config = runner.load_config(
-        ROOT / "configs" / "scenarios" / "mini-live.json"
-    )
+    scenario_config = runner.load_config(ROOT / "configs" / "scenarios" / "mini.json")
     cfg = scenario_config["_ledgermind_config"]
     jobs, _hashes, _derived = runner.build_jobs(scenario_config)
     space_ids = [f"memroi-{job['probe_id']}" for job in jobs]
@@ -1996,7 +2019,7 @@ def test_shipped_template_and_scenario_seed_and_lifecycle(tmp_path, monkeypatch)
     reason="live ledgermind checks require MEMROI_LEDGERMIND_LIVE=1 and MEMROI_LEDGERMIND_CONFIG",
 )
 def test_live_mini_ledgermind_recall_nonempty(tmp_path):
-    live_config = runner.load_config(ROOT / "configs" / "scenarios" / "mini-live.json")
+    live_config = runner.load_config(ROOT / "configs" / "scenarios" / "mini.json")
     runner.ensure_api_key(live_config)
     cfg = live_config["_ledgermind_config"]
     corpus = sab.load_json(MINI / "corpus.json")

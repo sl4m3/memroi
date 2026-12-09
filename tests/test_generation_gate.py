@@ -38,14 +38,50 @@ from harness.session_action_providers import (  # noqa: E402
 from tools import run_session_baselines as runner  # noqa: E402
 
 MINI = ROOT / "configs" / "scenarios" / "mini.json"
-LIVE_SCENARIOS = (
-    "mini-live",
-    "all-v2-live",
+LIVE_FILES = (
+    "mini.json",
+    "all.json",
+    "all-baselines.json",
+    "all-mem0.json",
+    "all-ledgermind.json",
 )
+LIVE_BUDGETS = {
+    "mini.json": 0.5,
+    "all.json": 3.0,
+    "all-baselines.json": 1.0,
+    "all-mem0.json": 3.0,
+    "all-ledgermind.json": 3.0,
+}
 
 
 def config_for(tmp_path: Path, **overrides: object) -> dict:
     config = runner.load_config(MINI)
+    # The shipped mini.json is a live all-arms config; these tests drive
+    # the offline recording-mock contour, so trim it back to the legacy
+    # offline base in memory (callers override arms/workers/generation).
+    config.update(
+        mode="offline",
+        provider="recording_mock",
+        allow_live=False,
+        name="mini-session-actions",
+        arms=list(runner.LEGACY_ARMS),
+        workers=1,
+        generation_concurrency=None,
+        budget_cap_usd=0.0,
+    )
+    config.pop("_mem0_config", None)
+    config.pop("_ledgermind_config", None)
+    config["mem0_file"] = None
+    config["mem0_file_sha256"] = ""
+    config["mem0_config_digest"] = ""
+    config["mem0ai_version"] = ""
+    config["mem0"] = {}
+    config["ledgermind_file"] = None
+    config["ledgermind_file_sha256"] = ""
+    config["ledgermind_config_digest"] = ""
+    config["ledgermind_hook_sha256"] = ""
+    config["ledgermind_core_sha256"] = ""
+    config["ledgermind"] = {}
     config["out_dir"] = str(tmp_path)
     config.update(overrides)
     runner.validate_config(config)
@@ -206,7 +242,7 @@ def test_factory_none_without_field_and_fifty_slots():
     assert make_generation_gate({}, guard) is None
     assert make_generation_gate({"generation_concurrency": None}, guard) is None
     assert runner.DEFAULTS["generation_concurrency"] is None
-    assert runner.load_config(MINI)["generation_concurrency"] is None
+    assert runner.DEFAULTS["workers"] == 1
 
     gate = make_generation_gate(
         {
@@ -245,19 +281,16 @@ def test_generation_concurrency_validation_rejects_bad_values(value):
 
 
 def test_scenario_configs_carry_generation_concurrency_50_workers_4():
-    expected_budgets = {"mini-live": 0.5, "all-v2-live": 3.0}
-    for name in LIVE_SCENARIOS:
-        config = runner.load_config(ROOT / "configs" / "scenarios" / f"{name}.json")
+    for name in LIVE_FILES:
+        config = runner.load_config(ROOT / "configs" / "scenarios" / name)
         assert config["generation_concurrency"] == 50, name
         assert config["workers"] == 4, name
         raw = json.loads(
-            (ROOT / "configs" / "scenarios" / f"{name}.json").read_text(
-                encoding="utf-8"
-            )
+            (ROOT / "configs" / "scenarios" / name).read_text(encoding="utf-8")
         )
         assert raw["workers"] == 4
         assert raw["generation_concurrency"] == 50
-        assert float(raw["budget_cap_usd"]) == expected_budgets[name]
+        assert float(raw["budget_cap_usd"]) == LIVE_BUDGETS[name]
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +467,7 @@ def test_retry_takes_single_semaphore_slot(monkeypatch):
 
 def test_create_chat_provider_live_branch_passes_semaphore(monkeypatch):
     monkeypatch.setenv("MEMROI_GATE_FACTORY_KEY", "dummy-key")
-    config = runner.load_config(ROOT / "configs" / "scenarios" / "mini-live.json")
+    config = runner.load_config(ROOT / "configs" / "scenarios" / "mini.json")
     config["api_key_env"] = "MEMROI_GATE_FACTORY_KEY"
     config["max_calls"] = 10
     semaphore = threading.BoundedSemaphore(7)

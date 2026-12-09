@@ -833,6 +833,30 @@ def test_production_factory_missing_package_hint(monkeypatch):
 
 def _mem0_runner_config(tmp_path: Path, factory) -> dict:
     config = runner.load_config(MINI_CONFIG)
+    # The shipped mini.json is a live all-arms config; these tests drive
+    # the offline recording-mock contour with a fake memory factory, so
+    # trim it back to the offline base in memory (the factory seam below
+    # is what licenses the mem0_oss arm offline).
+    config.update(
+        mode="offline",
+        provider="recording_mock",
+        allow_live=False,
+        workers=1,
+        generation_concurrency=None,
+        budget_cap_usd=0.0,
+    )
+    config.pop("_ledgermind_config", None)
+    config["ledgermind_file"] = None
+    config["ledgermind_file_sha256"] = ""
+    config["ledgermind_config_digest"] = ""
+    config["ledgermind_hook_sha256"] = ""
+    config["ledgermind_core_sha256"] = ""
+    config["ledgermind"] = {}
+    config["mem0_file"] = None
+    config["mem0_file_sha256"] = ""
+    config["mem0_config_digest"] = ""
+    config["mem0ai_version"] = ""
+    config["mem0"] = {}
     config["out_dir"] = str(tmp_path)
     config["arms"] = ["mem0_oss"]
     config["_mem0_config"] = resolved()
@@ -965,8 +989,10 @@ def test_offline_mem0_without_factory_rejected(tmp_path):
         )
 
 
-def test_load_config_mini_has_no_mem0_config():
-    config = runner.load_config(MINI_CONFIG)
+def test_load_config_baselines_has_no_mem0_config():
+    # The shipped mini.json now carries mem0_file; all-baselines.json is
+    # the canonical shipped config without one.
+    config = runner.load_config(ROOT / "configs" / "scenarios" / "all-baselines.json")
     assert "_mem0_config" not in config
     assert config["mem0_file"] is None
     assert config["mem0_file_sha256"] == ""
@@ -994,7 +1020,7 @@ def test_live_mini_mem0_recall_nonempty(tmp_path):
     # credential exactly as in live runs (env or provider token file).
     raw = sab.load_json(Path(os.environ["MEMROI_MEM0_CONFIG"]))
     assert raw.get("schema_version") == 1
-    live_config = runner.load_config(ROOT / "configs" / "scenarios" / "mini-live.json")
+    live_config = runner.load_config(ROOT / "configs" / "scenarios" / "mini.json")
     runner.ensure_api_key(live_config)
     cfg = live_config["_mem0_config"]
     corpus = sab.load_json(MINI / "corpus.json")

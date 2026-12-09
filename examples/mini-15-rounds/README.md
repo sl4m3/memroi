@@ -24,15 +24,16 @@ calls, so those five results point at explicitly marked placeholder calls
 
 ## Run
 
-The mini fixture runs through the action-task session baselines
-(offline recording mock, no keys, no network):
+The shipped `configs/scenarios/mini.json` is a **live** smoke config
+for this fixture — all five arms (`no_memory`, `raw_history`,
+`sqlite_fts5`, `mem0_oss`, `ledgermind`), requiring a provider key
+and the live gates. See "Live runs" in the root `README.md`:
 
 ```bash
 python tools/run_session_baselines.py \
   --config configs/scenarios/mini.json
 ```
 
-Each of the three arms (`no_memory`, `raw_history`, `sqlite_fts5`)
-writes a bundle (`manifest.json`, `metrics.json`, `probes.jsonl`,
-`calls.jsonl`) under the config's `out_dir`. This is a harness
-self-test (`task_derived: true`), not an accuracy result.
+Offline checks for this fixture live in the test suite instead:
+`pytest tests/` builds mock configs in memory on these data. There
+is no shipped offline `mini.json`.

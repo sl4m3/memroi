@@ -30,6 +30,56 @@ MINI = ROOT / "examples" / "mini-15-rounds"
 MINI_CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 AUDIT_SCRIPT = ROOT / "examples" / "hooks" / "audit_log.py"
 
+
+def _offline_scenario(scenario: dict) -> dict:
+    """Trim the shipped live mini scenario back to the offline legacy base.
+
+    The shipped mini.json is a live all-arms config whose sidecar refs are
+    relative to configs/scenarios/; the hook tests drive the offline
+    recording-mock contour from tmp copies, so drop the sidecars and the
+    live parallelism/budget gates (callers may still override arms).
+    """
+    scenario.update(
+        mode="offline",
+        provider="recording_mock",
+        allow_live=False,
+        arms=list(runner.LEGACY_ARMS),
+        budget_cap_usd=0.0,
+    )
+    scenario.pop("mem0_file", None)
+    scenario.pop("ledgermind_file", None)
+    scenario.pop("workers", None)
+    scenario.pop("generation_concurrency", None)
+    return scenario
+
+
+def _offline_in_memory(config: dict) -> dict:
+    """In-memory twin of _offline_scenario for a loaded shipped config."""
+    config.update(
+        mode="offline",
+        provider="recording_mock",
+        allow_live=False,
+        arms=list(runner.LEGACY_ARMS),
+        workers=1,
+        generation_concurrency=None,
+        budget_cap_usd=0.0,
+    )
+    config.pop("_mem0_config", None)
+    config.pop("_ledgermind_config", None)
+    config["mem0_file"] = None
+    config["mem0_file_sha256"] = ""
+    config["mem0_config_digest"] = ""
+    config["mem0ai_version"] = ""
+    config["mem0"] = {}
+    config["ledgermind_file"] = None
+    config["ledgermind_file_sha256"] = ""
+    config["ledgermind_config_digest"] = ""
+    config["ledgermind_hook_sha256"] = ""
+    config["ledgermind_core_sha256"] = ""
+    config["ledgermind"] = {}
+    return config
+
+
 # Golden sha256 of every bundle file from the pre-hooks baseline snapshot
 # (stage 0, HEAD c1f97e7): legacy runs must stay byte-identical.
 LEGACY_GOLDEN = {
@@ -343,6 +393,7 @@ def test_hooks_file_not_found_and_provider_only_ignored(tmp_path: Path) -> None:
     scenario = json.loads(MINI_CONFIG.read_text(encoding="utf-8"))
     scenario["provider_file"] = str(ROOT / "configs" / "provider.json")
     scenario["hooks_file"] = "missing/hooks.json"
+    _offline_scenario(scenario)
     cfg_path = tmp_path / "scenario.json"
     cfg_path.write_text(json.dumps(scenario))
     with pytest.raises(sab.SessionActionError, match="hooks_file not found"):
@@ -371,6 +422,7 @@ def test_empty_registry_committed_and_example_loads(tmp_path: Path) -> None:
     scenario = json.loads(MINI_CONFIG.read_text(encoding="utf-8"))
     scenario["provider_file"] = str(ROOT / "configs" / "provider.json")
     scenario["hooks_file"] = str(ROOT / "examples" / "hooks" / "hooks.example.json")
+    _offline_scenario(scenario)
     scenario_path = tmp_path / "scenario.json"
     scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
     config = runner.load_config(scenario_path)
@@ -777,6 +829,7 @@ def _mini_config_dict(tmp_path: Path, hooks_path: Path, *, arms=None) -> Path:
     scenario["provider_file"] = str(ROOT / "configs" / "provider.json")
     scenario["hooks_file"] = str(hooks_path)
     scenario["out_dir"] = str(tmp_path / "out")
+    _offline_scenario(scenario)
     if arms:
         scenario["arms"] = arms
     cfg_path = tmp_path / "scenario.json"
@@ -819,7 +872,7 @@ def test_offline_mini_audit_integration(tmp_path: Path) -> None:
 
     # Legacy comparison run (no hooks) on the same mock data.
     legacy_dir = tmp_path / "legacy"
-    legacy = runner.load_config(MINI_CONFIG)
+    legacy = _offline_in_memory(runner.load_config(MINI_CONFIG))
     legacy["out_dir"] = str(legacy_dir)
     legacy_summary = runner.run(legacy)
     passed = {a["arm"]: a["probes_passed"] for a in legacy_summary["arms"]}
@@ -900,6 +953,7 @@ def test_recall_overflow_trace_has_no_hook_events(tmp_path: Path) -> None:
     scenario["provider_file"] = str(ROOT / "configs" / "provider.json")
     scenario["hooks_file"] = str(hooks_path)
     scenario["out_dir"] = str(tmp_path / "out")
+    _offline_scenario(scenario)
     scenario["arms"] = ["raw_history"]
     scenario["context_budget_tokens"] = 1
     cfg_path = tmp_path / "scenario.json"
@@ -934,6 +988,7 @@ def test_provider_error_pour_into_runner_trace(tmp_path: Path, monkeypatch) -> N
     scenario["provider_file"] = str(ROOT / "configs" / "provider.json")
     scenario["hooks_file"] = str(hooks_path)
     scenario["out_dir"] = str(tmp_path / "out")
+    _offline_scenario(scenario)
     scenario["arms"] = ["no_memory"]
     cfg_path = tmp_path / "scenario.json"
     cfg_path.write_text(json.dumps(scenario))
@@ -958,7 +1013,7 @@ def test_provider_error_pour_into_runner_trace(tmp_path: Path, monkeypatch) -> N
 
 
 def test_legacy_mini_byte_identical_to_baseline(tmp_path: Path) -> None:
-    config = runner.load_config(MINI_CONFIG)
+    config = _offline_in_memory(runner.load_config(MINI_CONFIG))
     config["out_dir"] = str(tmp_path)
     runner.run(config)
     for arm, files in LEGACY_GOLDEN.items():

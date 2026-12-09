@@ -47,6 +47,38 @@ rescore_tool = _load_tool(
 
 MINI_CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 
+
+def _trim_offline(config: dict) -> dict:
+    """Trim the shipped live mini config back to the offline contour.
+
+    These runner tests use a fake judge factory with the recording-mock
+    agent; the shipped all-arms sidecars and live gates are trimmed away
+    in memory.
+    """
+    config.update(
+        mode="offline",
+        provider="recording_mock",
+        allow_live=False,
+        workers=1,
+        generation_concurrency=None,
+        budget_cap_usd=0.0,
+    )
+    config.pop("_mem0_config", None)
+    config.pop("_ledgermind_config", None)
+    config["mem0_file"] = None
+    config["mem0_file_sha256"] = ""
+    config["mem0_config_digest"] = ""
+    config["mem0ai_version"] = ""
+    config["mem0"] = {}
+    config["ledgermind_file"] = None
+    config["ledgermind_file_sha256"] = ""
+    config["ledgermind_config_digest"] = ""
+    config["ledgermind_hook_sha256"] = ""
+    config["ledgermind_core_sha256"] = ""
+    config["ledgermind"] = {}
+    return config
+
+
 JUDGE_CONFIG = {
     "model": "fake-judge",
     "reasoning_effort": "minimal",
@@ -938,7 +970,7 @@ def test_offline_judge_without_fake_factory_is_rejected(tmp_path):
 
 
 def test_max_calls_derivation_adds_one_batch_slot_per_job(tmp_path):
-    config = runner.load_config(MINI_CONFIG)
+    config = _trim_offline(runner.load_config(MINI_CONFIG))
     config["out_dir"] = str(tmp_path / "out")
     config["arms"] = ["no_memory"]
     config["judge_enabled"] = True
@@ -970,7 +1002,7 @@ def test_max_calls_derivation_adds_one_batch_slot_per_job(tmp_path):
 
 
 def test_runner_without_judge_stays_literal(tmp_path):
-    config = runner.load_config(MINI_CONFIG)
+    config = _trim_offline(runner.load_config(MINI_CONFIG))
     config["out_dir"] = str(tmp_path / "out")
     config["arms"] = ["no_memory"]
     assert config["judge_enabled"] is False

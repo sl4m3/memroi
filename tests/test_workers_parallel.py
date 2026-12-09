@@ -27,6 +27,32 @@ CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 
 def config_for(tmp_path: Path, **overrides: object) -> dict:
     config = runner.load_config(CONFIG)
+    # The shipped mini.json is a live all-arms config; these tests drive
+    # the offline recording-mock contour, so trim it back to the legacy
+    # offline base in memory (callers override arms/workers as needed).
+    config.update(
+        mode="offline",
+        provider="recording_mock",
+        allow_live=False,
+        name="mini-session-actions",
+        arms=list(runner.LEGACY_ARMS),
+        workers=1,
+        generation_concurrency=None,
+        budget_cap_usd=0.0,
+    )
+    config.pop("_mem0_config", None)
+    config.pop("_ledgermind_config", None)
+    config["mem0_file"] = None
+    config["mem0_file_sha256"] = ""
+    config["mem0_config_digest"] = ""
+    config["mem0ai_version"] = ""
+    config["mem0"] = {}
+    config["ledgermind_file"] = None
+    config["ledgermind_file_sha256"] = ""
+    config["ledgermind_config_digest"] = ""
+    config["ledgermind_hook_sha256"] = ""
+    config["ledgermind_core_sha256"] = ""
+    config["ledgermind"] = {}
     config["out_dir"] = str(tmp_path)
     config.update(overrides)
     runner.validate_config(config)

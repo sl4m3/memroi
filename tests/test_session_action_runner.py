@@ -44,6 +44,32 @@ FROZEN_HASHES = {
 
 def config_for(tmp_path: Path, **overrides: object) -> dict:
     config = runner.load_config(CONFIG)
+    # The shipped mini.json is a live all-arms config; this suite drives
+    # the offline recording-mock contour, so trim it back to the legacy
+    # offline base in memory (callers override arms/workers as needed).
+    config.update(
+        mode="offline",
+        provider="recording_mock",
+        allow_live=False,
+        name="mini-session-actions",
+        arms=list(runner.LEGACY_ARMS),
+        workers=1,
+        generation_concurrency=None,
+        budget_cap_usd=0.0,
+    )
+    config.pop("_mem0_config", None)
+    config.pop("_ledgermind_config", None)
+    config["mem0_file"] = None
+    config["mem0_file_sha256"] = ""
+    config["mem0_config_digest"] = ""
+    config["mem0ai_version"] = ""
+    config["mem0"] = {}
+    config["ledgermind_file"] = None
+    config["ledgermind_file_sha256"] = ""
+    config["ledgermind_config_digest"] = ""
+    config["ledgermind_hook_sha256"] = ""
+    config["ledgermind_core_sha256"] = ""
+    config["ledgermind"] = {}
     config["out_dir"] = str(tmp_path)
     config.update(overrides)
     runner.validate_config(config)
@@ -861,7 +887,7 @@ def test_transient_http_error_stops_after_two_retries(monkeypatch) -> None:
 def test_live_config_provides_live_constants_and_derived_max_calls(
     tmp_path: Path, monkeypatch
 ) -> None:
-    config = runner.load_config(ROOT / "configs/scenarios/mini-live.json")
+    config = runner.load_config(ROOT / "configs/scenarios/mini.json")
     assert config["provider"] == "openai_compatible"
     assert config["model"] == "muse-ember-1.1"
     assert config["base_url"] == "https://api.meta.ai/v1"
@@ -889,7 +915,9 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
     ]
     assert config["max_calls"] is None
     real = runner.load_config(ROOT / "configs/scenarios/all.json")
-    assert real["sessions"].endswith("data/memory-lifecycle-2026-11-22/sessions.json")
+    assert real["sessions"].endswith(
+        "data/memory-lifecycle-2026-11-22-v2/sessions.json"
+    )
 
     monkeypatch.setenv("MODEL_API_KEY", "dummy-env-key")
     monkeypatch.setattr(
@@ -911,12 +939,12 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
 
 
 def test_config_overlay_overrides_default_values(tmp_path: Path) -> None:
-    base = runner.load_config(ROOT / "configs/scenarios/mini-live.json")
+    base = runner.load_config(ROOT / "configs/scenarios/mini.json")
     assert base["reasoning_effort"] == "low"
     # Build the overlay from the raw scenario file (the loaded config holds
     # resolved mem0/ledgermind objects that are not JSON-serializable).
     overlay = json.loads(
-        (ROOT / "configs/scenarios/mini-live.json").read_text(encoding="utf-8")
+        (ROOT / "configs/scenarios/mini.json").read_text(encoding="utf-8")
     )
     overlay.update(
         {
@@ -946,7 +974,7 @@ def test_token_file_fallback_never_leaks_into_artifacts(
     token_file = tmp_path / "token.txt"
     token_file.write_text(token_value + "\n", encoding="utf-8")
     monkeypatch.delenv("MODEL_API_KEY", raising=False)
-    config = runner.load_config(ROOT / "configs/scenarios/mini-live.json")
+    config = runner.load_config(ROOT / "configs/scenarios/mini.json")
     config["provider_token_file"] = str(token_file)
     config["out_dir"] = str(tmp_path / "runs")
     # Token-leak check needs one arm only; the canonical config's mem0 /

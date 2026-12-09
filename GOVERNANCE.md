@@ -205,12 +205,14 @@ The protocol is reimplemented compatibly in MemROI from the
 observable wire contract; no LedgerMind lab code is imported at
 runtime. The real corpus keeps its frozen `action_task` /
 `assertion_rubric` and the six frozen data-file hashes are
-rechecked after every run. The mini config is an offline
-self-test with render-time derived tasks (`task_derived: true`)
-and a recording provider; it is never presented as an accuracy
-measurement. Any live run needs explicit flags and a positive
-budget cap, and its bundle records the provider name, token
-method and both prompt/catalogue digests.
+rechecked after every run. The mini config
+(`configs/scenarios/mini.json`) is a live smoke config on a fixture
+with render-time derived tasks (`task_derived: true`); the fixture is
+a harness self-test — and offline (recording-mock) bundles produced
+from it in tests are self-tests, not model evaluations — never
+presented as an accuracy measurement. Any live run needs explicit
+flags and a positive budget cap, and its bundle records the provider
+name, token method and both prompt/catalogue digests.
 
 External hooks declared via a scenario config's `hooks_file` are part
 of the measured configuration of a run, not of the protocol: the wire

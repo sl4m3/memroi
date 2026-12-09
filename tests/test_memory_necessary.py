@@ -123,7 +123,7 @@ def test_v2_offline_jobs_use_rubric_v3(tmp_path: Path) -> None:
 
     # The canonical v2 config is the live one; job assembly itself is
     # offline data work, so trim it to the legacy arms/mode in memory.
-    config = runner.load_config(ROOT / "configs" / "scenarios" / "all-v2-live.json")
+    config = runner.load_config(ROOT / "configs" / "scenarios" / "all.json")
     config["mode"] = "offline"
     config["provider"] = "recording_mock"
     config["arms"] = ["no_memory", "raw_history", "sqlite_fts5"]

@@ -2,9 +2,8 @@
   "schema_version": 1,
   "provider_file": "../provider.json",
   "mem0_file": "../mem0_oss.json",
-  "ledgermind_file": "../ledgermind.json",
-  "name": "all-v2-live",
-  "out_dir": "../memroi-runs/session-actions-real-v2-live",
+  "name": "all-v2-live-mem0",
+  "out_dir": "../memroi-runs/session-actions-real-v2-live-mem0",
   "corpus": "data/memory-lifecycle-2026-11-22-v2/corpus.json",
   "sessions": "data/memory-lifecycle-2026-11-22-v2/sessions.json",
   "rubric": "data/memory-lifecycle-2026-11-22-v2/rubric.json",
@@ -12,11 +11,7 @@
   "provider": "openai_compatible",
   "allow_live": true,
   "arms": [
-    "no_memory",
-    "raw_history",
-    "sqlite_fts5",
-    "mem0_oss",
-    "ledgermind"
+    "mem0_oss"
   ],
   "language": "en",
   "max_actions": 12,
