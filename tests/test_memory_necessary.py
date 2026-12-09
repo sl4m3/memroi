@@ -121,7 +121,12 @@ def test_v2_corpus_counts_and_frozen_v1_events() -> None:
 def test_v2_offline_jobs_use_rubric_v3(tmp_path: Path) -> None:
     from tools import run_session_baselines as runner
 
-    config = runner.load_config(ROOT / "configs" / "scenarios" / "all-v2.json")
+    # The canonical v2 config is the live one; job assembly itself is
+    # offline data work, so trim it to the legacy arms/mode in memory.
+    config = runner.load_config(ROOT / "configs" / "scenarios" / "all-v2-live.json")
+    config["mode"] = "offline"
+    config["provider"] = "recording_mock"
+    config["arms"] = ["no_memory", "raw_history", "sqlite_fts5"]
     config["out_dir"] = str(tmp_path)
     jobs, _hashes, derived = runner.build_jobs(config)
     assert len(jobs) == rubric_probe_count()

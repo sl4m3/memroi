@@ -928,6 +928,8 @@ def _scenario_dict(tmp_path: Path, **extra) -> Path:
         "budget_cap_usd": 1.0,
         "reasoning_effort": "low",
         "arms": ["mem0_oss"],
+        "workers": 1,
+        "generation_concurrency": 50,
     }
     scenario.update(extra)
     path = tmp_path / "scenario.json"
@@ -992,9 +994,7 @@ def test_live_mini_mem0_recall_nonempty(tmp_path):
     # credential exactly as in live runs (env or provider token file).
     raw = sab.load_json(Path(os.environ["MEMROI_MEM0_CONFIG"]))
     assert raw.get("schema_version") == 1
-    live_config = runner.load_config(
-        ROOT / "configs" / "scenarios" / "mini-live-mem0.json"
-    )
+    live_config = runner.load_config(ROOT / "configs" / "scenarios" / "mini-live.json")
     runner.ensure_api_key(live_config)
     cfg = live_config["_mem0_config"]
     corpus = sab.load_json(MINI / "corpus.json")

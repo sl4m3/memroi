@@ -358,7 +358,7 @@ def test_hooks_file_not_found_and_provider_only_ignored(tmp_path: Path) -> None:
     assert config["hooks_file_sha256"] == "" and config["hooks"] == []
 
 
-def test_empty_registry_committed_and_example_loads() -> None:
+def test_empty_registry_committed_and_example_loads(tmp_path: Path) -> None:
     empty = load_hook_registry(ROOT / "configs" / "hooks.json")
     assert empty.entries == ()
     example = load_hook_registry(ROOT / "examples" / "hooks" / "hooks.example.json")
@@ -366,7 +366,14 @@ def test_empty_registry_committed_and_example_loads() -> None:
     for entry in example.entries:
         script_path = ROOT / entry.script  # type: ignore[arg-type]
         assert entry.script_sha256 == sab.digest_file(script_path)
-    config = runner.load_config(ROOT / "configs" / "scenarios" / "mini-hooks.json")
+    # No shipped scenario uses hooks: wire the example registry into a
+    # temporary copy of the canonical mini scenario instead.
+    scenario = json.loads(MINI_CONFIG.read_text(encoding="utf-8"))
+    scenario["provider_file"] = str(ROOT / "configs" / "provider.json")
+    scenario["hooks_file"] = str(ROOT / "examples" / "hooks" / "hooks.example.json")
+    scenario_path = tmp_path / "scenario.json"
+    scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
+    config = runner.load_config(scenario_path)
     assert config["hooks_file_sha256"]
     assert len(config["hooks"]) == 8
 

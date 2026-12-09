@@ -1884,7 +1884,7 @@ def test_shipped_template_and_scenario_seed_and_lifecycle(tmp_path, monkeypatch)
 
     # Shipped template + shipped mini scenario through the real loader.
     scenario_config = runner.load_config(
-        ROOT / "configs" / "scenarios" / "mini-live-ledgermind.json"
+        ROOT / "configs" / "scenarios" / "mini-live.json"
     )
     cfg = scenario_config["_ledgermind_config"]
     jobs, _hashes, _derived = runner.build_jobs(scenario_config)
@@ -1996,9 +1996,7 @@ def test_shipped_template_and_scenario_seed_and_lifecycle(tmp_path, monkeypatch)
     reason="live ledgermind checks require MEMROI_LEDGERMIND_LIVE=1 and MEMROI_LEDGERMIND_CONFIG",
 )
 def test_live_mini_ledgermind_recall_nonempty(tmp_path):
-    live_config = runner.load_config(
-        ROOT / "configs" / "scenarios" / "mini-live-ledgermind.json"
-    )
+    live_config = runner.load_config(ROOT / "configs" / "scenarios" / "mini-live.json")
     runner.ensure_api_key(live_config)
     cfg = live_config["_ledgermind_config"]
     corpus = sab.load_json(MINI / "corpus.json")

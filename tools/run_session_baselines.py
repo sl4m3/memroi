@@ -200,6 +200,13 @@ def load_config(path: str | Path) -> dict[str, Any]:
         config["provider_file_sha256"] = digest_file(provider_path)
     config.update(overlay)
     canonicalize_token_file_key(config)
+    # Live runs must declare non-null workers/generation_concurrency/budget_cap_usd in the scenario file itself (missing or null is rejected) — no silent DEFAULTS for cost/throughput choices.
+    if str(config.get("mode")) == "live":
+        for key in ("workers", "generation_concurrency", "budget_cap_usd"):
+            if overlay.get(key) is None:
+                raise SessionActionError(
+                    f"live config must explicitly set {key} in the scenario file"
+                )
     # Hooks are part of the measured run configuration, not provider
     # constants: hooks_file is read only from the scenario overlay.
     config["hooks_file"] = overlay.get("hooks_file")

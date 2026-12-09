@@ -1,8 +1,10 @@
 {
   "schema_version": 1,
   "provider_file": "../provider.json",
-  "name": "mini-live-no-memory",
-  "out_dir": "../memroi-runs/session-actions-mini-no-memory",
+  "mem0_file": "../mem0_oss.json",
+  "ledgermind_file": "../ledgermind.json",
+  "name": "mini-live",
+  "out_dir": "../memroi-runs/session-actions-mini-live",
   "corpus": "examples/mini-15-rounds/corpus.json",
   "sessions": "examples/mini-15-rounds/sessions.json",
   "rubric": "examples/mini-15-rounds/rubric.json",
@@ -10,16 +12,22 @@
   "provider": "openai_compatible",
   "allow_live": true,
   "arms": [
-    "no_memory"
+    "no_memory",
+    "raw_history",
+    "sqlite_fts5",
+    "mem0_oss",
+    "ledgermind"
   ],
   "language": "en",
   "max_actions": 12,
   "context_budget_tokens": 1000000,
   "memory_injection_budget_tokens": 4096,
   "top_k": 8,
-  "budget_cap_usd": 0.1,
+  "budget_cap_usd": 0.5,
   "mock_reject_probe_ids": [],
   "scenarios": [
     "LF"
-  ]
+  ],
+  "workers": 4,
+  "generation_concurrency": 50
 }

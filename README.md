@@ -114,6 +114,21 @@ Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl`, and
 `verify_action_bundle` verifier in
 `harness/session_action_baselines.py`.
 
+Launching is always `--config <one file>` — there are no other CLI
+arguments. Exactly four canonical scenario configs are shipped:
+
+| Config | Mode | Corpus | Arms | Purpose |
+| --- | --- | --- | --- | --- |
+| `configs/scenarios/mini.json` | offline | `examples/mini-15-rounds/` | `no_memory`, `raw_history`, `sqlite_fts5` | Offline self-test on the CC0 mini fixture (no keys, no network). |
+| `configs/scenarios/all.json` | offline | `data/memory-lifecycle-2026-11-22/` (v1) | `no_memory`, `raw_history`, `sqlite_fts5` | Full offline run on the real corpus. |
+| `configs/scenarios/mini-live.json` | live | `examples/mini-15-rounds/` | all five arms (legacy three + `mem0_oss` + `ledgermind`) | Live smoke run on the mini fixture; `budget_cap_usd` 0.5. |
+| `configs/scenarios/all-v2-live.json` | live | `data/memory-lifecycle-2026-11-22-v2/` (v2) | all five arms (legacy three + `mem0_oss` + `ledgermind`) | Full live run on the v2 corpus; `budget_cap_usd` 3.0. |
+
+Both live configs declare `workers`, `generation_concurrency`, and
+`budget_cap_usd` explicitly in the scenario file; the loader rejects a
+live config that omits any of them instead of silently falling back to
+defaults.
+
 ## Live runs
 
 Live Chat Completions require explicit gates in a self-contained JSON
@@ -137,8 +152,9 @@ Hooks are external subprocess commands (`shell=False`, `cwd` = repo
 root, environment allowlist without provider secrets): one JSON payload
 on stdin, one JSON decision object on stdout, per invocation.
 The committed default `configs/hooks.json` is an empty registry, and
-`examples/hooks/hooks.example.json` is a full example (also wired into
-`configs/scenarios/mini-hooks.json`).
+`examples/hooks/hooks.example.json` is a full example registry.
+`hooks_file` may be set in any scenario config; no shipped scenario
+config uses hooks.
 
 Events, in probe order: `memory_recalled` (after recall, in the runner),
 `session_start`, `pre_tool_call`, `post_tool_call` (only when the
@@ -179,9 +195,10 @@ operator code — no sandbox is promised. See
   Chat Completions providers, budget guard, quota limiter.
 - `tools/run_session_baselines.py` — the only runner.
 - `configs/provider.json` — the one model/provider preset;
-  `configs/scenarios/*.json` — per-scenario run configs referencing
-  it via `provider_file` (mini, all twelve scenarios, all, and live
-  variants). Launching is always `--config <one file>`.
+  `configs/scenarios/*.json` — the four canonical run configs
+  (`mini.json`, `all.json`, `mini-live.json`, `all-v2-live.json`)
+  referencing it via `provider_file`. Launching is always
+  `--config <one file>`.
 - `data/`, `examples/` — real and synthetic fixtures.
 
 ## Limitations

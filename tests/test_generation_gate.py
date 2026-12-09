@@ -38,11 +38,9 @@ from harness.session_action_providers import (  # noqa: E402
 from tools import run_session_baselines as runner  # noqa: E402
 
 MINI = ROOT / "configs" / "scenarios" / "mini.json"
-MEM0_SCENARIOS = (
-    "mini-live-mem0",
-    "i1-live-mem0",
-    "all-v2-live-mem0",
-    "all-v2-live-mem0only",
+LIVE_SCENARIOS = (
+    "mini-live",
+    "all-v2-live",
 )
 
 
@@ -247,7 +245,8 @@ def test_generation_concurrency_validation_rejects_bad_values(value):
 
 
 def test_scenario_configs_carry_generation_concurrency_50_workers_4():
-    for name in MEM0_SCENARIOS:
+    expected_budgets = {"mini-live": 0.5, "all-v2-live": 3.0}
+    for name in LIVE_SCENARIOS:
         config = runner.load_config(ROOT / "configs" / "scenarios" / f"{name}.json")
         assert config["generation_concurrency"] == 50, name
         assert config["workers"] == 4, name
@@ -258,20 +257,7 @@ def test_scenario_configs_carry_generation_concurrency_50_workers_4():
         )
         assert raw["workers"] == 4
         assert raw["generation_concurrency"] == 50
-    for name in ("all-v2-live-mem0", "all-v2-live-mem0only"):
-        raw = json.loads(
-            (ROOT / "configs" / "scenarios" / f"{name}.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        assert float(raw["budget_cap_usd"]) == 3.0
-    # mini / i1 caps unchanged by the plan.
-    mini_raw = json.loads(
-        (ROOT / "configs" / "scenarios" / "mini-live-mem0.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert float(mini_raw["budget_cap_usd"]) == 0.5
+        assert float(raw["budget_cap_usd"]) == expected_budgets[name]
 
 
 # ---------------------------------------------------------------------------

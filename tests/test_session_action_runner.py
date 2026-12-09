@@ -880,9 +880,15 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
     assert config["input_rate_usd_per_million"] == pytest.approx(0.07)
     assert config["output_rate_usd_per_million"] == pytest.approx(0.35)
     assert config["sessions"].endswith("examples/mini-15-rounds/sessions.json")
-    assert config["arms"] == ["no_memory"]
+    assert config["arms"] == [
+        "no_memory",
+        "raw_history",
+        "sqlite_fts5",
+        "mem0_oss",
+        "ledgermind",
+    ]
     assert config["max_calls"] is None
-    real = runner.load_config(ROOT / "configs/scenarios/all-live.json")
+    real = runner.load_config(ROOT / "configs/scenarios/all.json")
     assert real["sessions"].endswith("data/memory-lifecycle-2026-11-22/sessions.json")
 
     monkeypatch.setenv("MODEL_API_KEY", "dummy-env-key")
@@ -894,6 +900,10 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
         ),
     )
     config["out_dir"] = str(tmp_path)
+    # Isolate the single-arm derivation this test pins (36 = 3 probes * 12):
+    # the canonical live config carries all five arms and parallel workers.
+    config["arms"] = ["no_memory"]
+    config["workers"] = 1
     summary = runner.run(config)
     bundle = read_bundle(tmp_path, config["name"], "no_memory")
     assert bundle["metrics"]["budget_guard"]["max_calls"] == 36
@@ -903,7 +913,11 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
 def test_config_overlay_overrides_default_values(tmp_path: Path) -> None:
     base = runner.load_config(ROOT / "configs/scenarios/mini-live.json")
     assert base["reasoning_effort"] == "low"
-    overlay = dict(base)
+    # Build the overlay from the raw scenario file (the loaded config holds
+    # resolved mem0/ledgermind objects that are not JSON-serializable).
+    overlay = json.loads(
+        (ROOT / "configs/scenarios/mini-live.json").read_text(encoding="utf-8")
+    )
     overlay.update(
         {
             "name": "override-test",
@@ -912,6 +926,8 @@ def test_config_overlay_overrides_default_values(tmp_path: Path) -> None:
             "reasoning_effort": "minimal",
             "agent_reasoning_effort": "minimal",
             "provider_file": str(ROOT / "configs/provider.json"),
+            "mem0_file": str(ROOT / "configs/mem0_oss.json"),
+            "ledgermind_file": str(ROOT / "configs/ledgermind.json"),
         }
     )
     path = tmp_path / "overlay.json"
@@ -933,6 +949,10 @@ def test_token_file_fallback_never_leaks_into_artifacts(
     config = runner.load_config(ROOT / "configs/scenarios/mini-live.json")
     config["provider_token_file"] = str(token_file)
     config["out_dir"] = str(tmp_path / "runs")
+    # Token-leak check needs one arm only; the canonical config's mem0 /
+    # ledgermind arms would run real backends.
+    config["arms"] = ["no_memory"]
+    config["workers"] = 1
     monkeypatch.setattr(
         runner,
         "create_chat_provider",
@@ -946,11 +966,12 @@ def test_token_file_fallback_never_leaks_into_artifacts(
     for path in [bundle_dir / name for name in BUNDLE_FILES]:
         assert token_value not in path.read_text(encoding="utf-8")
     assert token_value not in json.dumps(summary)
-    assert token_value not in json.dumps(config)
+    assert token_value not in json.dumps(config, default=str)
 
 
 def test_provider_file_merge_and_scenario_filter() -> None:
-    config = runner.load_config(ROOT / "configs/scenarios/I1.json")
+    config = runner.load_config(ROOT / "configs/scenarios/all.json")
+    config["scenarios"] = ["I1"]
     # Model constants come from configs/provider.json via provider_file.
     assert config["model"] == "muse-ember-1.1"
     assert config["base_url"] == "https://api.meta.ai/v1"

@@ -869,6 +869,8 @@ def _scenario_payload(tmp_path: Path, provider_path: Path, **overrides) -> Path:
         "language": "en",
         "max_actions": 12,
         "budget_cap_usd": 1.0,
+        "workers": 1,
+        "generation_concurrency": 50,
     }
     payload.update(overrides)
     path = tmp_path / "scenario.json"
