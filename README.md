@@ -46,8 +46,13 @@ agent, model, budget, and metering:
 - `sqlite_fts5` — local FTS5 BM25 retrieval, `top_k=8`, whole-record
   snippets inside a 4096-token injection budget.
 
-External memory systems are deliberately not integrated yet; the
-built-in backends keep the benchmark runnable offline with no keys
+An optional fourth arm, `mem0_oss`, runs mem0 OSS in-process
+(`pip install '.[mem0]'`, pinned `mem0ai==2.2.1`) with a fresh per-probe
+local store, host-forced round-by-round ingest, and a 4096-token
+injection budget; its template is `configs/mem0_oss.json` (secrets by
+reference only). The offline contour never requires the extra.
+
+The built-in backends keep the benchmark runnable offline with no keys
 and no services. Deferred axes and the leaderboard model are sketched
 in `docs/BENCHMARK_STANDARD_IDEAS.md` and `GOVERNANCE.md`.
 
@@ -83,8 +88,7 @@ published with minimal redaction under CC BY 4.0:
 The CC0 synthetic quick start lives in `examples/mini-15-rounds/`
 (3 probes; its tasks are derived from the public rubric —
 `task_derived: true` — so mini results are harness self-tests, never
-accuracy claims). See `DATA_PROVENANCE.md` and `REDACTION.md`;
-`python tools/redact_corpus.py --check` verifies the redaction offline.
+accuracy claims). See `DATA_PROVENANCE.md` and `REDACTION.md`.
 
 ## Quick start
 
@@ -165,8 +169,7 @@ nothing changes (no hook keys anywhere, bundles byte-identical), and
 legacy v4/v5 bundles verify exactly as before. Hook scripts are trusted
 operator code — no sandbox is promised. See
 `examples/hooks/README.md` for the script contract and
-`harness/hooks.py` for the dispatcher. The memory-necessity gate
-(`tools/memory_necessity_gate.py`) never uses hooks.
+`harness/hooks.py` for the dispatcher.
 
 ## Repository map
 
@@ -174,12 +177,7 @@ operator code — no sandbox is promised. See
   simulator, scoring, metrics, bundles, verifier.
 - `harness/session_action_providers.py` — recording mock and live
   Chat Completions providers, budget guard, quota limiter.
-- `harness/session_schema.py` — `sessions.json` schema v3.
-- `harness/schema.py` — corpus validation utilities for the data
-  tools.
 - `tools/run_session_baselines.py` — the only runner.
-- `tools/convert_corpus_to_sessions.py`,
-  `tools/redact_corpus.py` — corpus tooling.
 - `configs/provider.json` — the one model/provider preset;
   `configs/scenarios/*.json` — per-scenario run configs referencing
   it via `provider_file` (mini, all twelve scenarios, all, and live

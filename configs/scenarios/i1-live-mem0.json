@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "provider_file": "../provider.json",
+  "mem0_file": "../mem0_oss.json",
+  "name": "i1-live-mem0",
+  "out_dir": "../memroi-runs/session-actions-i1-mem0",
+  "corpus": "data/memory-lifecycle-2026-11-22-v2/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22-v2/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22-v2/rubric.json",
+  "mode": "live",
+  "provider": "openai_compatible",
+  "allow_live": true,
+  "arms": [
+    "mem0_oss",
+    "no_memory"
+  ],
+  "language": "en",
+  "max_actions": 12,
+  "context_budget_tokens": 1000000,
+  "memory_injection_budget_tokens": 4096,
+  "top_k": 8,
+  "budget_cap_usd": 1.0,
+  "mock_reject_probe_ids": [],
+  "scenarios": [
+    "I1"
+  ],
+  "workers": 4,
+  "generation_concurrency": 50
+}

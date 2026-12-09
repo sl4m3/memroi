@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- **Dead-code removal:** deleted the one-off corpus tooling
+  (`tools/convert_corpus_to_sessions.py`, `tools/redact_corpus.py`,
+  `tools/memory_necessity_gate.py`), the legacy corpus/session schema
+  modules (`harness/schema.py`, `harness/session_schema.py`) and their
+  tests (`tests/test_session_schema.py`, `tests/test_action_answer.py`); none
+  were reachable from `tools/run_session_baselines.py` or
+  `tools/rescore_session_bundle.py`. `tests/test_memory_necessary.py` keeps
+  the live v2/mini rubric invariants inline. Corpus data (v1 and v2) is
+  unchanged.
+- **Declared semantic judge (`semantic-judge-v1`, protocol v5 / rubric v3
+  unchanged):** scenario configs may set `judge_enabled: true` (plus
+  `judge_model` / `judge_reasoning_effort` / `judge_temperature` /
+  `judge_max_output_tokens`, read only from the scenario overlay — never
+  from `configs/provider.json`, so `LEGACY_GOLDEN` is untouched). After the
+  literal evaluation, one judge batch call per probe
+  (`harness/session_action_judge.py`, pinned prompt digest in the manifest)
+  may upgrade literally `incorrect` `closed_literal`
+  fields to `correct` when the recorded value denotes the expected meaning
+  (synonyms/paraphrases). Guards are enforced in code: `unknown`/empty and
+  forbidden values are never sent and keep their status, literally correct
+  fields are never sent, `quantity`/`csv_set` stay exact, and any judge
+  failure falls back per field to the literal status. Judge calls share
+  the arm `BudgetGuard`/limiter/gate (`max_calls` derivation adds one slot
+  per job) and never enter the agent wire or `calls.jsonl`; runs without
+  the judge are byte-identical to before. `tools/rescore_session_bundle.py
+  --semantics semantic` applies the same overlay offline to existing
+  bundles as sensitivity analysis only (`headline: false`, source bundle
+  untouched).
+- **Optional in-arm parallelism (`workers`, default 1):** scenario configs
+  may set `workers` (int >= 1). With `workers=1` runs are byte-identical to
+  before. With `workers>1`, probes of one arm run on a thread pool:
+  providers are per-thread but share the arm's single `BudgetGuard` and a
+  single `ProviderQuotaLimiter`; traces are reassembled in job order and
+  `calls.jsonl` rows are ordered deterministically by (job index, provider
+  record order), so bundle content does not depend on scheduling. A
+  `budget_exceeded` trace no longer aborts not-yet-started probes (the
+  shared guard rejects their calls instead). mem0 extraction calls bypass
+  the quota limiter (separate capped budget, see `memory_extraction`).
 - **External subprocess hooks (`hooks_file`):** scenario configs may
   declare a hook registry (`configs/hooks.json` empty by default,
   `examples/hooks/hooks.example.json` as a full example). Six events

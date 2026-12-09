@@ -151,7 +151,7 @@ def test_offline_mini_raw_history_item_counts_and_other_arms_unchanged(
     config = config_for(tmp_path)
     runner.run(config)
     counts = {}
-    for arm in runner.VALID_ARMS:
+    for arm in runner.LEGACY_ARMS:
         bundle = read_bundle(tmp_path, config["name"], arm)
         counts[arm] = {
             row["probe_id"]: row["memory_injected_item_count"]
@@ -183,8 +183,8 @@ def test_offline_mini_produces_three_verified_bundles(
     config = config_for(tmp_path)
     summary = runner.run(config)
     assert summary["self_test"] is True and summary["mode"] == "offline"
-    assert [item["arm"] for item in summary["arms"]] == list(runner.VALID_ARMS)
-    for arm in runner.VALID_ARMS:
+    assert [item["arm"] for item in summary["arms"]] == list(runner.LEGACY_ARMS)
+    for arm in runner.LEGACY_ARMS:
         bundle = read_bundle(tmp_path, config["name"], arm)
         assert all((bundle["dir"] / name).is_file() for name in BUNDLE_FILES)
         assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
@@ -1066,7 +1066,7 @@ def test_two_offline_runs_are_byte_identical(tmp_path: Path) -> None:
     first, second = tmp_path / "one", tmp_path / "two"
     runner.run(config_for(first))
     runner.run(config_for(second))
-    for arm in runner.VALID_ARMS:
+    for arm in runner.LEGACY_ARMS:
         left = first / "mini-session-actions" / arm
         right = second / "mini-session-actions" / arm
         for name in BUNDLE_FILES:
@@ -1092,7 +1092,7 @@ def test_wire_has_no_task_metadata_in_any_arm(tmp_path: Path) -> None:
         "rubric_ref",
         "rationale",
     )
-    for arm in runner.VALID_ARMS:
+    for arm in runner.LEGACY_ARMS:
         bundle = read_bundle(tmp_path, config["name"], arm)
         for trace in bundle["probes"]:
             for message in trace["conversation"]:

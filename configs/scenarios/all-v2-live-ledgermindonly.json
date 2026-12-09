@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "provider_file": "../provider.json",
+  "ledgermind_file": "../ledgermind.json",
+  "name": "all-v2-live-ledgermindonly",
+  "out_dir": "../memroi-runs/session-actions-real-v2-ledgermindonly",
+  "corpus": "data/memory-lifecycle-2026-11-22-v2/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22-v2/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22-v2/rubric.json",
+  "mode": "live",
+  "provider": "openai_compatible",
+  "allow_live": true,
+  "arms": [
+    "ledgermind"
+  ],
+  "language": "en",
+  "max_actions": 12,
+  "context_budget_tokens": 1000000,
+  "memory_injection_budget_tokens": 4096,
+  "top_k": 8,
+  "budget_cap_usd": 3.0,
+  "mock_reject_probe_ids": [],
+  "workers": 4,
+  "generation_concurrency": 50
+}

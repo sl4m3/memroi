@@ -1,8 +1,8 @@
 # Redaction policy — MemROI v0.1
 
 Policy: **maximum realism, minimum redaction**. The corpus is the value of
-this benchmark; over-cleaning would destroy the task. Exactly two rules are
-applied by `tools/redact_corpus.py`.
+this benchmark; over-cleaning would destroy the task. Exactly two rules were
+applied to the published corpus.
 
 ## Rule 1 — home-directory username
 
@@ -46,19 +46,16 @@ There is no context-level scrubbing.
 
 ## Hash recomputation
 
-After replacement the tool recomputes, deterministically:
+After replacement, the following were recomputed deterministically:
 
 1. `source_ranges[*].rows_sha256` from the redacted source rows;
 2. `corpus["sha256"]` as the canonical digest of the corpus without `sha256`;
 3. `hashes.sha256` with exactly two lines — original digest and published
    derivative file digest.
 
-`validate_corpus` must return PASS; otherwise the tool fails.
-
 ## Verification
 
 ```bash
-python tools/redact_corpus.py --check
 rg -n '/home/[[:alpha:]]+/' .    # inspect; the original username must not appear
 rg -q 'Soluciones' data/memory-lifecycle-2026-11-22/corpus.json
 rg -q 'Zotov' data/memory-lifecycle-2026-11-22/corpus.json

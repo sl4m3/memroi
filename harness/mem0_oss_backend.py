@@ -1,0 +1,1612 @@
+"""mem0 OSS in-process memory arm (``mem0_oss``) for the action-task benchmark.
+
+The heavy optional dependency ``mem0ai`` is imported lazily, only inside the
+production factory. Offline runs without the ``mem0`` extra never touch this
+module's mem0 code paths; unit tests inject a fake ``memory_factory``.
+
+Render contract: memory receives only the meaningful dialogue. Rounds are
+rendered as user turns verbatim plus assistant text turns; ``tool_calls``
+and tool messages are dropped entirely (no tool markers are synthesised).
+Rationale (user-directed simplification): mem0 stores text dialogue, and in
+real operation what is written to memory is the conversation, not an
+instrumentation log of tool calls/results -- the tool log is not memory
+content. Ingest segmentation cuts only between whole units (never inside
+one rendered turn) and keeps every segment within the local embedder's
+sequence limit (mem0 embeds each ``add`` payload whole and the embedder
+silently truncates beyond it).
+"""
+
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import urllib.request
+import uuid
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from harness.session_action_baselines import (
+    MemoryContext,
+    SessionActionError,
+    pack_complete_context,
+    token_count,
+)
+from harness.session_action_providers import GenerationGate, estimate_prompt_tokens
+
+MEM0AI_PIN = "2.2.1"
+MEM0_RENDER_DEVIATION = (
+    "dialogue-only render: user turns verbatim and assistant text only; "
+    "tool_calls and tool results are not sent to mem0; "
+    "new round at each user message (lifecycle_rounds semantics)"
+)
+
+_TRANSIENT_CODES = frozenset({429, 502, 503, 504})
+_TRANSIENT_MARKERS = (
+    "429",
+    "502",
+    "503",
+    "504",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "temporarily unavailable",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "timed out",
+    "timeout",
+)
+_PLACEHOLDER_RE = re.compile(r"<[^>]+>")
+
+_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "llm",
+        "embedder",
+        "reranker",
+        "vector_store",
+        "history_db_path",
+        "ingest",
+        "limits",
+    }
+)
+_LLM_KEYS = frozenset(
+    {
+        "provider",
+        "model",
+        "base_url",
+        "temperature",
+        "api_key_env",
+        "api_key_token_file",
+    }
+)
+_EMBEDDER_KEYS = frozenset(
+    {
+        "provider",
+        "base_url",
+        "model",
+        "dimensions",
+        "api_key_env",
+        "api_key_token_file",
+    }
+)
+_RERANKER_KEYS = frozenset({"mode", "base_url", "model"})
+_VECTOR_KEYS = frozenset({"provider", "collection_name", "path"})
+_INGEST_KEYS = frozenset(
+    {
+        "rounds_per_add",
+        "max_messages_per_add",
+        "max_rendered_benchmark_tokens_per_add",
+    }
+)
+_LIMITS_KEYS = frozenset(
+    {
+        "max_add_calls_per_probe",
+        "max_add_calls_per_run",
+        "timeout_s",
+        "add_max_retries",
+        "search_max_retries",
+    }
+)
+
+
+class MemoryBackendError(SessionActionError):
+    """Ingest/search/cap failure isolated to one probe (status memory_error)."""
+
+
+# ---------------------------------------------------------------------------
+# Round rendering: dialogue only (user turns + assistant text)
+# ---------------------------------------------------------------------------
+
+
+def render_rounds(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    """Render a whole prefix: dialogue turns in order, grouped by rounds."""
+
+    turns: list[dict[str, str]] = []
+    for round_messages in split_rounds(messages):
+        turns.extend(render_round(round_messages))
+    return turns
+
+
+def render_round(
+    round_messages: Sequence[Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """Render one round as meaningful dialogue turns only.
+
+    ``system`` messages are skipped and ``user`` turns are kept verbatim.
+    An ``assistant`` message contributes only its textual ``content`` (a
+    string that is non-empty after stripping); its ``tool_calls`` are
+    ignored entirely -- arguments are never rendered, and an assistant
+    message carrying only tool calls produces no turn. ``tool`` messages
+    are skipped entirely, including orphan results: no tool markers are
+    synthesised. Memory receives the conversation, not the tool log.
+    """
+
+    turns: list[dict[str, str]] = []
+    for message in round_messages:
+        role = str(message.get("role") or "")
+        if role == "user":
+            content = str(message.get("content") or "")
+            if content.strip():
+                turns.append({"role": "user", "content": content})
+        elif role == "assistant":
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                turns.append({"role": "assistant", "content": content})
+        # system, tool and any other roles render to nothing.
+    return turns
+
+
+def split_rounds(
+    messages: Sequence[Mapping[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """Group messages into rounds; a new round starts at each user message."""
+
+    rounds: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for message in messages:
+        if str(message.get("role") or "") == "user" and current:
+            rounds.append(current)
+            current = []
+        current.append(dict(message))
+    if current:
+        rounds.append(current)
+    return rounds
+
+
+@dataclass(frozen=True)
+class _Unit:
+    """One indelible ingest unit: exactly one source message.
+
+    A unit renders to at most one dialogue turn -- a ``user`` turn or an
+    ``assistant`` text turn -- or to nothing (``system``, ``tool``, or an
+    assistant message without text). Keeping every source message as its
+    own unit preserves the aggregate message-cap accounting in
+    ``segment_messages``: each unit still counts its one source message
+    toward ``max_messages_per_add`` when a cap is active, exactly as the
+    grouped units did in total.
+    """
+
+    messages: tuple[dict[str, Any], ...]
+
+
+def _round_units(round_messages: Sequence[Mapping[str, Any]]) -> list[_Unit]:
+    """Split a round into single-message units, in order.
+
+    Assistant messages are no longer grouped with their bound tool
+    results: tool messages (and tool-only assistant messages) become
+    units that render to nothing instead of being folded into the
+    assistant turn.
+    """
+
+    return [_Unit((dict(message),)) for message in round_messages]
+
+
+def _unit_turns(unit: _Unit) -> list[dict[str, str]]:
+    return render_round(list(unit.messages))
+
+
+def segment_messages(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    rounds_per_add: int,
+    max_messages_per_add: int | None,
+    max_rendered_tokens_per_add: int | None,
+) -> tuple[list[list[dict[str, str]]], int, int]:
+    """Render + segment a prefix. Returns (segments, rounds, messages_count).
+
+    Cuts happen only between units (never inside one rendered turn; a
+    unit is a single source message, see ``_Unit``); the first unit of a
+    group always starts a segment. Units that render to nothing are
+    skipped when no message cap is active, and still count their one
+    source message toward the cap when one is.
+    """
+
+    rounds = split_rounds(messages)
+    segments: list[list[dict[str, str]]] = []
+    for start in range(0, len(rounds), rounds_per_add):
+        group_units: list[_Unit] = []
+        for rnd in rounds[start : start + rounds_per_add]:
+            group_units.extend(_round_units(rnd))
+        current: list[dict[str, str]] = []
+        current_messages = 0
+        current_texts: list[str] = []
+        for unit in group_units:
+            unit_turns = _unit_turns(unit)
+            unit_messages = len(unit.messages)
+            if not unit_turns and max_messages_per_add is None:
+                # A unit rendering to nothing (e.g. empty assistant) still
+                # counts messages only when a message cap is active; with
+                # no cap it cannot affect the token cap either.
+                continue
+            candidate_texts = current_texts + [t["content"] for t in unit_turns]
+            candidate_tokens = (
+                token_count("\n".join(candidate_texts))
+                if max_rendered_tokens_per_add is not None
+                else 0
+            )
+            over_tokens = (
+                max_rendered_tokens_per_add is not None
+                and current
+                and candidate_tokens > max_rendered_tokens_per_add
+            )
+            over_messages = (
+                max_messages_per_add is not None
+                and current
+                and current_messages + unit_messages > max_messages_per_add
+            )
+            if over_tokens or over_messages:
+                segments.append(current)
+                current = []
+                current_texts = []
+                current_messages = 0
+            current.extend(unit_turns)
+            current_texts.extend(t["content"] for t in unit_turns)
+            current_messages += unit_messages
+        if current:
+            segments.append(current)
+    return segments, len(rounds), len(messages)
+
+
+# ---------------------------------------------------------------------------
+# Config validation / resolution (plan §4 + user override)
+# ---------------------------------------------------------------------------
+
+
+def _check_keys(obj: Mapping[str, Any], allowed: frozenset[str], label: str) -> None:
+    unknown = sorted(set(obj) - set(allowed))
+    if unknown:
+        raise SessionActionError(f"mem0 config: unknown keys in {label}: {unknown}")
+
+
+def _section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = raw.get(key)
+    if not isinstance(value, Mapping):
+        raise SessionActionError(f"mem0 config: '{key}' must be an object")
+    return value
+
+
+def _no_placeholder(value: Any, label: str) -> None:
+    if isinstance(value, str) and _PLACEHOLDER_RE.search(value):
+        raise SessionActionError(
+            f"mem0 config: {label} still holds a placeholder: {value!r}"
+        )
+
+
+def _positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise SessionActionError(f"mem0 config: {label} must be a positive integer")
+    return value
+
+
+def _optional_positive_int(value: Any, label: str) -> int | None:
+    if value is None:
+        return None
+    return _positive_int(value, label)
+
+
+def _non_negative_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise SessionActionError(f"mem0 config: {label} must be a non-negative integer")
+    return value
+
+
+@dataclass(frozen=True)
+class ResolvedMem0Config:
+    llm_model: str
+    llm_base_url: str
+    llm_temperature: float
+    llm_api_key_env: str | None
+    llm_api_key_token_file: str | None
+    embedder_base_url: str
+    embedder_model: str
+    embedder_dimensions: int | None
+    embedder_api_key_env: str | None
+    embedder_api_key_token_file: str | None
+    reranker_mode: str
+    reranker_base_url: str | None
+    reranker_model: str | None
+    collection_name: str
+    rounds_per_add: int
+    max_messages_per_add: int | None
+    max_rendered_benchmark_tokens_per_add: int | None
+    max_add_calls_per_probe: int
+    max_add_calls_per_run: int
+    timeout_s: float
+    add_max_retries: int
+    search_max_retries: int
+
+    def redacted_dict(self) -> dict[str, Any]:
+        """Digest input: secret references only, never values; per-probe
+        store paths replaced by templates (plan §4)."""
+
+        return {
+            "llm": {
+                "provider": "openai",
+                "model": self.llm_model,
+                "base_url": self.llm_base_url,
+                "temperature": self.llm_temperature,
+                "api_key": None,
+                "api_key_env": self.llm_api_key_env,
+                "api_key_token_file": self.llm_api_key_token_file,
+            },
+            "embedder": {
+                "provider": "openai",
+                "base_url": self.embedder_base_url,
+                "model": self.embedder_model,
+                "dimensions": self.embedder_dimensions,
+                "api_key": None,
+                "api_key_env": self.embedder_api_key_env,
+                "api_key_token_file": self.embedder_api_key_token_file,
+            },
+            "reranker": {
+                "mode": self.reranker_mode,
+                "base_url": self.reranker_base_url,
+                "model": self.reranker_model,
+            },
+            "vector_store": {
+                "provider": "qdrant",
+                "collection_name": self.collection_name,
+                "path": "<work>/<probe>/qdrant",
+                "embedding_model_dims": self.embedder_dimensions,
+            },
+            "history_db_path": "<work>/<probe>/history.db",
+            "ingest": {
+                "rounds_per_add": self.rounds_per_add,
+                "max_messages_per_add": self.max_messages_per_add,
+                "max_rendered_benchmark_tokens_per_add": (
+                    self.max_rendered_benchmark_tokens_per_add
+                ),
+            },
+            "limits": {
+                "max_add_calls_per_probe": self.max_add_calls_per_probe,
+                "max_add_calls_per_run": self.max_add_calls_per_run,
+                "timeout_s": self.timeout_s,
+                "add_max_retries": self.add_max_retries,
+                "search_max_retries": self.search_max_retries,
+            },
+        }
+
+
+def validate_mem0_config(
+    raw: Mapping[str, Any], *, run_base_url: str | None
+) -> ResolvedMem0Config:
+    """Validate the mem0 template strictly; resolve llm.base_url inheritance."""
+
+    if not isinstance(raw, Mapping):
+        raise SessionActionError("mem0 config: expected a JSON object")
+    _check_keys(raw, _TOP_KEYS, "top level")
+    if raw.get("schema_version") != 1:
+        raise SessionActionError("mem0 config: schema_version must be 1")
+
+    llm = _section(raw, "llm")
+    _check_keys(llm, _LLM_KEYS, "llm")
+    if llm.get("provider") != "openai":
+        raise SessionActionError("mem0 config: llm.provider must be 'openai' (phase 1)")
+    llm_model = llm.get("model")
+    if not isinstance(llm_model, str) or not llm_model.strip():
+        raise SessionActionError("mem0 config: llm.model must be a non-empty string")
+    _no_placeholder(llm_model, "llm.model")
+    llm_base_url = llm.get("base_url")
+    if llm_base_url is None:
+        if not run_base_url:
+            raise SessionActionError(
+                "mem0 config: llm.base_url is null and no run base_url to inherit"
+            )
+        llm_base_url = run_base_url
+    if not isinstance(llm_base_url, str) or not llm_base_url.strip():
+        raise SessionActionError("mem0 config: llm.base_url must be a non-empty string")
+    _no_placeholder(llm_base_url, "llm.base_url")
+    if "temperature" not in llm:
+        raise SessionActionError("mem0 config: llm.temperature is required")
+    temperature = llm["temperature"]
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not 0.0 <= float(temperature) <= 0.2
+    ):
+        raise SessionActionError(
+            "mem0 config: llm.temperature must be a number in [0.0, 0.2]"
+        )
+
+    embedder = _section(raw, "embedder")
+    _check_keys(embedder, _EMBEDDER_KEYS, "embedder")
+    if embedder.get("provider") != "openai":
+        raise SessionActionError(
+            "mem0 config: embedder.provider must be 'openai' (phase 1)"
+        )
+    emb_base = embedder.get("base_url")
+    emb_model = embedder.get("model")
+    for value, label in (
+        (emb_base, "embedder.base_url"),
+        (emb_model, "embedder.model"),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise SessionActionError(f"mem0 config: {label} must be a non-empty string")
+        _no_placeholder(value, label)
+    dimensions = embedder.get("dimensions")
+    if dimensions is not None:
+        dimensions = _positive_int(dimensions, "embedder.dimensions")
+
+    reranker = _section(raw, "reranker")
+    _check_keys(reranker, _RERANKER_KEYS, "reranker")
+    mode = reranker.get("mode")
+    if mode not in ("off", "vllm_http"):
+        raise SessionActionError(
+            "mem0 config: reranker.mode must be 'off' or 'vllm_http'"
+        )
+    rr_base = reranker.get("base_url")
+    rr_model = reranker.get("model")
+    if mode == "vllm_http":
+        for value, label in (
+            (rr_base, "reranker.base_url"),
+            (rr_model, "reranker.model"),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise SessionActionError(
+                    f"mem0 config: {label} is required for reranker mode 'vllm_http'"
+                )
+            _no_placeholder(value, label)
+    else:
+        rr_base = rr_base if isinstance(rr_base, str) else None
+        rr_model = rr_model if isinstance(rr_model, str) else None
+
+    vector = _section(raw, "vector_store")
+    _check_keys(vector, _VECTOR_KEYS, "vector_store")
+    if vector.get("provider") != "qdrant":
+        raise SessionActionError("mem0 config: vector_store.provider must be 'qdrant'")
+    if vector.get("path") is not None:
+        raise SessionActionError(
+            "mem0 config: vector_store.path must be null in phase 1 "
+            "(per-probe stores are mandatory for isolation)"
+        )
+    collection = vector.get("collection_name") or "memroi_mem0_oss"
+    if raw.get("history_db_path") is not None:
+        raise SessionActionError(
+            "mem0 config: history_db_path must be null in phase 1 "
+            "(per-probe stores are mandatory for isolation)"
+        )
+
+    ingest = _section(raw, "ingest")
+    _check_keys(ingest, _INGEST_KEYS, "ingest")
+    rounds_per_add = _positive_int(
+        ingest.get("rounds_per_add", 1), "ingest.rounds_per_add"
+    )
+    max_messages = _optional_positive_int(
+        ingest.get("max_messages_per_add"), "ingest.max_messages_per_add"
+    )
+    max_rendered = _optional_positive_int(
+        ingest.get("max_rendered_benchmark_tokens_per_add"),
+        "ingest.max_rendered_benchmark_tokens_per_add",
+    )
+
+    limits = _section(raw, "limits")
+    _check_keys(limits, _LIMITS_KEYS, "limits")
+    timeout_raw = limits.get("timeout_s", 300)
+    if (
+        isinstance(timeout_raw, bool)
+        or not isinstance(timeout_raw, (int, float))
+        or float(timeout_raw) <= 0
+    ):
+        raise SessionActionError("mem0 config: limits.timeout_s must be > 0")
+
+    return ResolvedMem0Config(
+        llm_model=llm_model,
+        llm_base_url=llm_base_url,
+        llm_temperature=float(temperature),
+        llm_api_key_env=_optional_name(llm.get("api_key_env"), "llm.api_key_env"),
+        llm_api_key_token_file=_optional_name(
+            llm.get("api_key_token_file"), "llm.api_key_token_file"
+        ),
+        embedder_base_url=emb_base,
+        embedder_model=emb_model,
+        embedder_dimensions=dimensions,
+        embedder_api_key_env=_optional_name(
+            embedder.get("api_key_env"), "embedder.api_key_env"
+        ),
+        embedder_api_key_token_file=_optional_name(
+            embedder.get("api_key_token_file"), "embedder.api_key_token_file"
+        ),
+        reranker_mode=mode,
+        reranker_base_url=rr_base,
+        reranker_model=rr_model,
+        collection_name=str(collection),
+        rounds_per_add=rounds_per_add,
+        max_messages_per_add=max_messages,
+        max_rendered_benchmark_tokens_per_add=max_rendered,
+        max_add_calls_per_probe=_positive_int(
+            limits.get("max_add_calls_per_probe"), "limits.max_add_calls_per_probe"
+        ),
+        max_add_calls_per_run=_positive_int(
+            limits.get("max_add_calls_per_run"), "limits.max_add_calls_per_run"
+        ),
+        timeout_s=float(timeout_raw),
+        add_max_retries=_non_negative_int(
+            limits.get("add_max_retries", 0), "limits.add_max_retries"
+        ),
+        search_max_retries=_non_negative_int(
+            limits.get("search_max_retries", 0), "limits.search_max_retries"
+        ),
+    )
+
+
+def _optional_name(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise SessionActionError(
+            f"mem0 config: {label} must be a non-empty string or null"
+        )
+    return value
+
+
+def resolve_secret(env_name: str | None, token_file: str | None, label: str) -> str:
+    """Resolve a credential by reference (env name wins, else token file).
+
+    Values are returned for in-memory use only and are never logged or
+    placed into manifests/digests by this module's callers.
+    """
+
+    if env_name and os.environ.get(env_name):
+        return os.environ[env_name]
+    if token_file:
+        path = Path(token_file).expanduser()
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise SessionActionError(
+                f"mem0 config: {label} token file is not readable: {path}"
+            ) from exc
+        if value:
+            return value
+        raise SessionActionError(f"mem0 config: {label} token file is empty: {path}")
+    expected = env_name or token_file or "<unset>"
+    raise SessionActionError(
+        f"mem0 config: {label} credential is not available (expected env {expected})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Thin HTTP reranker for the local vLLM /rerank endpoint (plan §3.5)
+# ---------------------------------------------------------------------------
+
+
+class VllmHttpReranker:
+    """Duck-typed mem0 reranker over ``POST {base_url}/rerank`` (no auth).
+
+    Implements the public ``BaseReranker.rerank(query, documents, top_k)``
+    shape via the public ``memory.reranker`` attribute seam (spike 0.5).
+    mem0 swallows reranker exceptions, so this class records the failure in
+    ``self.error``; the backend converts it to ``memory_error`` after search
+    instead of silently degrading to vector order.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        timeout_s: float = 300.0,
+        opener: Callable[..., Any] | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout_s = float(timeout_s)
+        self._opener = opener or urllib.request.urlopen
+        self.error: BaseException | None = None
+        self.calls = 0
+
+    def rerank(
+        self,
+        query: str,
+        documents: Sequence[Mapping[str, Any]],
+        top_k: int | None = None,
+    ) -> list[dict[str, Any]]:
+        self.calls += 1
+        texts = [str(doc.get("memory") or doc.get("text") or "") for doc in documents]
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "query": query,
+            "documents": texts,
+        }
+        if top_k:
+            payload["top_n"] = int(top_k)
+        request = urllib.request.Request(
+            f"{self.base_url}/rerank",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._opener(request, timeout=self.timeout_s) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:  # recorded; backend turns it into memory_error
+            self.error = exc
+            raise
+        results = body.get("results") if isinstance(body, Mapping) else None
+        if not isinstance(results, list):
+            error = RuntimeError("reranker response has no results list")
+            self.error = error
+            raise error
+        ranked: list[tuple[float, int]] = []
+        for row in results:
+            if not isinstance(row, Mapping):
+                continue
+            try:
+                index = int(row["index"])
+                score = float(row.get("relevance_score", 0.0))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 <= index < len(documents):
+                ranked.append((score, index))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        out: list[dict[str, Any]] = []
+        for score, index in ranked:
+            doc = dict(documents[index])
+            doc["rerank_score"] = score
+            out.append(doc)
+        if top_k:
+            out = out[: int(top_k)]
+        return out
+
+
+def _usage_int(usage: Any, *names: str) -> int:
+    for name in names:
+        value = (
+            usage.get(name)
+            if isinstance(usage, Mapping)
+            else getattr(usage, name, None)
+        )
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def _extract_usage_entry(response: Any) -> dict[str, int]:
+    usage = (
+        response.get("usage")
+        if isinstance(response, Mapping)
+        else getattr(response, "usage", None)
+    )
+    if usage is None:
+        return {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+    cached = 0
+    details = (
+        usage.get("prompt_tokens_details")
+        if isinstance(usage, Mapping)
+        else getattr(usage, "prompt_tokens_details", None)
+    )
+    if details is not None:
+        cached = _usage_int(details, "cached_tokens")
+    if not cached:
+        cached = _usage_int(usage, "cached_tokens")
+    return {
+        "prompt_tokens": _usage_int(usage, "prompt_tokens"),
+        "completion_tokens": _usage_int(usage, "completion_tokens"),
+        "cached_tokens": cached,
+    }
+
+
+class _ExtractionUsageSink:
+    """Thread-local sink for mem0 ``response_callback`` usage entries.
+
+    ``OpenAILLM`` invokes the callback synchronously in the same thread
+    that called ``generate_response``, so entries appended during one
+    gated call belong to that thread's in-flight generation. Keeping the
+    pending entries in ``threading.local`` storage attributes usage per
+    calling thread: concurrent segment adds on one backend can never
+    drain (and settle) each other's entries. ``drain()`` returns and
+    clears only the current thread's entries.
+    """
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def append(self, entry: dict[str, int]) -> None:
+        entries = getattr(self._local, "entries", None)
+        if entries is None:
+            entries = []
+            self._local.entries = entries
+        entries.append(entry)
+
+    def drain(self) -> list[dict[str, int]]:
+        entries = getattr(self._local, "entries", None)
+        if not entries:
+            return []
+        drained = list(entries)
+        entries.clear()
+        return drained
+
+
+class _GatedMem0Llm:
+    """Duck-typed wrapper routing mem0 extraction through a GenerationGate.
+
+    Wraps the stock mem0 LLM delegate (assigned to the public
+    ``memory.llm`` attribute, the same seam already used for the reranker).
+    Every logical generation takes one semaphore slot, reserves one guard
+    call, acquires the shared quota limiter, then calls the delegate
+    unchanged; the USD cost is settled from the usage entries the delegate's
+    ``response_callback`` appended to ``usage_sink`` during the call.
+    Delegate results and exceptions pass through untouched (no strict
+    schema, no repair): a failed delegate keeps its reserved guard slot.
+    """
+
+    def __init__(
+        self,
+        delegate: Any,
+        gate: GenerationGate,
+        usage_sink: _ExtractionUsageSink | list[dict[str, int]],
+        *,
+        settle_hook: Callable[[int, int, int, float], None] | None = None,
+    ) -> None:
+        self.delegate = delegate
+        self.gate = gate
+        self.usage_sink = usage_sink
+        self._settle_hook = settle_hook
+        self.config = getattr(delegate, "config", None)
+
+    def generate_response(
+        self,
+        messages: Any,
+        tools: Any = None,
+        tool_choice: str = "auto",
+        **kwargs: Any,
+    ) -> Any:
+        gate = self.gate
+        with gate.semaphore:
+            gate.guard.reserve()
+            # Thread-local sink (production path): drain any stale entries
+            # for this thread up front, then settle exactly the entries the
+            # delegate's response_callback appends during this call, which
+            # the synchronous callback attributes to this thread. A plain
+            # list sink (legacy unit-test seam) keeps the mark/slice logic.
+            thread_local_sink = isinstance(self.usage_sink, _ExtractionUsageSink)
+            if thread_local_sink:
+                self.usage_sink.drain()
+                mark = 0
+            else:
+                mark = len(self.usage_sink)
+            try:
+                if gate.limiter is not None:
+                    gate.limiter.acquire(estimate_prompt_tokens(messages))
+                return self.delegate.generate_response(
+                    messages, tools=tools, tool_choice=tool_choice, **kwargs
+                )
+            finally:
+                if thread_local_sink:
+                    new_entries = self.usage_sink.drain()
+                else:
+                    new_entries = self.usage_sink[mark:]
+                prompt = sum(int(e.get("prompt_tokens") or 0) for e in new_entries)
+                completion = sum(
+                    int(e.get("completion_tokens") or 0) for e in new_entries
+                )
+                cached = sum(int(e.get("cached_tokens") or 0) for e in new_entries)
+                cost = gate.cost_usd(prompt, completion, cached)
+                gate.guard.record_cost(cost)
+                if self._settle_hook is not None:
+                    self._settle_hook(prompt, completion, cached, cost)
+
+
+class _WriteLockedStoreProxy:
+    """Duck-typed vector-store wrapper serializing only write methods.
+
+    Concurrent ``Memory.add`` calls on one instance keep their expensive
+    LLM extraction parallel, but concurrent inserts into mem0's local
+    (embedded) Qdrant store flakily lose writes (review spike: 2/5 runs
+    with a VectorStoreError / SQLITE_MISUSE on insert). The cheap write
+    phase is therefore serialized behind one lock: ``insert``/``update``/
+    ``delete``/``delete_col``/``reset``/``create_col`` (the write surface
+    of mem0 2.2.1's ``VectorStoreBase``/Qdrant store, called as Phase 6
+    insert and Phase 7 entity insert/update during add) run under the
+    lock, while reads (``search``/``search_batch``/``keyword_search``/
+    ``get``/``list``/``list_cols``/``col_info``) and plain attributes
+    (``client``, ``config``, ``collection_name``...) delegate unlocked.
+    Both stores of one Memory share ONE lock instance (see
+    ``_install_store_write_locks``): the entity store is a second store
+    instance over the same underlying client, so locking only the main
+    store would still allow entity writes to race main inserts.
+    """
+
+    def __init__(self, delegate: Any, lock: threading.Lock | None = None) -> None:
+        object.__setattr__(self, "_delegate", delegate)
+        object.__setattr__(
+            self, "_lock", lock if lock is not None else threading.Lock()
+        )
+
+    # -- serialized writes ---------------------------------------------------
+    def insert(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._delegate.insert(*args, **kwargs)
+
+    def update(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._delegate.update(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._delegate.delete(*args, **kwargs)
+
+    def delete_col(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._delegate.delete_col(*args, **kwargs)
+
+    def reset(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._delegate.reset(*args, **kwargs)
+
+    def create_col(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._delegate.create_col(*args, **kwargs)
+
+    # -- everything else (reads/attributes) delegates unlocked ---------------
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_delegate"), name)
+
+
+def _install_store_write_locks(memory: Any) -> None:
+    """Wrap a Memory's vector/entity stores in _WriteLockedStoreProxy.
+
+    Applied only on the gated path (parallel segment adds on one Memory
+    instance). mem0 2.2.1 facts this relies on (spike-verified against the
+    installed sources): ``memory.vector_store`` is a public writable
+    attribute; ``memory.entity_store`` is a read-only property (lazy init,
+    no setter) backed by ``_entity_store``, and the entity store shares
+    the main store's underlying client -- so the entity proxy is assigned
+    to ``_entity_store`` and both proxies share one lock. Objects without
+    these attributes (offline test fakes) are left untouched.
+    """
+
+    store = getattr(memory, "vector_store", None)
+    if store is None or isinstance(store, _WriteLockedStoreProxy):
+        return
+    lock = threading.Lock()
+    memory.vector_store = _WriteLockedStoreProxy(store, lock)
+    try:
+        entity_store = getattr(memory, "entity_store", None)
+    except Exception:
+        entity_store = None
+    if entity_store is None or isinstance(entity_store, _WriteLockedStoreProxy):
+        return
+    entity_proxy = _WriteLockedStoreProxy(entity_store, lock)
+    if isinstance(getattr(type(memory), "entity_store", None), property) or hasattr(
+        memory, "_entity_store"
+    ):
+        memory._entity_store = entity_proxy
+    else:
+        memory.entity_store = entity_proxy
+
+
+# ---------------------------------------------------------------------------
+# Backend
+# ---------------------------------------------------------------------------
+
+
+def _is_transient(exc: BaseException) -> bool:
+    for attr in ("status_code", "status", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and value in _TRANSIENT_CODES:
+            return True
+    text = f"{type(exc).__name__}: {exc}".casefold()
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def _retry_after(exc: BaseException) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if isinstance(headers, Mapping):
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+        if raw is not None:
+            try:
+                return max(0.0, float(raw))
+            except (TypeError, ValueError):
+                return None
+    value = getattr(exc, "retry_after", None)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0.0, float(value))
+    return None
+
+
+def _production_factory(
+    mem0_config: dict[str, Any],
+    config: ResolvedMem0Config,
+    *,
+    reranker: VllmHttpReranker | None,
+    gate: GenerationGate | None = None,
+    usage_sink: _ExtractionUsageSink | list[dict[str, int]] | None = None,
+    settle_hook: Callable[[int, int, int, float], None] | None = None,
+) -> Any:
+    """Build a real mem0 ``Memory``. Lazy import; telemetry off before import."""
+
+    os.environ.setdefault("MEM0_TELEMETRY", "false")
+    try:
+        version = importlib.metadata.version("mem0ai")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise SessionActionError(
+            "mem0_oss arm requires the mem0 extra: pip install '.[mem0]' "
+            f"(mem0ai=={MEM0AI_PIN})"
+        ) from exc
+    if version != MEM0AI_PIN:
+        raise SessionActionError(
+            f"mem0_oss arm requires mem0ai=={MEM0AI_PIN}, found {version}: "
+            "pip install '.[mem0]'"
+        )
+    # mem0's openai LLM provider silently reroutes to OpenRouter whenever
+    # OPENROUTER_API_KEY is present in the environment; the extraction
+    # endpoint is pinned by config, so keep that key out of construction.
+    saved = os.environ.pop("OPENROUTER_API_KEY", None)
+    try:
+        from mem0 import Memory
+
+        memory = Memory.from_config(mem0_config)
+    finally:
+        if saved is not None:
+            os.environ["OPENROUTER_API_KEY"] = saved
+    if reranker is not None:
+        memory.reranker = reranker
+    if gate is not None:
+        memory.llm = _GatedMem0Llm(
+            memory.llm,
+            gate,
+            usage_sink if usage_sink is not None else _ExtractionUsageSink(),
+            settle_hook=settle_hook,
+        )
+        # Parallel segment adds on this one Memory race the local store's
+        # write phase; serialize writes (reads/extraction stay parallel).
+        _install_store_write_locks(memory)
+    return memory
+
+
+@dataclass
+class _Counters:
+    add_calls: int = 0
+    extraction_calls: int = 0
+    extraction_prompt_tokens: int = 0
+    extraction_completion_tokens: int = 0
+    extraction_cost_usd: float = 0.0
+    search_calls: int = 0
+    retried_search_calls: int = 0
+    retried_add_calls: int = 0
+    rendered_benchmark_tokens: int = 0
+    segments: int = 0
+    rounds: int = 0
+    messages: int = 0
+    add_duration_ms_max: float = 0.0
+    add_duration_ms_last: float = 0.0
+    search_duration_ms_max: float = 0.0
+    search_duration_ms_last: float = 0.0
+    cap_exceeded: bool = False
+
+
+class Mem0OssBackend:
+    """Per-probe mem0 backend: fresh local store, host-forced rounds ingest."""
+
+    name = "mem0_oss"
+
+    def __init__(
+        self,
+        resolved_config: ResolvedMem0Config,
+        *,
+        probe_id: str,
+        workdir: str | Path,
+        budget_tokens: int,
+        top_k: int,
+        memory_factory: Callable[[dict[str, Any]], Any] | None = None,
+        keep_store: str = "on_error",
+        run_token: str | None = None,
+        run_counter: dict[str, int] | None = None,
+        run_lock: threading.Lock | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        generation_gate: GenerationGate | None = None,
+    ) -> None:
+        if budget_tokens <= 0 or top_k <= 0:
+            raise SessionActionError("mem0_oss backend budgets must be positive")
+        if keep_store not in ("never", "on_error", "always"):
+            raise SessionActionError(f"unknown keep_store policy: {keep_store}")
+        self.config = resolved_config
+        self.probe_id = str(probe_id)
+        self.workdir = Path(workdir)
+        self.budget_tokens = int(budget_tokens)
+        self.top_k = int(top_k)
+        self._factory = memory_factory
+        self.keep_store = keep_store
+        self.run_token = run_token or uuid.uuid4().hex[:8]
+        self._run_counter = run_counter if run_counter is not None else {"add_calls": 0}
+        # Guards run_counter reservations when several probe backends of one
+        # arm run in parallel worker threads (shared dict + shared lock).
+        self._run_lock = run_lock if run_lock is not None else threading.Lock()
+        self._sleep = sleep_fn or time.sleep
+        self.generation_gate = generation_gate
+        # Per-backend usage sink fed by the mem0 response_callback. With a
+        # generation gate, segments of one probe are added in parallel on
+        # this one backend, so the sink is thread-local: the synchronous
+        # callback attributes each entry to the thread running that
+        # generation (see _ExtractionUsageSink). Ungated ingest never
+        # registers the callback, so this stays inert there.
+        self._extraction_usage = _ExtractionUsageSink()
+        self._stats = _Counters()
+        # Guards every _Counters field mutated from segment threads in the
+        # gated parallel path (add/extraction counters, durations, caps,
+        # rendered tokens, retries) plus _error. Search-side counters are
+        # only touched by the owning worker thread after ingest joins, so
+        # they need no lock. Lock ordering: _stats_lock may be taken while
+        # holding _run_lock, never the reverse (no path acquires _run_lock
+        # while holding _stats_lock).
+        self._stats_lock = threading.Lock()
+        # In-flight per-probe add claims (gated parallel path only): a
+        # segment claims a probe slot before its first attempt so parallel
+        # segment threads cannot overshoot max_add_calls_per_probe while
+        # add_calls (successful calls) has not moved yet. Success converts
+        # the claim into an add_call atomically under _stats_lock; final
+        # failure releases it. Stays 0 on the sequential path.
+        self._add_claims = 0
+        self._memory: Any = None
+        self._prepared = False
+        self._error: BaseException | None = None
+        self._reranker: VllmHttpReranker | None = None
+
+    # -- construction ------------------------------------------------------
+
+    @classmethod
+    def from_config(
+        cls, resolved_config: ResolvedMem0Config, **kw: Any
+    ) -> "Mem0OssBackend":
+        return cls(resolved_config, **kw)
+
+    @property
+    def _store_dir(self) -> Path:
+        return self.workdir / f"{self.probe_id}-{self.run_token}"
+
+    def _scope(self) -> dict[str, str]:
+        return {
+            "user_id": f"memroi:{self.probe_id}",
+            "agent_id": "mem0_oss",
+            "run_id": f"mem0_oss:{self.probe_id}:{self.run_token}",
+        }
+
+    def reset(self) -> None:
+        """Create (or clean) this probe's private store directory."""
+
+        store = self._store_dir
+        if store.exists():
+            self._assert_inside_workdir(store)
+            shutil.rmtree(store)
+        store.mkdir(parents=True, exist_ok=True)
+        (store / "qdrant").mkdir(parents=True, exist_ok=True)
+
+    def _assert_inside_workdir(self, path: Path) -> None:
+        resolved = path.resolve()
+        root = self.workdir.resolve()
+        if resolved != root and not resolved.is_relative_to(root):
+            raise SessionActionError(f"mem0 store path escapes the workdir: {path}")
+
+    def _extraction_response_callback(
+        self, _llm: Any, response: Any, _params: Any
+    ) -> None:
+        """mem0 ``response_callback`` seam: record usage for gate settling.
+
+        Registered in the llm config only when a generation gate is present;
+        never part of the redacted digest.
+        """
+
+        self._extraction_usage.append(_extract_usage_entry(response))
+
+    def _record_extraction_settle(
+        self, prompt: int, completion: int, _cached: int, cost: float
+    ) -> None:
+        # Called from _GatedMem0Llm settle in whichever thread ran the
+        # generation: a segment thread on the gated parallel path.
+        with self._stats_lock:
+            s = self._stats
+            s.extraction_calls += 1
+            s.extraction_prompt_tokens += int(prompt or 0)
+            s.extraction_completion_tokens += int(completion or 0)
+            s.extraction_cost_usd += float(cost or 0.0)
+
+    def _mem0_config_dict(self) -> dict[str, Any]:
+        cfg = self.config
+        store = self._store_dir
+        llm_key = resolve_secret(cfg.llm_api_key_env, cfg.llm_api_key_token_file, "llm")
+        if cfg.embedder_api_key_env or cfg.embedder_api_key_token_file:
+            emb_key: str | None = resolve_secret(
+                cfg.embedder_api_key_env,
+                cfg.embedder_api_key_token_file,
+                "embedder",
+            )
+        else:
+            emb_key = "local"
+        llm_cfg: dict[str, Any] = {
+            "model": cfg.llm_model,
+            "openai_base_url": cfg.llm_base_url,
+            "api_key": llm_key,
+            "temperature": cfg.llm_temperature,
+        }
+        if self.generation_gate is not None:
+            llm_cfg["response_callback"] = self._extraction_response_callback
+        emb_cfg: dict[str, Any] = {
+            "model": cfg.embedder_model,
+            "openai_base_url": cfg.embedder_base_url,
+            "api_key": emb_key,
+        }
+        if cfg.embedder_dimensions is not None:
+            emb_cfg["embedding_dims"] = cfg.embedder_dimensions
+        vector_cfg: dict[str, Any] = {
+            "provider": "qdrant",
+            "config": {
+                "collection_name": cfg.collection_name,
+                "path": str(store / "qdrant"),
+            },
+        }
+        if cfg.embedder_dimensions is not None:
+            vector_cfg["config"]["embedding_model_dims"] = cfg.embedder_dimensions
+        return {
+            "llm": {"provider": "openai", "config": llm_cfg},
+            "embedder": {"provider": "openai", "config": emb_cfg},
+            "vector_store": vector_cfg,
+            "history_db_path": str(store / "history.db"),
+            "version": "v1.1",
+        }
+
+    def _verify_dimensions(self, memory: Any) -> None:
+        expected = self.config.embedder_dimensions
+        if expected is None:
+            return
+        observed: list[tuple[str, Any]] = []
+        embedder_cfg = getattr(getattr(memory, "embedder", None), "config", None)
+        dims = getattr(embedder_cfg, "embedding_dims", None)
+        if dims is not None:
+            observed.append(("embedder", dims))
+        store_cfg = getattr(getattr(memory, "vector_store", None), "config", None)
+        store_dims = getattr(store_cfg, "embedding_model_dims", None)
+        if store_dims is not None:
+            observed.append(("vector_store", store_dims))
+        for label, value in observed:
+            if value != expected:
+                raise SessionActionError(
+                    f"mem0 config: {label} embedding dims {value} != "
+                    f"configured {expected}"
+                )
+
+    def prepare(self) -> None:
+        """Construct the per-probe ``Memory`` (idempotent).
+
+        Failures here are configuration errors, raised as
+        ``SessionActionError`` so the runner can abort before the probe
+        loop instead of emitting per-probe ``memory_error`` traces (§5.2).
+        """
+
+        if self._prepared:
+            return
+        self.reset()
+        mem0_config = self._mem0_config_dict()
+        reranker: VllmHttpReranker | None = None
+        if self.config.reranker_mode == "vllm_http":
+            reranker = VllmHttpReranker(
+                base_url=str(self.config.reranker_base_url),
+                model=str(self.config.reranker_model),
+                timeout_s=self.config.timeout_s,
+            )
+        try:
+            if self._factory is not None:
+                # Test seam: the injected factory owns the memory object
+                # (including any reranker it chooses to install).
+                memory = self._factory(mem0_config)
+                if (
+                    self.generation_gate is not None
+                    and getattr(memory, "llm", None) is not None
+                    and not isinstance(memory.llm, _GatedMem0Llm)
+                ):
+                    memory.llm = _GatedMem0Llm(
+                        memory.llm,
+                        self.generation_gate,
+                        self._extraction_usage,
+                        settle_hook=self._record_extraction_settle,
+                    )
+                if self.generation_gate is not None:
+                    # Same write-serialization as the production factory;
+                    # injected fakes without store attributes are untouched.
+                    _install_store_write_locks(memory)
+            else:
+                memory = _production_factory(
+                    mem0_config,
+                    self.config,
+                    reranker=reranker,
+                    gate=self.generation_gate,
+                    usage_sink=self._extraction_usage,
+                    settle_hook=self._record_extraction_settle,
+                )
+            self._verify_dimensions(memory)
+        except SessionActionError:
+            raise
+        except Exception as exc:
+            raise SessionActionError(
+                f"mem0_oss: failed to construct Memory for probe "
+                f"{self.probe_id}: {type(exc).__name__}: {exc}"
+            ) from exc
+        self._memory = memory
+        self._reranker = reranker
+        self._prepared = True
+
+    # -- caps ---------------------------------------------------------------
+
+    def _reserve_run_slot(self) -> None:
+        # The per-run slot is consumed HERE, before the add() call, under the
+        # shared lock: parallel probe workers cannot overshoot the run cap.
+        cfg = self.config
+        with self._run_lock:
+            if self._run_counter.get("add_calls", 0) >= cfg.max_add_calls_per_run:
+                with self._stats_lock:
+                    self._stats.cap_exceeded = True
+                raise MemoryBackendError(
+                    f"mem0_oss: add cap per run reached "
+                    f"({cfg.max_add_calls_per_run}) at probe {self.probe_id}"
+                )
+            self._run_counter["add_calls"] = self._run_counter.get("add_calls", 0) + 1
+
+    def _reserve_add_slot(self) -> None:
+        # Sequential (ungated) reservation, unchanged: per-probe check
+        # against successful calls only, then the shared per-run slot.
+        cfg = self.config
+        with self._stats_lock:
+            if self._stats.add_calls >= cfg.max_add_calls_per_probe:
+                self._stats.cap_exceeded = True
+                raise MemoryBackendError(
+                    f"mem0_oss: add cap per probe reached "
+                    f"({cfg.max_add_calls_per_probe}) for probe {self.probe_id}"
+                )
+        self._reserve_run_slot()
+
+    def _claim_add_slot(self) -> None:
+        # Gated parallel reservation: successful calls plus in-flight
+        # claims must stay within the per-probe cap, so segment threads
+        # racing ahead of the first successes cannot overshoot it.
+        cfg = self.config
+        with self._stats_lock:
+            if self._stats.add_calls + self._add_claims >= cfg.max_add_calls_per_probe:
+                self._stats.cap_exceeded = True
+                raise MemoryBackendError(
+                    f"mem0_oss: add cap per probe reached "
+                    f"({cfg.max_add_calls_per_probe}) for probe {self.probe_id}"
+                )
+            self._add_claims += 1
+
+    def _release_add_claim(self) -> None:
+        with self._stats_lock:
+            self._add_claims = max(0, self._add_claims - 1)
+
+    def _record_add_call(
+        self, duration_ms: float, *, release_claim: bool = False
+    ) -> None:
+        with self._stats_lock:
+            self._stats.add_calls += 1
+            self._stats.add_duration_ms_last = duration_ms
+            self._stats.add_duration_ms_max = max(
+                self._stats.add_duration_ms_max, duration_ms
+            )
+            if release_claim:
+                # Claim converts into the successful call atomically, so
+                # add_calls + claims never double-counts the slot.
+                self._add_claims = max(0, self._add_claims - 1)
+
+    def _record_add_failure(self, duration_ms: float) -> None:
+        with self._stats_lock:
+            self._stats.add_duration_ms_last = duration_ms
+            self._stats.add_duration_ms_max = max(
+                self._stats.add_duration_ms_max, duration_ms
+            )
+
+    # -- ingest -------------------------------------------------------------
+
+    def ingest(self, messages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        self.prepare()
+        cfg = self.config
+        segments, rounds, count = segment_messages(
+            messages,
+            rounds_per_add=cfg.rounds_per_add,
+            max_messages_per_add=cfg.max_messages_per_add,
+            max_rendered_tokens_per_add=(cfg.max_rendered_benchmark_tokens_per_add),
+        )
+        with self._stats_lock:
+            self._stats.rounds = rounds
+            self._stats.messages = count
+            self._stats.segments = len(segments)
+        scope = self._scope()
+        if self.generation_gate is None or not segments:
+            # Legacy sequential path (ungated), byte-for-byte as before:
+            # segments in order, stop on first error.
+            for segment in segments:
+                self._add_segment(segment, scope, parallel=False)
+            return self.stats()
+        # Gated path: dispatch this probe's segments as a batch on ONE
+        # Memory instance / one store. Only the expensive LLM extraction
+        # stays parallel: concurrent inserts into the local embedded
+        # Qdrant store flakily lose writes (review spike reproduced
+        # VectorStoreError/SQLITE_MISUSE in 2/5 unproxied runs), so the
+        # store write phase is serialized by _WriteLockedStoreProxy
+        # (installed at prepare/factory time when the gate is on; spike
+        # with the proxy: 5/5 runs, errors=[], max_concurrent chat=16,
+        # 16/16 facts == sequential, history integrity ok). The
+        # generation ceiling is
+        # enforced globally by the GenerationGate semaphore inside
+        # _GatedMem0Llm.generate_response -- this pool is NOT a second
+        # semaphore; segment threads beyond the gate simply block there
+        # (accepted oversubscription cost). No deadlock: the probe worker
+        # blocks on futures while segment threads never submit new tasks.
+        # The reranker is not used during add and the gate objects are
+        # internally locked, so the remaining shared state is the
+        # write-serialized Memory instance, the thread-local usage sink,
+        # and the _stats_lock-guarded counters. Accepted semantic
+        # deviation (user-directed, replacing the sequential-only §8 of
+        # the generation-gate plan): parallel segments extract/dedup
+        # against the existing-memories snapshot taken at their start, so
+        # a later segment may not see an earlier segment's facts the way
+        # sequential ingest would -- duplicate or divergent memories
+        # versus the sequential path are possible and are measured by
+        # the live run, not prevented here.
+        gate = self.generation_gate
+        concurrency = getattr(gate, "concurrency", None) or len(segments)
+        workers = min(int(concurrency), len(segments))
+        errors: dict[int, BaseException] = {}
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="mem0-segments"
+        ) as pool:
+            futures = [
+                pool.submit(self._add_segment, segment, scope, parallel=True)
+                for segment in segments
+            ]
+            # Awaited in segment order, but every future runs to
+            # completion regardless: semantic difference from the
+            # sequential stop-on-first-error path is that segments after
+            # a failing one may already have been written to the store
+            # when the error surfaces. The re-raised error is still
+            # deterministic: the lowest-index segment failure.
+            for index, future in enumerate(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    errors[index] = exc
+        if errors:
+            first_error = errors[min(errors)]
+            cause = first_error.__cause__
+            if cause is not None:
+                with self._stats_lock:
+                    self._error = cause
+            raise first_error
+        return self.stats()
+
+    def _add_segment(
+        self,
+        segment: list[dict[str, str]],
+        scope: dict[str, str],
+        *,
+        parallel: bool,
+    ) -> None:
+        cfg = self.config
+        rendered_tokens = token_count("\n".join(turn["content"] for turn in segment))
+        claimed = False
+        try:
+            if parallel:
+                self._claim_add_slot()
+                claimed = True
+                self._reserve_run_slot()
+            else:
+                self._reserve_add_slot()
+            with self._stats_lock:
+                self._stats.rendered_benchmark_tokens += rendered_tokens
+            attempts = 0
+            while True:
+                started = time.perf_counter()
+                try:
+                    self._memory.add(segment, **scope)
+                except Exception as exc:
+                    duration = (time.perf_counter() - started) * 1000.0
+                    self._record_add_failure(duration)
+                    if attempts < cfg.add_max_retries and _is_transient(exc):
+                        attempts += 1
+                        with self._stats_lock:
+                            self._stats.retried_add_calls += 1
+                        self._sleep(_retry_after(exc) or 0.5 * (2 ** (attempts - 1)))
+                        if parallel:
+                            self._reserve_run_slot()
+                        else:
+                            self._reserve_add_slot()
+                        continue
+                    with self._stats_lock:
+                        self._error = exc
+                    raise MemoryBackendError(
+                        f"mem0_oss ingest failed for probe {self.probe_id}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                duration = (time.perf_counter() - started) * 1000.0
+                self._record_add_call(duration, release_claim=claimed)
+                claimed = False
+                break
+        except BaseException:
+            if claimed:
+                self._release_add_claim()
+            raise
+
+    # -- recall -------------------------------------------------------------
+
+    def _reranker_error(self) -> BaseException | None:
+        reranker = getattr(self._memory, "reranker", None) if self._memory else None
+        if reranker is not None and getattr(reranker, "error", None) is not None:
+            return reranker.error
+        if self._reranker is not None and self._reranker.error is not None:
+            return self._reranker.error
+        return None
+
+    def recall(self, query: str) -> MemoryContext:
+        self.prepare()
+        cfg = self.config
+        scope = self._scope()
+        attempts = 0
+        while True:
+            started = time.perf_counter()
+            try:
+                self._stats.search_calls += 1
+                result = self._memory.search(
+                    query,
+                    top_k=self.top_k,
+                    filters=scope,
+                    rerank=cfg.reranker_mode == "vllm_http",
+                )
+            except Exception as exc:
+                duration = (time.perf_counter() - started) * 1000.0
+                self._stats.search_duration_ms_last = duration
+                self._stats.search_duration_ms_max = max(
+                    self._stats.search_duration_ms_max, duration
+                )
+                if attempts < cfg.search_max_retries and _is_transient(exc):
+                    attempts += 1
+                    self._stats.retried_search_calls += 1
+                    self._sleep(_retry_after(exc) or 0.5 * (2 ** (attempts - 1)))
+                    continue
+                self._error = exc
+                raise MemoryBackendError(
+                    f"mem0_oss search failed for probe {self.probe_id}: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            duration = (time.perf_counter() - started) * 1000.0
+            self._stats.search_duration_ms_last = duration
+            self._stats.search_duration_ms_max = max(
+                self._stats.search_duration_ms_max, duration
+            )
+            break
+        # mem0 swallows reranker exceptions; never degrade silently (§3.5).
+        rerank_error = self._reranker_error()
+        if rerank_error is not None:
+            self._error = rerank_error
+            raise MemoryBackendError(
+                f"mem0_oss rerank failed for probe {self.probe_id}: "
+                f"{type(rerank_error).__name__}: {rerank_error}"
+            )
+        rows = result.get("results") if isinstance(result, Mapping) else None
+        chunks: list[str] = []
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                text = row.get("memory") or row.get("text")
+                if isinstance(text, str) and text.strip():
+                    chunks.append(text)
+        text, tokens, truncated, omitted, selected = pack_complete_context(
+            chunks, self.budget_tokens, min_items=0
+        )
+        return MemoryContext(
+            text=text,
+            chunks=[chunks[index] for index in selected],
+            tokens=tokens,
+            item_count=len(selected),
+            omitted_count=omitted,
+            diagnostics={
+                "backend": self.name,
+                "deviation": MEM0_RENDER_DEVIATION,
+                "reranker_mode": cfg.reranker_mode,
+                "scope_deviation": None,
+                "returned_count": len(chunks),
+                "selected_indices": selected,
+                "omitted_count": omitted,
+                "truncated": truncated,
+                "provider_timeout_supported": False,
+                "timeout_s": cfg.timeout_s,
+            },
+        )
+
+    # -- stats / close --------------------------------------------------------
+
+    def stats(self) -> dict[str, Any]:
+        # Snapshot under _stats_lock so a concurrent reader never observes
+        # counters mid-update from segment threads (writes are cheap and
+        # never block on the gate while holding this lock).
+        with self._stats_lock:
+            return self._stats_dict()
+
+    def _stats_dict(self) -> dict[str, Any]:
+        s = self._stats
+        return {
+            "probe_id": self.probe_id,
+            "add_calls": s.add_calls,
+            "extraction_calls": s.extraction_calls,
+            "extraction_prompt_tokens": s.extraction_prompt_tokens,
+            "extraction_completion_tokens": s.extraction_completion_tokens,
+            "extraction_cost_usd": s.extraction_cost_usd,
+            "search_calls": s.search_calls,
+            "retried_search_calls": s.retried_search_calls,
+            "retried_add_calls": s.retried_add_calls,
+            "rendered_benchmark_tokens": s.rendered_benchmark_tokens,
+            "segments": s.segments,
+            "rounds": s.rounds,
+            "messages": s.messages,
+            "add_duration_ms_max": round(s.add_duration_ms_max, 3),
+            "add_duration_ms_last": round(s.add_duration_ms_last, 3),
+            "search_duration_ms_max": round(s.search_duration_ms_max, 3),
+            "search_duration_ms_last": round(s.search_duration_ms_last, 3),
+            "cap_exceeded": s.cap_exceeded,
+            "error": (
+                f"{type(self._error).__name__}: {self._error}"
+                if self._error is not None
+                else None
+            ),
+            "provider_timeout_supported": False,
+            "timeout_s": self.config.timeout_s,
+            "reranker_mode": self.config.reranker_mode,
+        }
+
+    def close(self) -> None:
+        if self._memory is not None:
+            close = getattr(self._memory, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            self._memory = None
+        keep = self.keep_store == "always" or (
+            self.keep_store == "on_error" and self._error is not None
+        )
+        store = self._store_dir
+        if not keep and store.exists():
+            try:
+                self._assert_inside_workdir(store)
+                shutil.rmtree(store)
+            except (SessionActionError, OSError):
+                pass
+
+
+def mem0ai_installed_version() -> str:
+    try:
+        return importlib.metadata.version("mem0ai")
+    except importlib.metadata.PackageNotFoundError:
+        return ""

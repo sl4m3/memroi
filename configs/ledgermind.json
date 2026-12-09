@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "hook_binary": "/home/stanislav/Проекты/ledgermind/ledgermind/integrations/.venv/bin/ledgermind-integrations",
+  "local_python": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/lab/.venv/bin/python",
+  "core_binary": null,
+  "generation": {
+    "profile": "memory_write_v5",
+    "model": null,
+    "base_url": null,
+    "route": null,
+    "reasoning_effort": "minimal",
+    "max_output_tokens": 16384,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null
+  },
+  "embedding": {
+    "endpoint": "http://127.0.0.1:8766/v1",
+    "model": "nemotron-3-embed-1b-bf16",
+    "dimensions": 2048,
+    "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
+    "api_key_token_file": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/deploy/secrets/inference.token",
+    "batch_size": 32,
+    "max_concurrency": 16,
+    "max_wait_seconds": 0.05,
+    "timeout_seconds": 120,
+    "max_retries": 0
+  },
+  "reranker": {
+    "endpoint": "http://127.0.0.1:8768/rerank",
+    "model": "Qwen/Qwen3-Reranker-0.6B",
+    "api_key_env": null,
+    "api_key_token_file": null,
+    "timeout_seconds": 30,
+    "soft_budget": 4096,
+    "selection_policy": "adaptive_k"
+  },
+  "resolution_decision": "jev",
+  "resolution_decision_api_key_env": "OPENROUTER_API_KEY",
+  "resolution_decision_api_key_token_file": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/deploy/secrets/openrouter.token",
+  "generation_concurrency": 50,
+  "semantic_language": "en",
+  "limits": {
+    "max_rounds_per_probe": 240,
+    "max_rounds_per_run": 4000,
+    "terminal_timeout_s": 900,
+    "probe_deadline_s": 1800,
+    "poll_interval_s": 1.0,
+    "hook_timeout_s": 60,
+    "startup_timeout_s": 600,
+    "drain_timeout_s": 300
+  }
+}

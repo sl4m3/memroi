@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "llm": {
+    "provider": "openai",
+    "model": "muse-ember-1.1",
+    "base_url": null,
+    "temperature": 0.0,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null
+  },
+  "embedder": {
+    "provider": "openai",
+    "base_url": "http://127.0.0.1:8766/v1",
+    "model": "nemotron-3-embed-1b-bf16",
+    "dimensions": 2048,
+    "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
+    "api_key_token_file": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/deploy/secrets/inference.token"
+  },
+  "reranker": {
+    "mode": "vllm_http",
+    "base_url": "http://127.0.0.1:8768",
+    "model": "Qwen/Qwen3-Reranker-0.6B"
+  },
+  "vector_store": {
+    "provider": "qdrant",
+    "collection_name": "memroi_mem0_oss",
+    "path": null
+  },
+  "history_db_path": null,
+  "ingest": {
+    "rounds_per_add": 1,
+    "max_messages_per_add": null,
+    "max_rendered_benchmark_tokens_per_add": 3500
+  },
+  "limits": {
+    "max_add_calls_per_probe": 240,
+    "max_add_calls_per_run": 2000,
+    "timeout_s": 300,
+    "add_max_retries": 0,
+    "search_max_retries": 2
+  }
+}

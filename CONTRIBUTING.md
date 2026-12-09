@@ -29,7 +29,7 @@ three built-ins in that module (`no_memory`, `raw_history`,
 ## Checklist for a pull request
 
 - [ ] Same corpus/rubric digests as the published files
-      (`python tools/redact_corpus.py --check` passes).
+      (pinned in `tests/test_session_action_runner.py`).
 - [ ] New behaviour has a deterministic offline test:
       `pytest tests/ -q` green.
 - [ ] `python -m compileall -q harness tools examples/mini-15-rounds`.

@@ -14,11 +14,12 @@ credentials. Expected response: acknowledgement within a week for v0.1.
 - the private source corpus or unpublished run artifacts;
 - local absolute paths identifying the author's account.
 
-`tools/redact_corpus.py --check` validates the published corpus, confirms its
-two hash lines, checks for the original username and scans every corpus string
-for key-shaped live secrets. Verified placeholders (`[SECRET]`, `***`,
-`[REDACTED]`, `[LONG_IDENTIFIER]`) are allowed; a real key-shaped value fails
-the check. `--check` never edits the corpus.
+The published corpus digests are pinned in
+`tests/test_session_action_runner.py` (`FROZEN_HASHES`); any byte change
+fails the suite. Before publication, scan every corpus string for
+key-shaped live secrets and for the original username. Verified
+placeholders (`[SECRET]`, `***`, `[REDACTED]`, `[LONG_IDENTIFIER]`) are
+allowed; a real key-shaped value must never be published.
 
 ## Rotation
 

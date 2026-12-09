@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +21,6 @@ from harness import session_action_baselines as sab  # noqa: E402
 from harness.hooks import HookDispatcher, load_hook_registry  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetExceeded,
-    BudgetGuard,
     ProviderContextLengthError,
     ProviderError,
 )
@@ -58,7 +56,6 @@ LEGACY_GOLDEN = {
 
 def mini_parts(probe_id: str = "P1") -> dict:
     corpus = sab.load_json(MINI / "corpus.json")
-    sessions = sab.load_json(MINI / "sessions.json")
     rubric = sab.load_json(MINI / "rubric.json")
     entry = next(
         item
@@ -821,7 +818,7 @@ def test_offline_mini_audit_integration(tmp_path: Path) -> None:
     passed = {a["arm"]: a["probes_passed"] for a in legacy_summary["arms"]}
 
     total_records = 0
-    for arm in runner.VALID_ARMS:
+    for arm in runner.LEGACY_ARMS:
         bundle = _read_bundle(tmp_path / "out", config["name"], arm)
         assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
         manifest = bundle["manifest"]
@@ -863,7 +860,7 @@ def test_offline_mini_guard_replay_all_arms(tmp_path: Path) -> None:
     tasks = {}
     jobs, _, _ = runner.build_jobs(config)
     tasks = {job["probe_id"]: job["task"] for job in jobs}
-    for arm in runner.VALID_ARMS:
+    for arm in runner.LEGACY_ARMS:
         bundle = _read_bundle(tmp_path / "out", config["name"], arm)
         assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
         for row in bundle["probes"]:

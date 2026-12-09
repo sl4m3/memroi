@@ -9,9 +9,13 @@ can be made. Live mode requires every explicit gate described in the config.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import sys
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -45,18 +49,44 @@ from harness.session_action_baselines import (  # noqa: E402
     probe_messages,
     retrieval_query,
     run_action_probe,
-    session_scenario,
     verify_action_bundle,
     write_bundle,
 )
 from harness.hooks import HookDispatcher, load_hook_registry  # noqa: E402
+
+# The adapter module is import-light (mem0ai itself is imported lazily only
+# inside its production factory), so offline runs without the mem0 extra
+# still load this runner fine.
+from harness.mem0_oss_backend import (  # noqa: E402
+    MEM0_RENDER_DEVIATION,
+    Mem0OssBackend,
+    MemoryBackendError,
+    mem0ai_installed_version,
+    split_rounds,
+    validate_mem0_config,
+)
+from harness.ledgermind_backend import (  # noqa: E402
+    LEDGERMIND_INGEST_FORMAT,
+    LEDGERMIND_RENDER_DEVIATION,
+    LedgerMindBackend,
+    validate_ledgermind_config,
+)
+from harness.ledgermind_server import LedgerMindLocalServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
+    GenerationGate,
     ProviderError,
     create_chat_provider,
+    make_generation_gate,
+    make_provider_quota_limiter,
+)
+from harness.session_action_judge import (  # noqa: E402
+    judge_config_from_config,
+    make_live_semantic_judge,
 )
 
-VALID_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
+VALID_ARMS = ("no_memory", "raw_history", "sqlite_fts5", "mem0_oss", "ledgermind")
+LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
 
 def canonicalize_token_file_key(config: dict[str, Any]) -> dict[str, Any]:
@@ -71,13 +101,15 @@ def canonicalize_token_file_key(config: dict[str, Any]) -> dict[str, Any]:
 DEFAULTS: dict[str, Any] = {
     "schema_version": 1,
     "name": "session-baselines",
-    "arms": list(VALID_ARMS),
+    "arms": list(LEGACY_ARMS),
     "model": None,
     "language": DEFAULT_LANGUAGE,
     "top_k": DEFAULT_TOP_K,
     "context_budget_tokens": DEFAULT_CONTEXT_BUDGET_TOKENS,
     "memory_injection_budget_tokens": MEMORY_INJECTION_TOKEN_BUDGET,
     "max_actions": DEFAULT_MAX_ACTIONS,
+    "workers": 1,
+    "generation_concurrency": None,
     "max_output_tokens": 4096,
     "reasoning_effort": None,
     "agent_reasoning_effort": None,
@@ -104,6 +136,23 @@ DEFAULTS: dict[str, Any] = {
     "hooks_file": None,
     "hooks_file_sha256": "",
     "hooks": [],
+    "judge_enabled": False,
+    "judge_model": None,
+    "judge_reasoning_effort": "minimal",
+    "judge_temperature": 0.0,
+    "judge_max_output_tokens": 1024,
+    "mem0_file": None,
+    "mem0_file_sha256": "",
+    "mem0_config_digest": "",
+    "mem0ai_version": "",
+    "mem0": {},
+    "ledgermind_file": None,
+    "ledgermind_file_sha256": "",
+    "ledgermind_config_digest": "",
+    "ledgermind_hook_sha256": "",
+    "ledgermind_core_sha256": "",
+    "ledgermind": {},
+    "_ledgermind_config": None,
 }
 
 
@@ -167,6 +216,150 @@ def load_config(path: str | Path) -> dict[str, Any]:
         config["hooks_file_sha256"] = registry.hooks_file_sha256
         config["hooks"] = registry.manifest_hooks()
         config["_hooks_registry"] = registry
+    # The mem0 memory template is part of the measured run configuration,
+    # not provider constants: mem0_file is read only from the scenario
+    # overlay (same pattern as hooks_file). Secrets are resolved later, in
+    # memory only, by the adapter's production factory.
+    config["mem0_file"] = overlay.get("mem0_file")
+    config["mem0_file_sha256"] = ""
+    config["mem0_config_digest"] = ""
+    config["mem0ai_version"] = ""
+    config["mem0"] = {}
+    config.pop("_mem0_config", None)
+    if config["mem0_file"] is not None:
+        mem0_ref = config["mem0_file"]
+        if not isinstance(mem0_ref, str) or not mem0_ref.strip():
+            raise SessionActionError("mem0_file must be a non-empty string")
+        mem0_path = _resolve_sidecar_file(mem0_ref, path, "mem0_file")
+        resolved_mem0 = validate_mem0_config(
+            load_json(mem0_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+        )
+        config["mem0_file"] = mem0_ref
+        config["_mem0_config"] = resolved_mem0
+        config["mem0_file_sha256"] = digest_file(mem0_path)
+        config["mem0_config_digest"] = digest_json(resolved_mem0.redacted_dict())
+        config["mem0ai_version"] = mem0ai_installed_version()
+        config["mem0"] = {
+            "reranker_mode": resolved_mem0.reranker_mode,
+            "render_deviation": MEM0_RENDER_DEVIATION,
+            "ingest": {
+                "rounds_per_add": resolved_mem0.rounds_per_add,
+                "max_messages_per_add": resolved_mem0.max_messages_per_add,
+                "max_rendered_benchmark_tokens_per_add": (
+                    resolved_mem0.max_rendered_benchmark_tokens_per_add
+                ),
+            },
+            "scope_deviation": None,
+            "timeout_s": resolved_mem0.timeout_s,
+        }
+    # The LedgerMind template is measured run configuration, read only from
+    # the scenario overlay (same pattern as mem0_file). Secret values are
+    # never stored here — only env names/token-file references.
+    config["ledgermind_file"] = overlay.get("ledgermind_file")
+    config["ledgermind_file_sha256"] = ""
+    config["ledgermind_config_digest"] = ""
+    config["ledgermind_hook_sha256"] = ""
+    config["ledgermind_core_sha256"] = ""
+    config["ledgermind"] = {}
+    config.pop("_ledgermind_config", None)
+    if config["ledgermind_file"] is not None:
+        ledgermind_ref = config["ledgermind_file"]
+        if not isinstance(ledgermind_ref, str) or not ledgermind_ref.strip():
+            raise SessionActionError("ledgermind_file must be a non-empty string")
+        ledgermind_path = _resolve_sidecar_file(ledgermind_ref, path, "ledgermind_file")
+        resolved_ledgermind = validate_ledgermind_config(
+            load_json(ledgermind_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+            run_model=str(config.get("model") or "") or None,
+            run_route=(
+                str(config["route"]) if isinstance(config.get("route"), str) else None
+            ),
+            run_reasoning_effort=(
+                str(config.get("agent_reasoning_effort"))
+                if config.get("agent_reasoning_effort") is not None
+                else (
+                    str(config["reasoning_effort"])
+                    if config.get("reasoning_effort") is not None
+                    else None
+                )
+            ),
+            run_language=str(config.get("language") or "") or None,
+        )
+        config["ledgermind_file"] = ledgermind_ref
+        config["_ledgermind_config"] = resolved_ledgermind
+        config["ledgermind_file_sha256"] = digest_file(ledgermind_path)
+        config["ledgermind_config_digest"] = digest_json(
+            resolved_ledgermind.redacted_dict()
+        )
+        hook_path = resolved_ledgermind.resolved_hook_binary_path()
+        hook_sha = ""
+        try:
+            if hook_path.is_file():
+                hook_sha = digest_file(hook_path)
+        except OSError:
+            hook_sha = ""
+        config["ledgermind_hook_sha256"] = hook_sha
+        config["ledgermind"] = {
+            "render_deviation": LEDGERMIND_RENDER_DEVIATION,
+            "ingest_format": LEDGERMIND_INGEST_FORMAT,
+            "hook_binary_sha256": hook_sha,
+            "core_binary_sha256": "",
+            "core_source": "",
+            "profile": resolved_ledgermind.generation_profile,
+            "context_limit": int(config.get("top_k") or 8),
+            "generation_concurrency": resolved_ledgermind.generation_concurrency,
+            "secret_refs": {
+                "generation": "generation-api",
+                "embedding": "embedding-api",
+                "reranker": "reranker-api"
+                if resolved_ledgermind.reranker_endpoint
+                else None,
+                "resolution_decision": "resolution-decision-api"
+                if resolved_ledgermind.resolution_decision == "jev"
+                else None,
+            },
+            "extraction_accounting": (
+                "extraction runs inside LedgerMind Core beyond the memroi "
+                "GenerationGate; rounds counted via BudgetGuard reserve, "
+                "tokens/cost from provider telemetry when available, else "
+                "rounds_counted_tokens_unmetered; Core-side "
+                "generation_concurrency throttles extraction (RPM risk "
+                "noted in metrics)"
+            ),
+        }
+    # Semantic-judge settings are measured run configuration, read only
+    # from the scenario overlay (same pattern as hooks_file/mem0_file):
+    # judge_* keys in the provider file are deliberately ignored, so
+    # provider_file_sha256 — and therefore LEGACY_GOLDEN — never moves.
+    judge_enabled = overlay.get("judge_enabled", False)
+    if not isinstance(judge_enabled, bool):
+        raise SessionActionError("judge_enabled must be a boolean")
+    config["judge_enabled"] = judge_enabled
+    judge_model = overlay.get("judge_model")
+    if judge_model is not None and (
+        not isinstance(judge_model, str) or not judge_model.strip()
+    ):
+        raise SessionActionError("judge_model must be a non-empty string or null")
+    config["judge_model"] = judge_model.strip() if judge_model is not None else None
+    judge_effort = overlay.get("judge_reasoning_effort", "minimal")
+    if not isinstance(judge_effort, str) or not judge_effort.strip():
+        raise SessionActionError("judge_reasoning_effort must be a non-empty string")
+    config["judge_reasoning_effort"] = judge_effort.strip()
+    judge_temperature = overlay.get("judge_temperature", 0.0)
+    if isinstance(judge_temperature, bool) or not isinstance(
+        judge_temperature, (int, float)
+    ):
+        raise SessionActionError("judge_temperature must be a number")
+    config["judge_temperature"] = float(judge_temperature)
+    judge_max_output = overlay.get("judge_max_output_tokens", 1024)
+    if isinstance(judge_max_output, bool) or not isinstance(
+        judge_max_output, (int, float)
+    ):
+        raise SessionActionError("judge_max_output_tokens must be a positive integer")
+    if int(judge_max_output) != judge_max_output or int(judge_max_output) <= 0:
+        raise SessionActionError("judge_max_output_tokens must be a positive integer")
+    config["judge_max_output_tokens"] = int(judge_max_output)
     # Memory backends in this contour are local and make no model calls:
     # reasoning effort belongs to the agent alone. Accept the explicit
     # agent_* name from provider/scenario configs.
@@ -201,6 +394,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
         config["scenarios"] = [item.strip() for item in raw_scenarios]
     config["language"] = str(config["language"])
     config["max_actions"] = int(config["max_actions"])
+    config["workers"] = _workers_of(config)
+    config["generation_concurrency"] = _generation_concurrency_of(config)
     config["max_output_tokens"] = int(config["max_output_tokens"])
     config["top_k"] = int(config["top_k"])
     config["context_budget_tokens"] = int(config["context_budget_tokens"])
@@ -249,17 +444,100 @@ def ensure_api_key(config: Mapping[str, Any]) -> None:
     os.environ[env_name] = token
 
 
+def _workers_of(config: Mapping[str, Any]) -> int:
+    value = config.get("workers", 1)
+    if value is None:
+        return 1
+    return int(value)
+
+
+def _generation_concurrency_of(config: Mapping[str, Any]) -> int | None:
+    value = config.get("generation_concurrency")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SessionActionError("generation_concurrency must be a positive integer")
+    return int(value)
+
+
 def validate_config(config: Mapping[str, Any]) -> None:
     unknown = [arm for arm in config["arms"] if arm not in VALID_ARMS]
     if unknown:
         raise SessionActionError(f"unknown arms: {unknown}")
+    if "mem0_oss" in config["arms"]:
+        if not config.get("_mem0_config"):
+            raise SessionActionError(
+                "mem0_oss arm requires mem0_file with a resolvable mem0 config"
+            )
+        if config["mode"] == "offline" and not config.get("_mem0_memory_factory"):
+            raise SessionActionError(
+                "mem0_oss arm requires live mode (extraction and local "
+                "embedding services); offline is allowed only with a test "
+                "_mem0_memory_factory"
+            )
+    if "ledgermind" in config["arms"]:
+        if not config.get("_ledgermind_config"):
+            raise SessionActionError(
+                "ledgermind arm requires ledgermind_file with a resolvable "
+                "ledgermind config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_ledgermind_server_factory")
+            or config.get("_ledgermind_backend_factory")
+            or config.get("_ledgermind_hook_factory")
+        ):
+            raise SessionActionError(
+                "ledgermind arm requires live mode (LedgerMind Local/Core, "
+                "hook binary and inference services); offline is allowed "
+                "only with a test _ledgermind_server_factory or "
+                "_ledgermind_backend_factory/_ledgermind_hook_factory seam"
+            )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
+    if _workers_of(config) < 1:
+        raise SessionActionError("workers must be >= 1")
+    if (
+        _generation_concurrency_of(config) is not None
+        and _generation_concurrency_of(config) < 1
+    ):
+        raise SessionActionError("generation_concurrency must be >= 1")
     if (
         config["context_budget_tokens"] <= 0
         or config["memory_injection_budget_tokens"] <= 0
     ):
         raise SessionActionError("token budgets must be positive")
+    if config.get("judge_enabled"):
+        judge_effort = config.get("judge_reasoning_effort", "minimal")
+        if not isinstance(judge_effort, str) or not judge_effort.strip():
+            raise SessionActionError(
+                "judge_reasoning_effort must be a non-empty string"
+            )
+        judge_temperature = config.get("judge_temperature", 0.0)
+        if isinstance(judge_temperature, bool) or not isinstance(
+            judge_temperature, (int, float)
+        ):
+            raise SessionActionError("judge_temperature must be a number")
+        if float(judge_temperature) < 0:
+            raise SessionActionError("judge_temperature must not be negative")
+        judge_max_output = config.get("judge_max_output_tokens", 1024)
+        if (
+            isinstance(judge_max_output, bool)
+            or not isinstance(judge_max_output, int)
+            or judge_max_output <= 0
+        ):
+            raise SessionActionError(
+                "judge_max_output_tokens must be a positive integer"
+            )
+        judge_model = config.get("judge_model")
+        if judge_model is not None and (
+            not isinstance(judge_model, str) or not judge_model.strip()
+        ):
+            raise SessionActionError("judge_model must be a non-empty string or null")
+        if config["mode"] == "offline" and not config.get("_judge_client_factory"):
+            raise SessionActionError(
+                "judge_enabled in offline mode requires a test "
+                "_judge_client_factory (the live judge never runs offline)"
+            )
     if config["mode"] == "offline":
         if config["provider"] != "recording_mock":
             raise SessionActionError("offline mode supports only recording_mock")
@@ -280,6 +558,10 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise SessionActionError("live mode requires api_key_env")
     if not config.get("reasoning_effort"):
         raise SessionActionError("live mode requires an explicit reasoning_effort")
+    if config.get("judge_enabled") and not (
+        config.get("judge_model") or config.get("model")
+    ):
+        raise SessionActionError("judge requires a model (judge_model or model)")
 
 
 def scenario_events(corpus: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -369,6 +651,12 @@ def build_jobs(
                 "is_derived": is_derived,
                 "task": task,
                 "rubric": assertion_rubric,
+                # Probe-level forbidden values (corpus side, evaluation
+                # only): the semantic judge guard reads them; the agent
+                # wire never sees them.
+                "forbidden": probe.get("forbidden")
+                if isinstance(probe.get("forbidden"), Mapping)
+                else {},
                 # Raw history is the session prefix verbatim (including
                 # tool_calls), exactly as a real agent would have seen it.
                 "events": messages,
@@ -440,10 +728,305 @@ def _provider_error_trace(
     return trace
 
 
+def _memory_error_trace(
+    job: Mapping[str, Any], arm: str, exc: MemoryBackendError
+) -> dict[str, Any]:
+    """A mem0 ingest/search failure is one probe's result, not a crash."""
+
+    trace = _empty_overflow_trace(job, arm, exc)
+    trace["status"] = "memory_error"
+    trace["execution_status"] = "memory_error"
+    trace["termination_reason"] = "memory_error"
+    trace["context_overflow_count"] = 0
+    return trace
+
+
+def mem0_work_root(config: Mapping[str, Any], arm: str) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "mem0_oss_work"
+
+
+def _make_mem0_backend(
+    config: Mapping[str, Any],
+    job: Mapping[str, Any],
+    *,
+    run_counter: dict[str, int],
+    run_token: str,
+    run_lock: threading.Lock | None = None,
+    generation_gate: GenerationGate | None = None,
+) -> Mem0OssBackend:
+    return Mem0OssBackend.from_config(
+        config["_mem0_config"],
+        probe_id=str(job["probe_id"]),
+        workdir=mem0_work_root(config, "mem0_oss"),
+        budget_tokens=config["memory_injection_budget_tokens"],
+        top_k=config["top_k"],
+        memory_factory=config.get("_mem0_memory_factory"),
+        run_token=run_token,
+        run_counter=run_counter,
+        run_lock=run_lock,
+        generation_gate=generation_gate,
+    )
+
+
+def ledgermind_work_root(config: Mapping[str, Any], arm: str) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "ledgermind_work"
+
+
+def _ledgermind_space_ids(jobs: list[dict[str, Any]]) -> list[str]:
+    return list(dict.fromkeys(f"memroi-{job['probe_id']}" for job in jobs))
+
+
+def _make_ledgermind_server(
+    config: Mapping[str, Any],
+    jobs: list[dict[str, Any]],
+    *,
+    run_token: str,
+) -> Any:
+    factory = config.get("_ledgermind_server_factory")
+    space_ids = _ledgermind_space_ids(jobs)
+    if factory is not None:
+        try:
+            parameters = [
+                p
+                for p in inspect.signature(factory).parameters.values()
+                if p.kind
+                in (
+                    p.POSITIONAL_ONLY,
+                    p.POSITIONAL_OR_KEYWORD,
+                    p.KEYWORD_ONLY,
+                    p.VAR_POSITIONAL,
+                    p.VAR_KEYWORD,
+                )
+            ]
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        kwargs: dict[str, Any] = {}
+        if has_var_kw or "space_ids" in names:
+            kwargs["space_ids"] = space_ids
+        if has_var_kw or "workdir" in names:
+            kwargs["workdir"] = ledgermind_work_root(config, "ledgermind")
+        if has_var_kw or "run_token" in names:
+            kwargs["run_token"] = run_token
+        if has_var_kw or "resolved_config" in names or len(parameters) >= 1:
+            return factory(config["_ledgermind_config"], **kwargs)
+        return factory(**kwargs)
+    return LedgerMindLocalServer(
+        config["_ledgermind_config"],
+        space_ids=space_ids,
+        workdir=ledgermind_work_root(config, "ledgermind"),
+        run_token=run_token,
+    )
+
+
+def _make_ledgermind_backend(
+    config: Mapping[str, Any],
+    job: Mapping[str, Any],
+    *,
+    server: Any,
+    run_counter: dict[str, int],
+    run_lock: threading.Lock,
+    run_token: str,
+    guard: BudgetGuard,
+) -> Any:
+    factory = config.get("_ledgermind_backend_factory") or config.get(
+        "_ledgermind_hook_factory"
+    )
+    kwargs: dict[str, Any] = {
+        "probe_id": str(job["probe_id"]),
+        "workdir": ledgermind_work_root(config, "ledgermind"),
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "server": server,
+        "run_token": run_token,
+        "run_counter": run_counter,
+        "run_lock": run_lock,
+        "guard": guard,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(config["_ledgermind_config"], **kwargs)
+        return factory(**kwargs)
+    return LedgerMindBackend(
+        config["_ledgermind_config"],
+        **kwargs,
+    )
+
+
+def _update_ledgermind_manifest_core(config: Any, server: Any) -> None:
+    block = config.get("ledgermind") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    core_sha = getattr(server, "core_sha256", "") or ""
+    core_source = getattr(server, "core_source", "") or ""
+    if core_sha:
+        block["core_binary_sha256"] = core_sha
+        config["ledgermind_core_sha256"] = core_sha
+    if core_source:
+        block["core_source"] = core_source
+
+
+def _aggregate_ledgermind_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_ledgermind_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    telemetry_complete = all(
+        bool(row.get("telemetry_complete")) for row in arm_memory_stats
+    )
+    return {
+        "rounds_submitted": total("rounds_submitted"),
+        "rounds_terminal": total("rounds_terminal"),
+        "rounds_missing": total("rounds_missing"),
+        "rounds_hook_failed": total("rounds_hook_failed"),
+        "skipped_no_user": total("skipped_no_user"),
+        "skipped_orphan_tool_results": total("skipped_orphan_tool_results"),
+        "rounds_fabricated_final": total("rounds_fabricated_final"),
+        "rounds_delivered": total("rounds_delivered"),
+        "drain_delivered_explicit": total("drain_delivered_explicit"),
+        "drain_failed": total("drain_failed"),
+        "live_rounds_submitted": total("live_rounds_submitted"),
+        "live_skipped_budget": total("live_skipped_budget"),
+        "hook_calls": total("hook_calls"),
+        "hook_failures": total("hook_failures"),
+        "recall_calls": total("recall_calls"),
+        "search_calls": total("search_calls"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "max_rounds_per_run": resolved.limits.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row["probe_id"]) for row in arm_memory_stats if row.get("cap_exceeded")
+        ],
+        "telemetry_complete": telemetry_complete,
+        # Never claim metered for this arm (review MEDIUM-2): the shared
+        # telemetry cursor makes extraction totals/cost exact-once across
+        # parallel probes, but live-phase extraction events are written
+        # after the last per-probe read, so whole-run completeness cannot
+        # be proven from probe stats alone.
+        "status": "rounds_counted_tokens_unmetered",
+    }
+
+
+def _aggregate_memory_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+    *,
+    generation_gate: GenerationGate | None = None,
+    arm: str | None = None,
+) -> dict[str, Any] | None:
+    if not arm_memory_stats:
+        return None
+    if arm == "ledgermind" or (
+        arm is None
+        and "ledgermind" in (config.get("arms") or ())
+        and config.get("_ledgermind_config") is not None
+        and any("rounds_submitted" in row for row in arm_memory_stats)
+    ):
+        return _aggregate_ledgermind_stats(config, arm_memory_stats)
+    resolved_mem0 = config["_mem0_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    aggregated: dict[str, Any] = {
+        "add_calls": total("add_calls"),
+        "search_calls": total("search_calls"),
+        "retried_search_calls": total("retried_search_calls"),
+        "retried_add_calls": total("retried_add_calls"),
+        "rendered_benchmark_tokens": total("rendered_benchmark_tokens"),
+        "caps": {
+            "max_add_calls_per_probe": resolved_mem0.max_add_calls_per_probe,
+            "max_add_calls_per_run": resolved_mem0.max_add_calls_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row["probe_id"]) for row in arm_memory_stats if row.get("cap_exceeded")
+        ],
+        "status": "calls_counted_tokens_unmetered",
+    }
+    if generation_gate is not None or config.get("generation_concurrency") is not None:
+        aggregated["extraction_calls"] = total("extraction_calls")
+        aggregated["extraction_prompt_tokens"] = total("extraction_prompt_tokens")
+        aggregated["extraction_completion_tokens"] = total(
+            "extraction_completion_tokens"
+        )
+        aggregated["extraction_cost_usd"] = total_cost("extraction_cost_usd")
+        aggregated["status"] = "metered_generation_gate"
+    return aggregated
+
+
 def _attach_hook_events(trace: dict[str, Any], dispatcher: Any) -> dict[str, Any]:
     if dispatcher is not None and getattr(dispatcher, "records", None):
         trace["hook_events"] = list(dispatcher.records)
     return trace
+
+
+def _call_judge_factory(
+    factory: Any, config: Mapping[str, Any], guard: Any, generation_gate: Any
+) -> Any:
+    """Test seam mirroring ``_mem0_memory_factory`` arity flexibility."""
+
+    try:
+        parameters = [
+            p
+            for p in inspect.signature(factory).parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+        ]
+    except (TypeError, ValueError):
+        parameters = []
+    if any(p.kind == p.VAR_POSITIONAL for p in parameters) or len(parameters) >= 3:
+        return factory(config, guard, generation_gate)
+    if len(parameters) == 2:
+        return factory(config, guard)
+    if len(parameters) == 1:
+        return factory(config)
+    return factory()
+
+
+def _make_judge_client(
+    config: Mapping[str, Any],
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+) -> Any | None:
+    """One judge client per arm sharing the arm guard/gate (plan §4.5)."""
+
+    if not config.get("judge_enabled"):
+        return None
+    factory = config.get("_judge_client_factory")
+    if factory is not None:
+        return _call_judge_factory(factory, config, guard, generation_gate)
+    if config.get("mode") == "offline":
+        raise SessionActionError(
+            "judge_enabled in offline mode requires a test "
+            "_judge_client_factory (the live judge never runs offline)"
+        )
+    return make_live_semantic_judge(config, guard, generation_gate)
 
 
 def run_arm(
@@ -453,16 +1036,82 @@ def run_arm(
     hashes: Mapping[str, str],
     derived: bool,
     guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
 ) -> dict[str, Any]:
-    provider = create_chat_provider(
-        dict(config),
-        guard=guard,
-        mock_reject_probe_ids=set(config["mock_reject_probe_ids"]),
-    )
+    if _workers_of(config) > 1:
+        return _run_arm_parallel(
+            config, arm, jobs, hashes, derived, guard, generation_gate=generation_gate
+        )
+    if generation_gate is not None:
+        provider = create_chat_provider(
+            dict(config),
+            guard=guard,
+            mock_reject_probe_ids=set(config["mock_reject_probe_ids"]),
+            quota_limiter=generation_gate.limiter,
+            generation_semaphore=generation_gate.semaphore,
+        )
+    else:
+        provider = create_chat_provider(
+            dict(config),
+            guard=guard,
+            mock_reject_probe_ids=set(config["mock_reject_probe_ids"]),
+        )
+    judge_client = _make_judge_client(config, guard, generation_gate)
     traces: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     hooks_registry = config.get("_hooks_registry")
+    # mem0_oss per-arm run state: one run token and one add-call counter for
+    # the whole arm. The first probe's backend is constructed (and prepared)
+    # before the loop so config/package failures abort the run with a clear
+    # error instead of one memory_error trace per probe (plan §5.2).
+    mem0_run_counter: dict[str, int] = {"add_calls": 0}
+    mem0_run_token = uuid.uuid4().hex[:8] if arm == "mem0_oss" else ""
+    arm_memory_stats: list[dict[str, Any]] = []
+    prepared_backend: Mem0OssBackend | None = None
+    if arm == "mem0_oss" and jobs:
+        prepared_backend = _make_mem0_backend(
+            config,
+            jobs[0],
+            run_counter=mem0_run_counter,
+            run_token=mem0_run_token,
+            generation_gate=generation_gate,
+        )
+        prepared_backend.prepare()
+    # ledgermind per-arm state: one Local+Core server for the whole arm and
+    # one shared round counter. Server start + first backend prepare happen
+    # inside the try below (before the probe loop) so failures abort the
+    # run with cleanup instead of one memory_error trace per probe.
+    ledgermind_run_counter: dict[str, int] = {"rounds": 0}
+    ledgermind_run_lock = threading.Lock()
+    ledgermind_run_token = uuid.uuid4().hex[:8] if arm == "ledgermind" else ""
+    ledgermind_server: Any = None
+    ledgermind_prepared: Any = None
+    ledgermind_active: Any = None
+
+    def _close_ledgermind_active() -> None:
+        nonlocal ledgermind_active
+        if ledgermind_active is not None:
+            arm_memory_stats.append(ledgermind_active.stats())
+            ledgermind_active.close()
+            ledgermind_active = None
+
     try:
+        if arm == "ledgermind" and jobs:
+            ledgermind_server = _make_ledgermind_server(
+                config, jobs, run_token=ledgermind_run_token
+            )
+            ledgermind_server.start()
+            _update_ledgermind_manifest_core(config, ledgermind_server)
+            ledgermind_prepared = _make_ledgermind_backend(
+                config,
+                jobs[0],
+                server=ledgermind_server,
+                run_counter=ledgermind_run_counter,
+                run_lock=ledgermind_run_lock,
+                run_token=ledgermind_run_token,
+                guard=guard,
+            )
+            ledgermind_prepared.prepare()
         for job in jobs:
             query = retrieval_query(job["task"])
             dispatcher = None
@@ -482,6 +1131,47 @@ def run_arm(
                         job["events"],
                         context_budget_tokens=config["context_budget_tokens"],
                     ).recall(query)
+                elif arm == "mem0_oss":
+                    if prepared_backend is not None:
+                        backend = prepared_backend
+                        prepared_backend = None
+                    else:
+                        backend = _make_mem0_backend(
+                            config,
+                            job,
+                            run_counter=mem0_run_counter,
+                            run_token=mem0_run_token,
+                            generation_gate=generation_gate,
+                        )
+                    try:
+                        backend.ingest(job["messages"])
+                        memory = backend.recall(query)
+                    finally:
+                        arm_memory_stats.append(backend.stats())
+                        backend.close()
+                elif arm == "ledgermind":
+                    if ledgermind_prepared is not None:
+                        backend = ledgermind_prepared
+                        ledgermind_prepared = None
+                    else:
+                        backend = _make_ledgermind_backend(
+                            config,
+                            job,
+                            server=ledgermind_server,
+                            run_counter=ledgermind_run_counter,
+                            run_lock=ledgermind_run_lock,
+                            run_token=ledgermind_run_token,
+                            guard=guard,
+                        )
+                    ledgermind_active = backend
+                    try:
+                        backend.ingest(job["messages"])
+                        memory = backend.recall(query)
+                    except MemoryBackendError:
+                        arm_memory_stats.append(backend.stats())
+                        backend.close()
+                        ledgermind_active = None
+                        raise
                 else:
                     backend = FTS5Backend(
                         job["messages"],
@@ -492,7 +1182,13 @@ def run_arm(
                         memory = backend.recall(query)
                     finally:
                         backend.close()
+            except MemoryBackendError as exc:
+                traces.append(
+                    _attach_hook_events(_memory_error_trace(job, arm, exc), dispatcher)
+                )
+                continue
             except ContextOverflow as exc:
+                _close_ledgermind_active()
                 traces.append(
                     _attach_hook_events(
                         _empty_overflow_trace(job, arm, exc), dispatcher
@@ -524,8 +1220,19 @@ def run_arm(
                     language=config["language"],
                     max_actions=config["max_actions"],
                     hooks=dispatcher,
+                    judge_client=judge_client,
+                    forbidden_by_field=job.get("forbidden"),
+                    judge_config=judge_config_from_config(config)
+                    if judge_client is not None
+                    else None,
+                    live_capture=(
+                        ledgermind_active.live_capture()
+                        if ledgermind_active is not None
+                        else None
+                    ),
                 )
             except ProviderError as exc:
+                _close_ledgermind_active()
                 traces.append(
                     _attach_hook_events(
                         _provider_error_trace(job, arm, exc), dispatcher
@@ -535,12 +1242,346 @@ def run_arm(
                 continue
             traces.append(result["trace"])
             calls.extend(result["calls"])
+            _close_ledgermind_active()
             if result["trace"]["status"] == "budget_exceeded":
                 break
     finally:
+        _close_ledgermind_active()
+        if ledgermind_prepared is not None:
+            try:
+                ledgermind_prepared.close()
+            except Exception:
+                pass
+            ledgermind_prepared = None
+        if ledgermind_server is not None:
+            try:
+                ledgermind_server.close()
+            except Exception:
+                pass
         close = getattr(provider, "close", None)
         if callable(close):
             close()
+    prompts = {
+        job["probe_id"]: build_agent_system_prompt(
+            job["task"], language=config["language"]
+        )
+        for job in jobs
+    }
+    manifest = build_manifest(
+        config=config,
+        tasks={job["probe_id"]: job["task"] for job in jobs},
+        rubrics={job["probe_id"]: job["rubric"] for job in jobs},
+        prompts=prompts,
+        catalogs={job["probe_id"]: action_catalog(job["task"]) for job in jobs},
+        source_hashes=hashes,
+        derived=derived,
+    )
+    memory_stats_agg = _aggregate_memory_stats(
+        config, arm_memory_stats, generation_gate=generation_gate, arm=arm
+    )
+    metrics = aggregate_metrics(
+        arm=arm,
+        traces=traces,
+        mode=config["mode"],
+        calls=calls,
+        cost_usd=guard.spent_usd,
+        budget_guard=guard.as_dict(),
+        memory_stats=memory_stats_agg,
+    )
+    bundle = write_bundle(
+        Path(config["out_dir"]) / config["name"] / arm,
+        manifest=manifest,
+        metrics=metrics,
+        probes=traces,
+        calls=calls,
+    )
+    return {
+        "arm": arm,
+        "bundle": str(bundle),
+        "verification": verify_action_bundle(bundle),
+        "probes_passed": metrics["probes_passed"],
+        "probes_total": metrics["probes_total"],
+    }
+
+
+def _run_arm_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+) -> dict[str, Any]:
+    """Parallel twin of the sequential ``run_arm`` body (workers > 1).
+
+    One thread pool over jobs inside the arm. Providers are per-thread
+    (thread-local) but share the arm's single ``BudgetGuard`` (created by
+    ``run``) and a single ``ProviderQuotaLimiter`` instance. Per-probe
+    artifacts never depend on scheduling order: traces are reassembled in
+    job order, calls are concatenated in (job index, provider-record)
+    order, and hooks dispatchers stay per-probe. A ``budget_exceeded``
+    trace does not abort already-submitted probes; the shared guard keeps
+    rejecting their calls, so evaluation is unaffected by ordering.
+    """
+
+    workers = _workers_of(config)
+    limiter = (
+        generation_gate.limiter
+        if generation_gate is not None
+        else make_provider_quota_limiter(dict(config))
+    )
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    # One judge client shared by every worker thread (guard/gate are
+    # thread-safe; LiveSemanticJudge records are lock-guarded).
+    judge_client = _make_judge_client(config, guard, generation_gate)
+    mem0_run_counter: dict[str, int] = {"add_calls": 0}
+    mem0_run_lock = threading.Lock()
+    mem0_run_token = uuid.uuid4().hex[:8] if arm == "mem0_oss" else ""
+    prepared_backend: Mem0OssBackend | None = None
+    if arm == "mem0_oss" and jobs:
+        prepared_backend = _make_mem0_backend(
+            config,
+            jobs[0],
+            run_counter=mem0_run_counter,
+            run_token=mem0_run_token,
+            run_lock=mem0_run_lock,
+            generation_gate=generation_gate,
+        )
+        prepared_backend.prepare()
+    ledgermind_run_counter: dict[str, int] = {"rounds": 0}
+    ledgermind_run_lock = threading.Lock()
+    ledgermind_run_token = uuid.uuid4().hex[:8] if arm == "ledgermind" else ""
+    ledgermind_server: Any = None
+    ledgermind_prepared: Any = None
+    if arm == "ledgermind" and jobs:
+        ledgermind_server = _make_ledgermind_server(
+            config, jobs, run_token=ledgermind_run_token
+        )
+        try:
+            ledgermind_server.start()
+            _update_ledgermind_manifest_core(config, ledgermind_server)
+            ledgermind_prepared = _make_ledgermind_backend(
+                config,
+                jobs[0],
+                server=ledgermind_server,
+                run_counter=ledgermind_run_counter,
+                run_lock=ledgermind_run_lock,
+                run_token=ledgermind_run_token,
+                guard=guard,
+            )
+            ledgermind_prepared.prepare()
+        except BaseException:
+            try:
+                ledgermind_server.close()
+            except Exception:
+                pass
+            raise
+
+    def process_one(index_job: tuple[int, dict[str, Any]]):
+        nonlocal prepared_backend, ledgermind_prepared
+        index, job = index_job
+        query = retrieval_query(job["task"])
+        dispatcher = None
+        if hooks_registry is not None and hooks_registry.entries:
+            dispatcher = HookDispatcher(
+                hooks_registry,
+                probe_id=str(job["probe_id"]),
+                task_id=str(job["task"].get("id") or job["probe_id"]),
+                arm=arm,
+                scenario_id=str(job["scenario_id"]),
+            )
+        # Generic per-probe memory stats slot (mem0 or ledgermind rows).
+        mem0_stats: dict[str, Any] | None = None
+        ledgermind_backend: Any = None
+        try:
+            if arm == "no_memory":
+                memory = NoMemoryBackend().recall(query)
+            elif arm == "raw_history":
+                memory = RawHistoryBackend(
+                    job["events"],
+                    context_budget_tokens=config["context_budget_tokens"],
+                ).recall(query)
+            elif arm == "mem0_oss":
+                if index == 0 and prepared_backend is not None:
+                    backend = prepared_backend
+                    prepared_backend = None
+                else:
+                    backend = _make_mem0_backend(
+                        config,
+                        job,
+                        run_counter=mem0_run_counter,
+                        run_token=mem0_run_token,
+                        run_lock=mem0_run_lock,
+                        generation_gate=generation_gate,
+                    )
+                try:
+                    backend.ingest(job["messages"])
+                    memory = backend.recall(query)
+                finally:
+                    mem0_stats = backend.stats()
+                    backend.close()
+            elif arm == "ledgermind":
+                if index == 0 and ledgermind_prepared is not None:
+                    backend = ledgermind_prepared
+                    ledgermind_prepared = None
+                else:
+                    backend = _make_ledgermind_backend(
+                        config,
+                        job,
+                        server=ledgermind_server,
+                        run_counter=ledgermind_run_counter,
+                        run_lock=ledgermind_run_lock,
+                        run_token=ledgermind_run_token,
+                        guard=guard,
+                    )
+                ledgermind_backend = backend
+                try:
+                    backend.ingest(job["messages"])
+                    memory = backend.recall(query)
+                except MemoryBackendError:
+                    mem0_stats = backend.stats()
+                    backend.close()
+                    ledgermind_backend = None
+                    raise
+            else:
+                backend = FTS5Backend(
+                    job["messages"],
+                    top_k=config["top_k"],
+                    budget=config["memory_injection_budget_tokens"],
+                )
+                try:
+                    memory = backend.recall(query)
+                finally:
+                    backend.close()
+        except MemoryBackendError as exc:
+            return (
+                index,
+                _attach_hook_events(_memory_error_trace(job, arm, exc), dispatcher),
+                [],
+                mem0_stats,
+            )
+        except ContextOverflow as exc:
+            return (
+                index,
+                _attach_hook_events(_empty_overflow_trace(job, arm, exc), dispatcher),
+                [],
+                mem0_stats,
+            )
+        if dispatcher is not None:
+            dispatcher.emit(
+                "memory_recalled",
+                step=None,
+                fields={
+                    "backend": str(memory.diagnostics.get("backend") or arm),
+                    "tokens": memory.tokens,
+                    "item_count": memory.item_count,
+                    "omitted_count": memory.omitted_count,
+                    "diagnostics_digest": digest_json(memory.diagnostics),
+                    "memory_text_digest": digest_text(memory.text),
+                    "query_digest": digest_text(query),
+                },
+            )
+        provider = thread_provider()
+        calls_start = len(provider.records)
+        try:
+            result = run_action_probe(
+                task=job["task"],
+                rubric=job["rubric"],
+                memory=memory,
+                provider=provider,
+                arm=arm,
+                language=config["language"],
+                max_actions=config["max_actions"],
+                hooks=dispatcher,
+                judge_client=judge_client,
+                forbidden_by_field=job.get("forbidden"),
+                judge_config=judge_config_from_config(config)
+                if judge_client is not None
+                else None,
+                live_capture=(
+                    ledgermind_backend.live_capture()
+                    if ledgermind_backend is not None
+                    else None
+                ),
+            )
+        except ProviderError as exc:
+            if ledgermind_backend is not None:
+                mem0_stats = ledgermind_backend.stats()
+                ledgermind_backend.close()
+                ledgermind_backend = None
+            return (
+                index,
+                _attach_hook_events(_provider_error_trace(job, arm, exc), dispatcher),
+                list(provider.records[calls_start:]),
+                mem0_stats,
+            )
+        if ledgermind_backend is not None:
+            mem0_stats = ledgermind_backend.stats()
+            ledgermind_backend.close()
+            ledgermind_backend = None
+        return (index, result["trace"], list(result["calls"]), mem0_stats)
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(process_one, (index, job)): index
+                for index, job in enumerate(jobs)
+            }
+            for future in as_completed(futures):
+                index, trace, probe_calls, mem0_stats = future.result()
+                results[index] = (trace, probe_calls, mem0_stats)
+    finally:
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        if ledgermind_prepared is not None:
+            try:
+                ledgermind_prepared.close()
+            except Exception:
+                pass
+            ledgermind_prepared = None
+        if ledgermind_server is not None:
+            try:
+                ledgermind_server.close()
+            except Exception:
+                pass
+    traces = [results[index][0] for index in range(len(jobs))]
+    calls: list[dict[str, Any]] = []
+    for index in range(len(jobs)):
+        calls.extend(results[index][1])
+    arm_memory_stats = [
+        results[index][2]
+        for index in range(len(jobs))
+        if isinstance(results[index][2], dict)
+    ]
     prompts = {
         job["probe_id"]: build_agent_system_prompt(
             job["task"], language=config["language"]
@@ -563,6 +1604,9 @@ def run_arm(
         calls=calls,
         cost_usd=guard.spent_usd,
         budget_guard=guard.as_dict(),
+        memory_stats=_aggregate_memory_stats(
+            config, arm_memory_stats, generation_gate=generation_gate, arm=arm
+        ),
     )
     bundle = write_bundle(
         Path(config["out_dir"]) / config["name"] / arm,
@@ -584,7 +1628,31 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
     jobs, hashes, derived = build_jobs(config)
     config = dict(config)
     if config.get("max_calls") is None:
-        config["max_calls"] = len(jobs) * int(config["max_actions"])
+        derived_calls = len(jobs) * int(config["max_actions"])
+        # With the generation gate on, extraction generations draw on the
+        # same guard: one segment == one extraction generation, bounded by
+        # the mem0 template's per-run add cap. Only mem0 arms add this.
+        if (
+            _generation_concurrency_of(config) is not None
+            and "mem0_oss" in config["arms"]
+            and config.get("_mem0_config") is not None
+        ):
+            derived_calls += int(config["_mem0_config"].max_add_calls_per_run)
+        # LedgerMind rounds reserve one guard call each at ingest (plus one
+        # live Stop per probe): count every round of every job. With an
+        # explicit max_calls in the scenario, guard exhaustion surfaces as
+        # per-probe memory_error traces instead of a crash.
+        if (
+            "ledgermind" in config["arms"]
+            and config.get("_ledgermind_config") is not None
+        ):
+            derived_calls += sum(
+                len(split_rounds(job["messages"])) for job in jobs
+            ) + len(jobs)
+        # Semantic judge: at most one per-probe batch call per job.
+        if config.get("judge_enabled"):
+            derived_calls += len(jobs)
+        config["max_calls"] = derived_calls
     validate_config(config)
     ensure_api_key(config)
     Path(config["out_dir"]).mkdir(parents=True, exist_ok=True)
@@ -593,7 +1661,10 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
         guard = BudgetGuard(
             max_calls=config["max_calls"], budget_cap_usd=config["budget_cap_usd"]
         )
-        results.append(run_arm(config, arm, jobs, hashes, derived, guard))
+        gate = make_generation_gate(config, guard)
+        results.append(
+            run_arm(config, arm, jobs, hashes, derived, guard, generation_gate=gate)
+        )
     return {
         "name": config["name"],
         "protocol": "action_task",

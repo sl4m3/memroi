@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "provider_file": "../provider.json",
+  "ledgermind_file": "../ledgermind.json",
+  "name": "mini-live-ledgermind",
+  "out_dir": "../memroi-runs/session-actions-mini-ledgermind",
+  "corpus": "examples/mini-15-rounds/corpus.json",
+  "sessions": "examples/mini-15-rounds/sessions.json",
+  "rubric": "examples/mini-15-rounds/rubric.json",
+  "mode": "live",
+  "provider": "openai_compatible",
+  "allow_live": true,
+  "arms": [
+    "ledgermind",
+    "no_memory"
+  ],
+  "language": "en",
+  "max_actions": 12,
+  "context_budget_tokens": 1000000,
+  "memory_injection_budget_tokens": 4096,
+  "top_k": 8,
+  "budget_cap_usd": 0.5,
+  "mock_reject_probe_ids": [],
+  "scenarios": [
+    "LF"
+  ],
+  "workers": 4,
+  "generation_concurrency": 50
+}

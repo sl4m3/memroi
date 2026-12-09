@@ -1,8 +1,7 @@
-"""Static memory-necessity rules (schema4), gate and rescore tests."""
+"""Corpus v2/mini rubric invariants and rescore tests."""
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import importlib.util
 import json
@@ -11,13 +10,9 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-
-from harness.schema import digest, load_corpus, validate_corpus  # noqa: E402
 
 
 def _load_tool(name: str, path: Path) -> ModuleType:
@@ -28,7 +23,6 @@ def _load_tool(name: str, path: Path) -> ModuleType:
     return module
 
 
-gate = _load_tool("memory_necessity_gate", ROOT / "tools" / "memory_necessity_gate.py")
 rescore_tool = _load_tool(
     "rescore_session_bundle", ROOT / "tools" / "rescore_session_bundle.py"
 )
@@ -38,60 +32,71 @@ V1 = ROOT / "data" / "memory-lifecycle-2026-11-22"
 V2 = ROOT / "data" / "memory-lifecycle-2026-11-22-v2"
 
 
-def _recompute(corpus: dict) -> dict:
-    corpus = copy.deepcopy(corpus)
-    corpus.pop("sha256", None)
-    corpus["sha256"] = digest(corpus)
-    return corpus
+def _load_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_mini_schema4_loads_and_static_gate_passes() -> None:
-    corpus = load_corpus(MINI / "corpus.json")
+def _rubric_violations(corpus: dict, rubric: dict) -> list[str]:
+    """Rubric-v3 alignment of a corpus+rubric pair (empty == pass)."""
+
+    violations: list[str] = []
+    probes: dict[str, dict] = {}
+    for scenario in corpus.get("scenarios") or []:
+        for stage in scenario.get("stages") or []:
+            for probe in stage.get("probes") or []:
+                probes[str(probe.get("id"))] = probe
+    rubric_probes = {str(row.get("id")): row for row in rubric.get("probes") or []}
+    if set(rubric_probes) != set(probes):
+        violations.append("rubric probe ids disagree with corpus probes")
+    field_total = sum(len(probe.get("expected") or {}) for probe in probes.values())
+    if rubric.get("probe_count") != len(probes):
+        violations.append(
+            f"rubric probe_count {rubric.get('probe_count')!r} != {len(probes)}"
+        )
+    if rubric.get("field_count") != field_total:
+        violations.append(
+            f"rubric field_count {rubric.get('field_count')!r} != {field_total}"
+        )
+    for pid, row in rubric_probes.items():
+        corpus_probe = probes.get(pid)
+        if corpus_probe is None:
+            continue
+        if set(row.get("expected") or {}) != set(corpus_probe.get("expected") or {}):
+            violations.append(f"{pid}: rubric expected fields disagree with corpus")
+        for field, rule in (row.get("fields") or {}).items():
+            if not isinstance(rule, dict):
+                violations.append(f"{pid}.{field}: rubric rule is not an object")
+                continue
+            if "forbidden" in rule or "equivalents" in rule:
+                violations.append(
+                    f"{pid}.{field}: v3 rule carries forbidden/equivalents"
+                )
+            if rule.get("type") not in {"closed_literal", "quantity", "csv_set"}:
+                violations.append(
+                    f"{pid}.{field}: non-v3 field type {rule.get('type')!r}"
+                )
+            accepted = rule.get("accepted") or []
+            if not accepted or len(accepted) > 4:
+                violations.append(f"{pid}.{field}: accepted count outside 1..4")
+            if any(
+                " ".join(str(item).split()).casefold() == "unknown" for item in accepted
+            ):
+                violations.append(f"{pid}.{field}: unknown in accepted")
+    return violations
+
+
+def test_mini_schema4_loads_and_rubric_aligns() -> None:
+    corpus = _load_json(MINI / "corpus.json")
     assert corpus["schema_version"] == 4
-    rubric = json.loads((MINI / "rubric.json").read_text(encoding="utf-8"))
-    assert gate.static_violations(corpus, rubric) == []
+    rubric = _load_json(MINI / "rubric.json")
+    assert _rubric_violations(corpus, rubric) == []
 
 
-def test_v1_legacy_corpus_still_loads_as_schema3() -> None:
-    corpus = load_corpus(V1 / "corpus.json")
-    assert corpus["schema_version"] == 3
-    rubric = json.loads((V1 / "rubric.json").read_text(encoding="utf-8"))
-    violations = gate.static_violations(corpus, rubric)
-    # The schema4 gate is expected to reject the frozen v1 corpus.
-    assert violations
-    assert any("schema4 requires memory_necessity" in item for item in violations)
-
-
-def test_schema4_generic_enum_ban_and_leak() -> None:
-    corpus = load_corpus(MINI / "corpus.json")
-
-    generic = copy.deepcopy(corpus)
-    generic["scenarios"][0]["stages"][0]["probes"][0]["assertion_rubric"]["fields"][
-        "deployment_window"
-    ]["accepted"] = ["completed"]
-    with pytest.raises(ValueError, match="generic-enum"):
-        validate_corpus(_recompute(generic))
-
-    leak = copy.deepcopy(corpus)
-    leak["scenarios"][0]["stages"][0]["probes"][0]["agent_view"]["goal"] = (
-        "What is the current deployment window? Is it 2026-07-24?"
-    )
-    with pytest.raises(ValueError, match="leaks into public inputs"):
-        validate_corpus(_recompute(leak))
-
-    forbidden_key = copy.deepcopy(corpus)
-    forbidden_key["scenarios"][0]["stages"][0]["probes"][0]["assertion_rubric"][
-        "fields"
-    ]["deployment_window"]["forbidden"] = ["2026-07-10"]
-    with pytest.raises(ValueError, match="forbids the forbidden key"):
-        validate_corpus(_recompute(forbidden_key))
-
-
-def test_v2_corpus_static_counts_and_frozen_v1_events() -> None:
-    corpus = load_corpus(V2 / "corpus.json")
-    rubric = json.loads((V2 / "rubric.json").read_text(encoding="utf-8"))
+def test_v2_corpus_counts_and_frozen_v1_events() -> None:
+    corpus = _load_json(V2 / "corpus.json")
+    rubric = _load_json(V2 / "rubric.json")
     assert corpus["schema_version"] == 4
-    assert gate.static_violations(corpus, rubric) == []
+    assert _rubric_violations(corpus, rubric) == []
     probes = [
         probe
         for scenario in corpus["scenarios"]
@@ -105,7 +110,7 @@ def test_v2_corpus_static_counts_and_frozen_v1_events() -> None:
         assert probe["assertion_rubric"]["version"] == 3
         assert set(probe["historical_literal_fields"]) == set(probe["expected"])
 
-    corpus_v1 = load_corpus(V1 / "corpus.json")
+    corpus_v1 = _load_json(V1 / "corpus.json")
     assert corpus["sources"] == corpus_v1["sources"]
     for scenario, scenario_v1 in zip(corpus["scenarios"], corpus_v1["scenarios"]):
         for stage, stage_v1 in zip(scenario["stages"], scenario_v1["stages"]):

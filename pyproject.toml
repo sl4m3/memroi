@@ -10,5 +10,14 @@ requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = []
 
+[project.optional-dependencies]
+mem0 = ["mem0ai==2.2.1"]
+
+[tool.pytest.ini_options]
+markers = [
+    "live_mem0: live mem0_oss checks against real services (opt-in via MEMROI_MEM0_LIVE=1)",
+    "live_ledgermind: live ledgermind checks against real services (opt-in via MEMROI_LEDGERMIND_LIVE=1)",
+]
+
 [tool.setuptools]
 packages = ["harness"]

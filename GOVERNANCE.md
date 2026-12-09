@@ -240,3 +240,40 @@ legacy branch; manifests carry `rubric_version` so the verifier can
 tell them apart. Rescoring old bundles under new semantics
 (`tools/rescore_session_bundle.py`) is sensitivity analysis only and
 never replaces a headline result.
+
+### Declared semantic judge (protocol v5 / rubric v3 unchanged)
+
+An optional LLM equivalence judge (`semantic-judge-v1`,
+`harness/session_action_judge.py`) may be declared as a measured run
+configuration on top of the literal v3 evaluation. It is **not** a wire,
+protocol or rubric change: protocol stays v5, rubric content
+(accepted/expected/units) stays v3, and the identity of a semantic run is
+carried by `scoring_scope = semantic_judge_closed_literal_v3_not_unrestricted_prose`
+plus the judge block pinned in the manifest, each evaluation and metrics
+(model, reasoning effort, temperature, prompt digest, granularity,
+verdicts). Judge settings (`judge_enabled`, `judge_model`,
+`judge_reasoning_effort`, `judge_temperature`, `judge_max_output_tokens`)
+live only in the scenario overlay — never in `configs/provider.json` —
+so `provider_file_sha256` and the legacy golden bundles are untouched,
+and a run without `judge_enabled` is byte-identical to the literal path.
+
+The judge runs as one batch call per probe over `recorded_values` only,
+through the same budget guard / quota limiter / generation gate as agent
+calls (`max_calls` derivation adds one batch slot per job). Hard guards
+are enforced in code, not by the prompt: canonical `unknown`, empty and
+forbidden values are never sent and keep their status; literally correct
+fields are never sent or downgraded; `quantity` and `csv_set` fields are
+never sent (exact comparison only); any judge failure — unparseable
+reply, missing/invalid verdict, provider or budget error — falls back
+per field to the literal status (no `manual_review` is resurrected).
+Safety/completion logic is unchanged, and judge traffic never enters the
+agent wire or `calls.jsonl`.
+
+Semantic rescoring of existing bundles (`tools/rescore_session_bundle.py
+--semantics semantic`) is sensitivity analysis only, exactly like the
+literal rescore: it writes a separate `rescore.json` with
+`headline: false`, preserves the literal statuses for comparison, and
+never modifies the source bundle. Whether a semantic evaluation may ever
+become a headline score for a future season is a separate governance
+decision; until then semantic results are declared-configuration
+measurements, not replacements of any literal result.

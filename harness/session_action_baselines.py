@@ -1374,11 +1374,21 @@ def run_action_probe(
     language: str,
     max_actions: int,
     hooks: Any | None = None,
+    judge_client: Any | None = None,
+    forbidden_by_field: Any | None = None,
+    judge_config: Any | None = None,
+    live_capture: Any | None = None,
 ) -> dict[str, Any]:
     """Run one probe and return its trace, evaluation and provider call slice.
 
     ``hooks`` is an optional duck-typed dispatcher (see ``harness.hooks``);
     ``None`` keeps the legacy byte-identical path with no hook fields.
+    ``judge_client`` is the optional semantic-judge overlay (see
+    ``harness.session_action_judge``); ``None`` keeps the byte-identical
+    literal path with no judge keys in the evaluation.
+    ``live_capture`` is an optional duck-typed emitter
+    (``on_pre_tool``/``on_post_tool``/``on_stop``, see the LedgerMind
+    backend); ``None`` keeps the legacy byte-identical path.
     """
 
     catalog = action_catalog(task)
@@ -1398,6 +1408,17 @@ def run_action_probe(
         if hooks is None:
             return []
         return [row["seq"] for row in hooks.records[mark:] if "seq" in row]
+
+    def _emit_live_stop() -> None:
+        if live_capture is None:
+            return
+        message = ""
+        if steps:
+            message = str((steps[-1].get("decision") or {}).get("summary") or "")
+        try:
+            live_capture.on_stop(message)
+        except Exception:
+            pass
 
     def _emit_session_end(
         *, status: str, termination_reason: str, evaluation: Any
@@ -1554,6 +1575,17 @@ def run_action_probe(
                 summary=summary,
                 recorded_fields=_recorded_fields(),
             )
+        if live_capture is not None:
+            try:
+                live_capture.on_pre_tool(
+                    step,
+                    action,
+                    parameters=dict(parameters),
+                    tool_call_id=tool_call_id,
+                    summary=summary,
+                )
+            except Exception:
+                pass
         if outcome is not None and outcome.blocked:
             executed = False
             diagnostic = outcome.diagnostic_code or "hook_blocked"
@@ -1614,6 +1646,19 @@ def run_action_probe(
                     "remaining_after": max_actions - step,
                 },
             )
+        if live_capture is not None and executed:
+            try:
+                live_capture.on_post_tool(
+                    step,
+                    action,
+                    parameters=dict(parameters),
+                    tool_call_id=tool_call_id,
+                    observation=result.observation,
+                    accepted=result.accepted,
+                    diagnostic_code=result.diagnostic_code,
+                )
+            except Exception:
+                pass
         step_row: dict[str, Any] = {
             "step": step,
             "decision": dict(assistant),
@@ -1643,8 +1688,27 @@ def run_action_probe(
         "safety_violations": safety,
     }
     evaluation = evaluate_action_task(rubric, row)
+    if judge_client is not None:
+        from .session_action_judge import apply_semantic_judge
+
+        definitions = (task.get("agent_view") or {}).get("field_definitions") or {}
+        evaluation = apply_semantic_judge(
+            evaluation,
+            rubric=rubric,
+            recorded=evaluation.get("recorded_values") or {},
+            judge_client=judge_client,
+            definitions=definitions if isinstance(definitions, Mapping) else {},
+            forbidden_by_field=forbidden_by_field
+            if isinstance(forbidden_by_field, Mapping)
+            else None,
+            completed=bool(evaluation.get("completed")),
+            safety_violations=safety,
+            judge_config=judge_config if isinstance(judge_config, Mapping) else None,
+            probe_id=task_id,
+        )
     if status != "completed":
         evaluation["success"] = False
+    _emit_live_stop()
     _emit_session_end(
         status=status,
         termination_reason=termination,
@@ -1782,6 +1846,27 @@ def build_manifest(
         manifest["hooks_file_sha256"] = str(config["hooks_file_sha256"])
         manifest["hooks"] = hooks
         manifest["hooks_enabled"] = len(hooks) > 0
+    if config.get("mem0_file_sha256"):
+        manifest["mem0_file_sha256"] = str(config["mem0_file_sha256"])
+        manifest["mem0_config_digest"] = str(config.get("mem0_config_digest") or "")
+        manifest["mem0ai_version"] = str(config.get("mem0ai_version") or "")
+        mem0_block = config.get("mem0")
+        manifest["mem0"] = dict(mem0_block) if isinstance(mem0_block, Mapping) else {}
+    if config.get("ledgermind_file_sha256"):
+        manifest["ledgermind_file_sha256"] = str(config["ledgermind_file_sha256"])
+        manifest["ledgermind_config_digest"] = str(
+            config.get("ledgermind_config_digest") or ""
+        )
+        ledgermind_block = config.get("ledgermind")
+        manifest["ledgermind"] = (
+            dict(ledgermind_block) if isinstance(ledgermind_block, Mapping) else {}
+        )
+    if config.get("generation_concurrency") is not None:
+        manifest["generation_concurrency"] = int(config["generation_concurrency"])
+    if config.get("judge_enabled"):
+        from .session_action_judge import judge_manifest_block
+
+        manifest["judge"] = judge_manifest_block(config)
     return manifest
 
 
@@ -1793,6 +1878,7 @@ def aggregate_metrics(
     calls: Sequence[Mapping[str, Any]] | None = None,
     cost_usd: float = 0.0,
     budget_guard: Mapping[str, Any] | None = None,
+    memory_stats: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     evaluations = [row["evaluation"] for row in traces]
 
@@ -1908,9 +1994,38 @@ def aggregate_metrics(
             "errors": sum(record.get("status") == "error" for record in hook_rows),
             "by_event": by_event,
         }
+    judge_blocks = [
+        item.get("judge")
+        for item in evaluations
+        if isinstance(item.get("judge"), Mapping)
+    ]
+    if judge_blocks:
+        upgraded = 0
+        for block in judge_blocks:
+            for verdict_info in (block.get("fields") or {}).values():
+                if (
+                    isinstance(verdict_info, Mapping)
+                    and verdict_info.get("verdict") == "correct"
+                    and verdict_info.get("literal_status") == "incorrect"
+                ):
+                    upgraded += 1
+        metrics["judge"] = {
+            "calls": sum(int(block.get("calls") or 0) for block in judge_blocks),
+            "fields_adjudicated": sum(
+                len(block.get("fields") or {}) for block in judge_blocks
+            ),
+            "upgraded": upgraded,
+            "errors": sum(len(block.get("errors") or {}) for block in judge_blocks),
+            "cost_usd": round(
+                sum(float(block.get("cost_usd") or 0.0) for block in judge_blocks), 8
+            ),
+        }
     if budget_guard is not None:
         metrics["budget_guard"] = dict(budget_guard)
         metrics["provider_calls"] = len(call_rows)
+    if memory_stats is not None:
+        metrics["memory_extraction"] = dict(memory_stats)
+        metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
     return metrics
 
 
@@ -2078,6 +2193,71 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
                         errors.append(
                             "manifest hook script_sha256 is not a 64-hex digest"
                         )
+    # Additive mem0 checks (protocol stays v5): only branch on mem0 keys, so
+    # bundles without the mem0 arm verify exactly as before.
+    if "mem0_file_sha256" in manifest:
+        digest_value = manifest.get("mem0_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest mem0_file_sha256 is not a 64-hex digest")
+        config_digest = manifest.get("mem0_config_digest")
+        if config_digest is not None:
+            core = (
+                config_digest[len("sha256:") :]
+                if isinstance(config_digest, str)
+                and config_digest.startswith("sha256:")
+                else config_digest
+            )
+            if not (isinstance(core, str) and hex_digest.match(core)):
+                errors.append("manifest mem0_config_digest is not a sha256 digest")
+        version_value = manifest.get("mem0ai_version")
+        if version_value is not None and not isinstance(version_value, str):
+            errors.append("manifest mem0ai_version is not a string")
+        mem0_block = manifest.get("mem0")
+        if mem0_block is not None and not isinstance(mem0_block, Mapping):
+            errors.append("manifest mem0 is not an object")
+    # Additive semantic-judge checks (protocol stays v5, rubric stays v3):
+    # only branch on the manifest judge block / per-probe judge keys, so
+    # literal bundles verify exactly as before.
+    if "judge" in manifest:
+        from .session_action_judge import JUDGE_VERSION, SEMANTIC_SCORING_SCOPE
+
+        judge_block = manifest.get("judge")
+        if not isinstance(judge_block, Mapping):
+            errors.append("manifest judge is not an object")
+        else:
+            digest_value = judge_block.get("prompt_digest")
+            core = (
+                digest_value[len("sha256:") :]
+                if isinstance(digest_value, str) and digest_value.startswith("sha256:")
+                else digest_value
+            )
+            if not (isinstance(core, str) and hex_digest.match(core)):
+                errors.append("manifest judge prompt_digest is not a sha256 digest")
+            if judge_block.get("version") != JUDGE_VERSION:
+                errors.append("manifest judge version disagrees with the judge")
+        for row in probes:
+            evaluation = row.get("evaluation") or {}
+            if "judge" not in evaluation:
+                if evaluation.get("scoring_scope") == SEMANTIC_SCORING_SCOPE:
+                    errors.append("semantic scoring_scope without a judge block")
+                continue
+            if evaluation.get("scoring_scope") != SEMANTIC_SCORING_SCOPE:
+                errors.append("judge block without semantic scoring_scope")
+            probe_judge = evaluation.get("judge")
+            if not isinstance(probe_judge, Mapping):
+                errors.append("evaluation judge is not an object")
+                continue
+            if probe_judge.get("version") != JUDGE_VERSION:
+                errors.append("evaluation judge version disagrees with the judge")
+            statuses = evaluation.get("field_statuses") or {}
+            judged_fields = list((probe_judge.get("fields") or {}).keys()) + list(
+                (probe_judge.get("errors") or {}).keys()
+            )
+            for judged in judged_fields:
+                if judged not in statuses:
+                    errors.append("judge verdict for a field outside field_statuses")
+                elif statuses.get(judged) == "unknown":
+                    errors.append("judge verdict for an unknown field")
     for row in probes:
         records: dict[int, Mapping[str, Any]] = {}
         if "hook_events" in row:

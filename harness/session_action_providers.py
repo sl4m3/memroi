@@ -286,6 +286,86 @@ def make_provider_quota_limiter(
     return ProviderQuotaLimiter(rpm=rpm, tpm=tpm)
 
 
+class GenerationGate:
+    """Shared ceiling on simultaneous LLM generations for one arm run.
+
+    One gate instance is shared by every worker thread and by both call
+    types (agent ``act`` and mem0 extraction): a ``BoundedSemaphore`` caps
+    in-flight generations, the quota limiter gates RPM/TPM, and the budget
+    guard reserves one call slot + settles the USD cost. Acquisition order
+    is always semaphore -> guard.reserve() -> limiter.acquire() -> HTTP, so
+    a rejected reserve never touches the limiter and never leaks a slot.
+    """
+
+    def __init__(
+        self,
+        *,
+        semaphore: threading.BoundedSemaphore,
+        limiter: ProviderQuotaLimiter | None,
+        guard: BudgetGuard,
+        input_rate: float = 0.0,
+        cached_input_rate: float | None = None,
+        output_rate: float = 0.0,
+        concurrency: int | None = None,
+    ) -> None:
+        self.semaphore = semaphore
+        # Nominal slot count (e.g. generation_concurrency=50), exposed so
+        # callers such as the mem0 segment pool can size themselves to the
+        # same ceiling instead of inventing a second limit. The semaphore
+        # itself remains the enforcement point; when concurrency is not
+        # passed explicitly it is recovered from the semaphore's initial
+        # value (manual gates in tests construct the semaphore directly).
+        if concurrency is not None:
+            self.concurrency = int(concurrency)
+        else:
+            self.concurrency = getattr(semaphore, "_initial_value", None)
+        self.limiter = limiter
+        self.guard = guard
+        self.input_rate = float(input_rate)
+        self.cached_input_rate = (
+            float(cached_input_rate)
+            if cached_input_rate is not None
+            else self.input_rate
+        )
+        self.output_rate = float(output_rate)
+
+    def cost_usd(
+        self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0
+    ) -> float:
+        prompt = int(prompt_tokens or 0)
+        cached = min(int(cached_tokens or 0), prompt)
+        return (
+            (prompt - cached) * self.input_rate
+            + cached * self.cached_input_rate
+            + int(completion_tokens or 0) * self.output_rate
+        ) / 1_000_000
+
+
+def _validated_generation_concurrency(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SessionActionError("generation_concurrency must be a positive integer")
+    return int(value)
+
+
+def make_generation_gate(
+    config: dict[str, Any], guard: BudgetGuard
+) -> GenerationGate | None:
+    value = config.get("generation_concurrency")
+    if value is None:
+        return None
+    concurrency = _validated_generation_concurrency(value)
+    cached_rate = config.get("cached_input_rate_usd_per_million")
+    return GenerationGate(
+        semaphore=threading.BoundedSemaphore(concurrency),
+        limiter=make_provider_quota_limiter(config),
+        guard=guard,
+        input_rate=float(config.get("input_rate_usd_per_million") or 0.0),
+        cached_input_rate=(float(cached_rate) if cached_rate is not None else None),
+        output_rate=float(config.get("output_rate_usd_per_million") or 0.0),
+        concurrency=concurrency,
+    )
+
+
 @runtime_checkable
 class ChatProvider(Protocol):
     records: list[dict[str, Any]]
@@ -305,7 +385,6 @@ def _catalog_from_messages(
 ) -> tuple[list[str], list[str], str]:
     catalog: list[dict[str, Any]] = []
     memory = ""
-    payload: dict[str, Any] = {}
     for message in messages:
         if message.get("role") != "user":
             continue
@@ -317,7 +396,6 @@ def _catalog_from_messages(
             continue
         if "available_actions" in parsed:
             catalog = list(parsed.get("available_actions") or [])
-            payload = parsed
             for item in parsed.get("action_history") or []:
                 if isinstance(item, dict) and item.get("type") == "memory_injection":
                     memory = str(item.get("content") or "")
@@ -478,6 +556,7 @@ class OpenAICompatibleChatProvider:
         quota_limiter: ProviderQuotaLimiter | None = None,
         prompt_cache_key: bool = False,
         sleep_fn: Any = time.sleep,
+        generation_semaphore: threading.BoundedSemaphore | None = None,
     ) -> None:
         if not model:
             raise SessionActionError("live mode requires a model")
@@ -506,6 +585,7 @@ class OpenAICompatibleChatProvider:
         self.route = str(route) if route else None
         self.allow_fallbacks = bool(allow_fallbacks)
         self.quota_limiter = quota_limiter
+        self.generation_semaphore = generation_semaphore
         self.sleep_fn = sleep_fn
         self.prompt_cache_key = bool(prompt_cache_key)
         # One nonce per provider instance (= per arm run). Combined with the
@@ -525,21 +605,30 @@ class OpenAICompatibleChatProvider:
         messages: list[dict[str, Any]],
         *,
         with_reasoning: bool,
-        tools: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
         cache_key: str | None = None,
+        temperature: float | None = None,
+        effort: str | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": self.model if model is None else str(model),
             "messages": [dict(message) for message in messages],
-            "temperature": self.temperature,
+            "temperature": (
+                self.temperature if temperature is None else float(temperature)
+            ),
             "max_tokens": (
                 self.max_output_tokens if max_tokens is None else int(max_tokens)
             ),
-            "tools": tools,
-            # Meta Model API accepts only "auto" for tool_choice.
-            "tool_choice": "auto",
         }
+        # tools=None is the judge (no-tools) path: tools/tool_choice are
+        # omitted entirely.  The agent path passes its tool list and keeps
+        # the previous byte-identical payload shape.
+        if tools is not None:
+            payload["tools"] = tools
+            # Meta Model API accepts only "auto" for tool_choice.
+            payload["tool_choice"] = "auto"
         if cache_key:
             payload["prompt_cache_key"] = cache_key
         if self.route:
@@ -547,11 +636,12 @@ class OpenAICompatibleChatProvider:
                 "only": [self.route],
                 "allow_fallbacks": self.allow_fallbacks,
             }
-        if with_reasoning and self.reasoning_effort:
+        effective_effort = self.reasoning_effort if effort is None else effort
+        if with_reasoning and effective_effort:
             if self.reasoning_style == "nested_openrouter":
-                payload["reasoning"] = {"effort": self.reasoning_effort}
+                payload["reasoning"] = {"effort": effective_effort}
             else:
-                payload["reasoning_effort"] = self.reasoning_effort
+                payload["reasoning_effort"] = effective_effort
         return payload
 
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -661,6 +751,29 @@ class OpenAICompatibleChatProvider:
         self.records.append(record)
 
     def act(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task_id: str,
+        step: int,
+        output_contract: dict[str, Any],
+    ) -> dict[str, Any]:
+        # One semaphore slot per logical call: acquired before
+        # guard.reserve() and held across in-call retries (which never
+        # take a second slot); released on every exit path.
+        if self.generation_semaphore is None:
+            return self._act_inner(
+                messages, task_id=task_id, step=step, output_contract=output_contract
+            )
+        self.generation_semaphore.acquire()
+        try:
+            return self._act_inner(
+                messages, task_id=task_id, step=step, output_contract=output_contract
+            )
+        finally:
+            self.generation_semaphore.release()
+
+    def _act_inner(
         self,
         messages: list[dict[str, str]],
         *,
@@ -831,6 +944,99 @@ class OpenAICompatibleChatProvider:
         self.records.append(record)
         return decision
 
+    def complete_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        model: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, int], float]:
+        """One no-tools JSON-object completion for the semantic judge.
+
+        Goes through the same semaphore -> ``guard.reserve()`` -> quota
+        limiter -> HTTP order as agent calls and settles the USD cost on
+        the shared guard.  Unlike :meth:`act` it never appends to
+        ``self.records`` (the agent ``calls.jsonl``), so judge traffic can
+        never leak into the bundle's call log; the caller
+        (``LiveSemanticJudge``) keeps its own records.  An unparseable
+        reply body raises ``ValueError`` from
+        :func:`parse_json_object_response`, after the cost was settled.
+        """
+
+        if self.generation_semaphore is None:
+            return self._complete_json_inner(
+                messages,
+                effort=effort,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                model=model,
+            )
+        self.generation_semaphore.acquire()
+        try:
+            return self._complete_json_inner(
+                messages,
+                effort=effort,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                model=model,
+            )
+        finally:
+            self.generation_semaphore.release()
+
+    def _complete_json_inner(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        model: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, int], float]:
+        self.guard.reserve()
+        payload = self._payload(
+            messages,
+            with_reasoning=True,
+            tools=None,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            effort=effort,
+            model=model,
+        )
+        if self.quota_limiter is not None:
+            self.quota_limiter.acquire(estimate_prompt_tokens(messages))
+        try:
+            body = self._post(payload)
+        except urllib.error.HTTPError as exc:
+            details = exc.read().decode("utf-8", errors="replace")
+            if is_context_length_error(details) or is_context_length_error(exc):
+                raise ProviderContextLengthError(details) from exc
+            raise ProviderError(f"provider HTTP {exc.code}: {details[:400]}") from exc
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            if is_context_length_error(exc):
+                raise ProviderContextLengthError(str(exc)) from exc
+            raise ProviderError(f"provider call failed: {exc}") from exc
+        try:
+            choice = body["choices"][0]
+            message = choice.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ProviderError("provider returned an unparsable JSON object") from exc
+        if content is None:
+            raise ProviderError("provider returned no content")
+        usage = self._usage(body)
+        prompt = int(usage.get("prompt_tokens") or 0)
+        cached = min(int(usage.get("cached_tokens") or 0), prompt)
+        cost = (
+            (prompt - cached) * self.input_rate
+            + cached * self.cached_input_rate
+            + int(usage.get("completion_tokens") or 0) * self.output_rate
+        ) / 1_000_000
+        self.guard.record_cost(cost)
+        parsed = parse_json_object_response(content)
+        return parsed, usage, cost
+
     def close(self) -> None:
         return None
 
@@ -848,6 +1054,7 @@ def create_chat_provider(
     guard: BudgetGuard,
     mock_reject_probe_ids: set[str] | None = None,
     quota_limiter: ProviderQuotaLimiter | None = None,
+    generation_semaphore: threading.BoundedSemaphore | None = None,
 ) -> ChatProvider:
     # ``quota_limiter=None`` builds one from the config; parallel runners
     # pass a single shared instance so every worker draws on one bucket.
@@ -899,4 +1106,5 @@ def create_chat_provider(
         allow_fallbacks=bool(config.get("allow_fallbacks", False)),
         quota_limiter=quota_limiter or make_provider_quota_limiter(config),
         prompt_cache_key=bool(config.get("prompt_cache_key", False)),
+        generation_semaphore=generation_semaphore,
     )
