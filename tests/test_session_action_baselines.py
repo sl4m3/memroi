@@ -58,8 +58,9 @@ def test_conversation_shape_is_exact() -> None:
         "system",
         "user",
         "assistant",
-        "user",
+        "tool",
         "assistant",
+        "tool",
     ]
     first = json.loads(conversation[1]["content"])
     assert list(first) == [
@@ -75,17 +76,17 @@ def test_conversation_shape_is_exact() -> None:
     ]
     assert first["remaining_actions"] == 3
     assert first["goal"].endswith(sab.ACTION_SUFFIX)
-    second_user = json.loads(conversation[3]["content"])
-    assert list(second_user) == ["action_result", "remaining_actions"]
-    assert second_user["remaining_actions"] == 2
-    assert second_user["action_result"]["type"] == "action_result"
+    tool_result = conversation[3]
+    assert tool_result["tool_call_id"] == conversation[2]["tool_calls"][0]["id"]
+    assert "remaining_actions: 2" in tool_result["content"]
     for message in conversation:
         if message["role"] == "assistant":
-            action = json.loads(message["content"])
-            assert list(action) == ["action", "parameters", "summary"]
-            assert all(list(item) == ["name", "value"] for item in action["parameters"])
-            assert "decision" not in action and "arguments" not in action
-        assert "<system-reminder>" not in message["content"]
+            call = message["tool_calls"][0]
+            assert call["type"] == "function"
+            arguments = json.loads(call["function"]["arguments"])
+            assert isinstance(arguments, dict)
+            assert "decision" not in arguments and "arguments" not in arguments
+        assert "<system-reminder>" not in str(message.get("content") or "")
     assert result["trace"]["termination_reason"] == "model_finish"
     assert result["trace"]["model_finished"] is True
 
@@ -130,13 +131,14 @@ def test_action_catalog_is_stable_and_finish_is_last() -> None:
     assert [entry["action"] for entry in catalog][-1] == "finish"
     assert [item["name"] for item in catalog[-1]["parameters"]] == ["deployment_window"]
     contract = sab.output_contract(catalog)
-    assert contract["schema_version"] == 3
-    assert set(contract["json_schema"]["properties"]) == {
-        "action",
-        "parameters",
-        "summary",
-    }
-    assert "oneOf" not in contract["json_schema"]
+    assert contract["schema_version"] == 4
+    assert contract["contract_name"] == "session_action_tools"
+    tool_names = [tool["function"]["name"] for tool in contract["tools"]]
+    assert tool_names == [entry["action"] for entry in catalog]
+    finish_tool = contract["tools"][-1]["function"]
+    assert finish_tool["name"] == "finish"
+    assert finish_tool["parameters"]["required"] == ["deployment_window"]
+    assert finish_tool["parameters"]["additionalProperties"] is False
     real_corpus = sab.load_json(REAL / "corpus.json")
     entry = next(
         item
@@ -336,7 +338,7 @@ def test_manifest_digests_and_bundle_verifier(tmp_path: Path) -> None:
         derived=True,
     )
     assert manifest["agent_history_protocol"] == sab.AGENT_HISTORY_PROTOCOL
-    assert manifest["agent_protocol_version"] == 3
+    assert manifest["agent_protocol_version"] == 4
     assert manifest["task_digests_by_probe"]["P1"] == sab.public_task_digest(task)
     assert manifest["action_catalog_digests_by_probe"]["P1"] == sab.digest_json(catalog)
     assert manifest["system_prompt_digest"] == sab.digest_json({"P1": prompt})
@@ -377,7 +379,7 @@ def test_manifest_protocol_label_is_additive() -> None:
         derived=True,
     )
     assert manifest["protocol"] == "action_task"
-    assert manifest["protocol_version"] == 3
+    assert manifest["protocol_version"] == 4
     assert manifest["reasoning"]["style"] == "nested_openrouter"
     assert (
         sab.build_manifest(

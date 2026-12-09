@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- **Sticky prompt-cache routing (`prompt_cache_key`):** Meta's prefix
+  cache is per backend, and without a routing key repeated prefixes
+  landed on random backends (real-corpus raw_history: ~20% cached
+  tokens, all-or-nothing per call despite byte-identical prefixes).
+  The live provider now sends a per-run, per-task `prompt_cache_key`
+  (provider config `prompt_cache_key: true`, default off), routing all
+  steps of a probe to one backend: real-corpus cache hit rose to
+  ~70-76% on every arm and accounted raw_history cost fell ~3x, with
+  scores and outcomes essentially unchanged (one E1-P2 wording flip
+  into `manual_review`). A fresh nonce per run keeps runs cold-start
+  comparable instead of inheriting another run's cache state.
+- **Real Chat Completions tool-calling wire (protocol v4):** the
+  action loop now uses native `tool_calls` instead of a JSON envelope
+  in assistant text: providers emit tool calls (Chat Completions
+  `tools` + `tool_choice: "auto"` — Meta rejects `"required"`), the
+  simulator's answers come back as `role=tool` messages with matching
+  ids, and each result carries `remaining_actions`. `raw_history`
+  now injects the verbatim session-message prefix (including
+  `tool_calls`; converter placeholder markers scrubbed), and FTS5
+  indexes tool-call-only messages by their calls. Verified live
+  against Meta Model API (mini: raw_history/sqlite_fts5 3/3,
+  no_memory 0/3).
+- **Corpus checkpoint fix (E2-P1):** stage checkpoints now map to the
+  exact stage-boundary message count instead of being extended to the
+  next turn boundary. E2's giant turn previously extended the P1
+  checkpoint to the end of the scenario, leaking all of stage S2 into
+  P1's context (126 → 67 messages; regenerated `sessions.json`, new
+  digest in tests). Converter and schema validator updated; other
+  scenarios unchanged.
+- **Config layout (`configs/`):** one provider preset
+  (`configs/provider.json`, direct Meta Model API constants) plus
+  per-scenario run configs (`configs/scenarios/<id>.json`, `all`,
+  `mini`, live variants) referencing it via `provider_file`; the
+  runner merges provider keys underneath scenario keys and supports a
+  `scenarios` filter. Replaces the deleted lifecycle presets and the
+  self-contained `examples/session-baselines/` configs.
 - **Single-path consolidation (Codex action-task only):** removed every
   contour not related to the Codex-style action-task imitation — the
   plain single-turn protocol, the legacy v0.1 runner and all memory

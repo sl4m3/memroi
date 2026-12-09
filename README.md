@@ -90,11 +90,11 @@ everything below runs from the source tree.
 ```bash
 # Offline self-test on the CC0 mini fixture (no keys, no network)
 python tools/run_session_baselines.py \
-  --config examples/session-baselines/mini.json
+  --config configs/scenarios/mini.json
 
 # Offline run on the real corpus
 python tools/run_session_baselines.py \
-  --config examples/session-baselines/real-offline.json
+  --config configs/scenarios/all.json
 
 # Tests
 pytest tests/ -q
@@ -109,7 +109,7 @@ Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl`, and
 ## Live runs
 
 Live Chat Completions require explicit gates in a self-contained JSON
-config (see `examples/session-baselines/mini-live-no-memory.json`):
+config (see `configs/scenarios/mini-live.json`):
 `mode: live`, `allow_live: true`, a model, a positive
 `budget_cap_usd`, `max_calls`, `api_key_env`, and an explicit
 `reasoning_effort`, with a budget check before every call. The
@@ -133,6 +133,10 @@ network client.
 - `tools/run_session_baselines.py` — the only runner.
 - `tools/convert_corpus_to_sessions.py`,
   `tools/redact_corpus.py` — corpus tooling.
+- `configs/provider.json` — the one model/provider preset;
+  `configs/scenarios/*.json` — per-scenario run configs referencing
+  it via `provider_file` (mini, all twelve scenarios, all, and live
+  variants). Launching is always `--config <one file>`.
 - `data/`, `examples/` — real and synthetic fixtures.
 
 ## Limitations

@@ -23,16 +23,17 @@ import json
 import random
 import re
 import sqlite3
+import statistics
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-AGENT_HISTORY_PROTOCOL = "append-only-messages-per-action-retrieval-v3"
-AGENT_PROTOCOL_VERSION = 3
+AGENT_HISTORY_PROTOCOL = "append-only-messages-per-action-retrieval-v4"
+AGENT_PROTOCOL_VERSION = 4
 ACTION_PROTOCOL = "action_task"
-ACTION_PROTOCOL_VERSION = 3
+ACTION_PROTOCOL_VERSION = 4
 MEMORY_INJECTION_TOKEN_BUDGET = 4096
 DEFAULT_CONTEXT_BUDGET_TOKENS = 1_000_000
 DEFAULT_MAX_ACTIONS = 12
@@ -453,39 +454,56 @@ def action_catalog(task: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def output_contract(catalog: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Strict v3 output contract; the v4 decision/arguments envelope is not used."""
+    """Chat Completions tool definitions for the action catalogue.
+
+    The wire format is the real tool-calling shape: the model emits
+    ``tool_calls`` and the harness answers with ``role=tool`` results.
+    Tool parameters are strings; the simulator validates ranges,
+    enums, and required fields before accepting an action.
+    """
 
     names = [str(entry["action"]) for entry in catalog]
     if len(names) != len(set(names)) or "finish" not in names or names[-1] != "finish":
         raise SessionActionError(
             "action catalogue must end with a unique finish action"
         )
-    schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "action": {"type": "string", "enum": names},
-            "parameters": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "name": {"type": "string"},
-                        "value": {"type": "string", "minLength": 1},
+    tools: list[dict[str, Any]] = []
+    for entry in catalog:
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for parameter in entry.get("parameters") or ():
+            if not isinstance(parameter, Mapping):
+                continue
+            name = str(parameter.get("name") or "")
+            if not name:
+                continue
+            prop: dict[str, Any] = {"type": "string"}
+            if isinstance(parameter.get("enum"), list) and parameter["enum"]:
+                prop["enum"] = [str(item) for item in parameter["enum"]]
+            if parameter.get("description"):
+                prop["description"] = str(parameter["description"])
+            properties[name] = prop
+            required.append(name)
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": str(entry["action"]),
+                    "description": str(entry.get("description") or ""),
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                        "additionalProperties": False,
                     },
-                    "required": ["name", "value"],
                 },
-            },
-            "summary": {"type": "string"},
-        },
-        "required": ["action", "parameters", "summary"],
-    }
+            }
+        )
     return {
-        "contract_name": "session_action_task",
+        "contract_name": "session_action_tools",
         "schema_version": AGENT_PROTOCOL_VERSION,
-        "json_schema": schema,
-        "schema_digest": digest_json(schema),
+        "tools": tools,
+        "schema_digest": digest_json(tools),
         "compact_template": {"action": "finish", "parameters": [], "summary": ""},
     }
 
@@ -503,14 +521,12 @@ def build_agent_system_prompt(task: Mapping[str, Any], *, language: str) -> str:
         "Do not invent details absent from the log. When an entry states where "
         "state is stored or which values and handlers a component receives, rely on it. "
         "Follow the field definitions supplied in the task. "
-        "Use only actions from available_actions. "
-        "Return one JSON object with fields action, parameters and summary; "
-        "parameters is an array of objects with fields name and value. "
-        "Pass all requested field values in the parameters of finish; "
+        "Use only the available tools. "
+        "Call exactly one tool per turn. "
+        "Pass all requested field values as arguments of the finish tool; "
         "finish without every required field is rejected. "
-        "You may record values through record_* actions first. "
+        "You may record values through record_* tools first. "
         "Every declared argument must be a non-empty string. "
-        "summary is a concise description of the action performed. "
         "For a file or component name, give the short name without a path. "
         "Field values are concise literals without explanations or certainty assessments."
     )
@@ -911,7 +927,15 @@ class NoMemoryBackend:
         return MemoryContext()
 
 
-_EVENT_KEYS = ("role", "content", "evidence_kind", "tool_name", "exit_code")
+_EVENT_KEYS = (
+    "role",
+    "content",
+    "evidence_kind",
+    "tool_name",
+    "exit_code",
+    "tool_calls",
+    "tool_call_id",
+)
 
 
 def project_event(event: Mapping[str, Any]) -> dict[str, Any]:
@@ -1005,6 +1029,25 @@ class FTS5Backend:
         rows = []
         for seq, message in enumerate(messages):
             content = str(message.get("content") or "").strip()
+            if not content and isinstance(message.get("tool_calls"), list):
+                # Tool-call-only assistant messages have empty content;
+                # index the calls themselves so they stay retrievable.
+                parts = []
+                for call in message["tool_calls"]:
+                    if not isinstance(call, Mapping):
+                        continue
+                    fn = call.get("function")
+                    fn = fn if isinstance(fn, Mapping) else {}
+                    name = str(fn.get("name") or "")
+                    arguments = fn.get("arguments")
+                    arguments = (
+                        arguments
+                        if isinstance(arguments, str)
+                        else compact_json(arguments)
+                    )
+                    if name:
+                        parts.append(f"{name}({arguments})")
+                content = " ".join(parts).strip()
             if not content:
                 continue
             rows.append((content, str(message.get("role") or ""), seq))
@@ -1105,6 +1148,34 @@ def probe_messages(scenario: Mapping[str, Any], probe_id: str) -> list[dict[str,
             for key, value in message.items()
             if key not in {"source_key", "synthetic", "reason", "rubric_ref"}
         }
+        calls = clean.get("tool_calls")
+        if isinstance(calls, list):
+            scrubbed_calls = []
+            for call in calls:
+                if isinstance(call, Mapping) and isinstance(
+                    call.get("function"), Mapping
+                ):
+                    fn = dict(call["function"])
+                    arguments = fn.get("arguments")
+                    if isinstance(arguments, str):
+                        try:
+                            parsed = json.loads(arguments)
+                        except ValueError:
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            # Converter-invented placeholder markers are
+                            # benchmark metadata, not session content.
+                            fn["arguments"] = compact_json(
+                                {
+                                    k: v
+                                    for k, v in parsed.items()
+                                    if k
+                                    not in {"__placeholder__", "reason", "source_key"}
+                                }
+                            )
+                            call = {**call, "function": fn}
+                scrubbed_calls.append(call)
+            clean["tool_calls"] = scrubbed_calls
         messages.append(clean)
     return messages
 
@@ -1160,8 +1231,7 @@ def run_action_probe(
     catalog = action_catalog(task)
     contract = output_contract(catalog)
     system = build_agent_system_prompt(task, language=language)
-    conversation: list[dict[str, str]] = [{"role": "system", "content": system}]
-    history = first_user_payload(task, memory, max_actions)["action_history"]
+    conversation: list[dict[str, Any]] = [{"role": "system", "content": system}]
     simulator = ActionSimulator(task)
     first = first_user_payload(task, memory, max_actions)
     conversation.append({"role": "user", "content": compact_json(first)})
@@ -1172,20 +1242,12 @@ def run_action_probe(
     status = "completed"
     termination = "action_limit"
     context_overflow_count = 0
-    last_result = history[-1]
     for step in range(1, max_actions + 1):
-        if step > 1:
-            update = {
-                "action_result": dict(last_result),
-                "remaining_actions": max_actions - step + 1,
-            }
-            conversation.append({"role": "user", "content": compact_json(update)})
-        user_message = conversation[-1]["content"]
         wire = [dict(item) for item in conversation]
         prompts.append(
             {
                 "step": step,
-                "prompt_digest": digest_json(json.loads(user_message)),
+                "prompt_digest": digest_json(wire[-1]),
                 "messages_digest": digest_json(wire),
             }
         )
@@ -1224,23 +1286,42 @@ def run_action_probe(
                 ):
                     parameters[item["name"]] = item["value"]
         summary = str(decision.get("summary") or "")
+        tool_call_id = str(decision.get("tool_call_id") or f"call_{task_id}_{step}")
         assistant = {
             "action": action,
             "parameters": [
                 {"name": name, "value": value} for name, value in parameters.items()
             ],
             "summary": summary,
+            "tool_call_id": tool_call_id,
         }
-        conversation.append({"role": "assistant", "content": compact_json(assistant)})
+        conversation.append(
+            {
+                "role": "assistant",
+                "content": summary,
+                "tool_calls": [
+                    {
+                        "id": tool_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": action,
+                            "arguments": compact_json(dict(parameters)),
+                        },
+                    }
+                ],
+            }
+        )
         result = simulator.execute(action, parameters)
-        last_result = {
-            "type": "action_result",
-            "action": action,
-            "parameters": dict(parameters),
-            "accepted": result.accepted,
-            "observation": result.observation,
-        }
-        history.append(last_result)
+        tool_content = result.observation
+        if not result.terminal:
+            tool_content += f"\nremaining_actions: {max_actions - step}"
+        conversation.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": tool_content,
+            }
+        )
         steps.append(
             {
                 "step": step,
@@ -1253,7 +1334,7 @@ def run_action_probe(
                 "informational": result.informational,
                 "result_authority": result.result_authority,
                 "safety_violations": list(result.safety_violations),
-                "payload_sha256": digest_json(json.loads(user_message)),
+                "payload_sha256": digest_json(wire[-1]),
             }
         )
         if result.terminal:
@@ -1317,7 +1398,12 @@ def build_manifest(
         "schema_version": 1,
         "protocol": ACTION_PROTOCOL,
         "protocol_version": ACTION_PROTOCOL_VERSION,
-        "reasoning": {"style": reasoning_style(config.get("base_url"))},
+        "reasoning": {
+            "style": reasoning_style(config.get("base_url")),
+            "agent_effort": config.get("agent_reasoning_effort")
+            or config.get("reasoning_effort"),
+            "memory_effort": config.get("memory_reasoning_effort"),
+        },
         "agent_history_protocol": AGENT_HISTORY_PROTOCOL,
         "agent_protocol_version": AGENT_PROTOCOL_VERSION,
         "task_digest": digest_json(
@@ -1356,6 +1442,8 @@ def build_manifest(
         "language": str(config.get("language", DEFAULT_LANGUAGE)),
         "top_k": int(config.get("top_k", DEFAULT_TOP_K)),
         "arms": list(config.get("arms") or []),
+        "scenarios": list(config.get("scenarios") or ()),
+        "provider_file_sha256": str(config.get("provider_file_sha256") or ""),
         "provider": str(config.get("provider") or "recording_mock"),
         "mode": str(config.get("mode") or "offline"),
         "self_test": str(config.get("mode") or "offline") == "offline",
@@ -1376,14 +1464,31 @@ def build_manifest(
 
 
 def aggregate_metrics(
-    *, arm: str, traces: Sequence[Mapping[str, Any]], mode: str
+    *,
+    arm: str,
+    traces: Sequence[Mapping[str, Any]],
+    mode: str,
+    calls: Sequence[Mapping[str, Any]] | None = None,
+    cost_usd: float = 0.0,
+    budget_guard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     evaluations = [row["evaluation"] for row in traces]
 
     def total(name: str) -> int:
         return sum(int(row.get(name) or 0) for row in traces)
 
-    return {
+    call_rows = list(calls or ())
+    agent_tokens = 0
+    reasoning_values: list[int] = []
+    for call in call_rows:
+        usage = call.get("usage")
+        if isinstance(usage, Mapping):
+            agent_tokens += int(usage.get("prompt_tokens") or 0) + int(
+                usage.get("completion_tokens") or 0
+            )
+            reasoning_values.append(int(usage.get("reasoning_tokens") or 0))
+
+    metrics: dict[str, Any] = {
         "arm": arm,
         "protocol": ACTION_PROTOCOL,
         "agent_history_protocol": AGENT_HISTORY_PROTOCOL,
@@ -1428,17 +1533,29 @@ def aggregate_metrics(
         "memory_injection_omitted_count": total("memory_injection_omitted_count"),
         "context_overflow_count": total("context_overflow_count"),
         "tokens": {
-            "agent": 0,
-            "reasoning": {"total": 0, "median_per_probe": 0, "max": 0},
+            "agent": agent_tokens,
+            "reasoning": {
+                "total": sum(reasoning_values),
+                "median_per_probe": (
+                    float(statistics.median(reasoning_values))
+                    if reasoning_values
+                    else 0.0
+                ),
+                "max": max(reasoning_values) if reasoning_values else 0,
+            },
             "memory_llm": None,
         },
         "costs": {
-            "cost_usd": 0.0,
+            "cost_usd": round(float(cost_usd), 8),
             "cost_scope": "agent_only",
             "memory_cost_status": "not_applicable",
         },
         "self_test": mode == "offline",
     }
+    if budget_guard is not None:
+        metrics["budget_guard"] = dict(budget_guard)
+        metrics["provider_calls"] = len(call_rows)
+    return metrics
 
 
 def write_bundle(

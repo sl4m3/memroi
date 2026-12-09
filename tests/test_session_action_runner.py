@@ -27,11 +27,11 @@ from harness.session_action_providers import (  # noqa: E402
 )
 from tools import run_session_baselines as runner  # noqa: E402
 
-CONFIG = ROOT / "examples" / "session-baselines" / "mini.json"
+CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 BUNDLE_FILES = ("manifest.json", "metrics.json", "probes.jsonl", "calls.jsonl")
 FROZEN_HASHES = {
     "data/memory-lifecycle-2026-11-22/corpus.json": "08629003dc847e3fa749beb110077c85f429bbf5d04425dfec7ece33c35c919f",
-    "data/memory-lifecycle-2026-11-22/sessions.json": "5d0bcfde43c850e517f54db7c23ac452e61b880519abaebfe9806f65a8d1a1e3",
+    "data/memory-lifecycle-2026-11-22/sessions.json": "48ede580537ae49b319eaf3bf773b1da87b2e2bee1a78b6f6b303ffabc7a94e9",
     "data/memory-lifecycle-2026-11-22/rubric.json": "fca313eb818bbe522c59572ed353d4d49fced7176911a6900bf0b2c033169fc7",
     "examples/mini-15-rounds/corpus.json": "6d924078283abc1c8eea3f7bc0d905b617c4dfce0e8e216508809664912477e5",
     "examples/mini-15-rounds/sessions.json": "fcb902fdda8d123c53665bb78e8dafc581c16a6070badcbaeb112e15d018eb1f",
@@ -96,6 +96,7 @@ def test_real_corpus_raw_history_fits_model_context_window(tmp_path: Path) -> No
         sessions="data/memory-lifecycle-2026-11-22/sessions.json",
         rubric="data/memory-lifecycle-2026-11-22/rubric.json",
         out_dir=str(tmp_path),
+        scenarios=None,
     )
     jobs, _, _ = runner.build_jobs(config)
     assert len(jobs) == 24
@@ -105,20 +106,20 @@ def test_real_corpus_raw_history_fits_model_context_window(tmp_path: Path) -> No
             job["events"], context_budget_tokens=sab.DEFAULT_CONTEXT_BUDGET_TOKENS
         ).recall("query")
         peak = max(peak, memory.tokens)
-    assert peak == 305_429
+    assert peak == 209_665
     assert peak < sab.DEFAULT_CONTEXT_BUDGET_TOKENS
 
 
 def test_raw_history_prefix_accumulates_all_prior_stages(tmp_path: Path) -> None:
     jobs, _, _ = runner.build_jobs(config_for(tmp_path))
     by_id = {job["probe_id"]: job for job in jobs}
-    keys = {
-        probe_id: [str(event["source_key"]) for event in job["events"]]
-        for probe_id, job in by_id.items()
+    # Raw-history events are the verbatim session-message prefix.
+    assert {pid: len(job["events"]) for pid, job in by_id.items()} == {
+        "P1": 12,
+        "P2": 23,
+        "P3": 23,
     }
-    assert keys["P1"] == [str(number) for number in range(1, 10)]
-    assert keys["P2"] == [str(number) for number in range(1, 19)]
-    assert keys["P3"] == [str(number) for number in range(1, 19)]
+    assert all(job["events"] == job["messages"] for job in by_id.values())
 
     def raw_text(probe_id: str) -> str:
         return (
@@ -153,7 +154,7 @@ def test_offline_mini_raw_history_item_counts_and_other_arms_unchanged(
             row["probe_id"]: row["memory_injected_item_count"]
             for row in bundle["probes"]
         }
-    assert counts["raw_history"] == {"P1": 9, "P2": 18, "P3": 18}
+    assert counts["raw_history"] == {"P1": 12, "P2": 23, "P3": 23}
     assert counts["no_memory"] == {"P1": 0, "P2": 0, "P3": 0}
     assert counts["sqlite_fts5"] == {"P1": 8, "P2": 8, "P3": 8}
     for arm in ("no_memory", "sqlite_fts5"):
@@ -193,14 +194,11 @@ def test_offline_mini_produces_three_verified_bundles(
         assert len(bundle["probes"]) == 3
         assert len(bundle["calls"]) >= 3
         assert all(call["cost_usd"] == 0.0 for call in bundle["calls"])
-        assert all(call["mode"] == "strict_json_schema" for call in bundle["calls"])
-        assert all(
-            call["response_format"] == {"type": "json_schema"}
-            for call in bundle["calls"]
-        )
+        assert all(call["mode"] == "tool_calls" for call in bundle["calls"])
+        assert all(call.get("tool_count", 0) > 0 for call in bundle["calls"])
         first_call = bundle["calls"][0]
         assert first_call["messages"] == bundle["probes"][0]["conversation"][:2]
-        assert all(item["agent_protocol_version"] == 3 for item in bundle["calls"])
+        assert all(item["agent_protocol_version"] == 4 for item in bundle["calls"])
 
 
 def test_budget_guard_checks_before_each_call(tmp_path: Path) -> None:
@@ -266,9 +264,11 @@ def test_live_mode_requires_explicit_gates(tmp_path: Path, monkeypatch) -> None:
         runner.validate_config(live)
     live["allow_live"] = True
     live["budget_cap_usd"] = 1.0
+    live["reasoning_effort"] = None
     with pytest.raises(sab.SessionActionError, match="reasoning_effort"):
         runner.validate_config(live)
     live["reasoning_effort"] = "low"
+    live["max_calls"] = 36
     live["api_key_env"] = "MEMROI_TEST_MISSING_KEY"
     monkeypatch.delenv("MEMROI_TEST_MISSING_KEY", raising=False)
     with pytest.raises(sab.SessionActionError, match="environment variable"):
@@ -276,7 +276,7 @@ def test_live_mode_requires_explicit_gates(tmp_path: Path, monkeypatch) -> None:
     assert called == []
 
 
-def test_live_provider_rejects_v4_envelope(monkeypatch) -> None:
+def test_live_provider_rejects_text_only_response(monkeypatch) -> None:
     from harness.session_action_providers import (
         OpenAICompatibleChatProvider,
         ProviderError,
@@ -320,7 +320,7 @@ def test_live_provider_rejects_v4_envelope(monkeypatch) -> None:
         api_key_env="MEMROI_TEST_DUMMY_KEY",
         guard=BudgetGuard(max_calls=2, budget_cap_usd=1.0),
     )
-    with pytest.raises(ProviderError, match="v4"):
+    with pytest.raises(ProviderError, match="no tool calls"):
         provider.act(
             [
                 {
@@ -350,9 +350,14 @@ def _fake_success_body() -> dict:
         "choices": [
             {
                 "message": {
-                    "content": json.dumps(
-                        {"action": "finish", "parameters": [], "summary": "done"}
-                    )
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_test",
+                            "type": "function",
+                            "function": {"name": "finish", "arguments": "{}"},
+                        }
+                    ],
                 },
                 "finish_reason": "stop",
             }
@@ -419,7 +424,9 @@ def test_live_payload_has_route_reasoning_and_usage(monkeypatch) -> None:
     }
     assert payload["reasoning"] == {"effort": "low"}
     assert "reasoning_effort" not in payload
-    assert payload["response_format"]["type"] == "json_schema"
+    assert payload["tool_choice"] == "auto"
+    assert payload["tools"]
+    assert "response_format" not in payload
     assert payload["max_tokens"] == 4096
     record = provider.records[-1]
     assert record["reasoning_style"] == "nested_openrouter"
@@ -440,7 +447,87 @@ def test_live_payload_has_route_reasoning_and_usage(monkeypatch) -> None:
     flat.act(messages, task_id="P1", step=1, output_contract=contract)
     assert captured[0]["reasoning_effort"] == "low"
     assert "reasoning" not in captured[0]
+    assert "prompt_cache_key" not in captured[0]
+    assert "prompt_cache_key" not in flat.records[-1]
     assert flat.records[-1]["reasoning_style"] == "flat"
+
+
+def test_prompt_cache_key_is_stable_per_task_within_a_run(monkeypatch) -> None:
+    from harness.session_action_providers import OpenAICompatibleChatProvider
+
+    monkeypatch.setenv("MEMROI_CACHE_KEY_TEST", "dummy-key")
+    captured: list[dict] = []
+
+    def fake_urlopen(request: object, timeout: object = None) -> _FakeResponse:
+        captured.append(json.loads(request.data.decode("utf-8")))  # type: ignore[attr-defined]
+        return _FakeResponse(_fake_success_body())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    task, contract = _mini_task_and_contract()
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://api.meta.ai/v1",
+        model="muse-ember-1.1",
+        api_key_env="MEMROI_CACHE_KEY_TEST",
+        guard=BudgetGuard(max_calls=3, budget_cap_usd=1.0),
+        reasoning_effort="low",
+        prompt_cache_key=True,
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    provider.act(messages, task_id="P1", step=2, output_contract=contract)
+    provider.act(messages, task_id="P2", step=1, output_contract=contract)
+    keys = [payload["prompt_cache_key"] for payload in captured]
+    assert keys[0] == keys[1]  # same probe: same backend, prefix stays cached
+    assert keys[2] != keys[0]  # different probe: different prefix, own key
+    assert provider.records[-1]["prompt_cache_key"] == keys[2]
+
+
+def test_live_provider_prices_cached_input_tokens_separately(monkeypatch) -> None:
+    from harness.session_action_providers import OpenAICompatibleChatProvider
+
+    monkeypatch.setenv("MEMROI_CACHE_TEST_KEY", "dummy-key")
+    body = _fake_success_body()
+    body["usage"] = {
+        "prompt_tokens": 1000,
+        "completion_tokens": 100,
+        "prompt_tokens_details": {"cached_tokens": 800},
+        "completion_tokens_details": {"reasoning_tokens": 0},
+    }
+    monkeypatch.setattr(
+        "urllib.request.urlopen", lambda req, timeout=None: _FakeResponse(body)
+    )
+    task, contract = _mini_task_and_contract()
+    provider = OpenAICompatibleChatProvider(
+        base_url="https://api.meta.ai/v1",
+        model="muse-ember-1.1",
+        api_key_env="MEMROI_CACHE_TEST_KEY",
+        guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0),
+        reasoning_effort="low",
+        input_rate=0.07,
+        cached_input_rate=0.002,
+        output_rate=0.35,
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+    provider.act(messages, task_id="P1", step=1, output_contract=contract)
+    record = provider.records[-1]
+    assert record["usage"]["cached_tokens"] == 800
+    expected = (200 * 0.07 + 800 * 0.002 + 100 * 0.35) / 1_000_000
+    assert record["cost_usd"] == pytest.approx(expected)
+    assert provider.guard.spent_usd == pytest.approx(expected)
 
 
 def test_live_retries_once_without_reasoning_on_http_400(monkeypatch) -> None:
@@ -491,17 +578,21 @@ def test_live_retries_once_without_reasoning_on_http_400(monkeypatch) -> None:
     assert provider.guard.calls == 1
 
 
-def test_action_json_is_parsed_from_prose_thought_and_code_fence(monkeypatch) -> None:
+def test_tool_call_arguments_are_parsed_in_supported_forms(monkeypatch) -> None:
     from harness.session_action_providers import OpenAICompatibleChatProvider
 
     monkeypatch.setenv("MEMROI_PARSE_TEST_KEY", "dummy-key")
     task, contract = _mini_task_and_contract()
-    action = {"action": "finish", "parameters": [], "summary": "done"}
-    raw = json.dumps(action)
-    contents = [
-        "Recorded the diarizer; submitting now.\n\n" + raw,
-        "<thought>internal reasoning</thought>" + raw,
-        "```json\n" + raw + "\n```",
+    expected = {
+        "action": "finish",
+        "parameters": [{"name": "count", "value": "3"}],
+        "summary": "done",
+        "tool_call_id": "call_test",
+    }
+    argument_forms = [
+        json.dumps({"count": "3"}),
+        {"count": "3"},
+        {"count": 3},
     ]
     provider = OpenAICompatibleChatProvider(
         base_url="https://openrouter.ai/api/v1",
@@ -518,22 +609,41 @@ def test_action_json_is_parsed_from_prose_thought_and_code_fence(monkeypatch) ->
             ),
         }
     ]
-    for content in contents:
+    for arguments in argument_forms:
         monkeypatch.setattr(
             "urllib.request.urlopen",
-            lambda request, timeout=None, body=content: _FakeResponse(
-                {"choices": [{"message": {"content": body}, "finish_reason": "stop"}]}
+            lambda request, timeout=None, args=arguments: _FakeResponse(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "done",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_test",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "finish",
+                                            "arguments": args,
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ]
+                }
             ),
         )
         assert (
             provider.act(messages, task_id="P1", step=1, output_contract=contract)
-            == action
+            == expected
         )
     assert len(provider.records) == 3
     assert all(row["status"] == "ok" for row in provider.records)
 
 
-def test_length_finish_reason_does_not_mask_invalid_action_json(monkeypatch) -> None:
+def test_length_finish_reason_does_not_mask_invalid_tool_arguments(monkeypatch) -> None:
     from harness.session_action_providers import (
         OpenAICompatibleChatProvider,
         ProviderError,
@@ -547,7 +657,19 @@ def test_length_finish_reason_does_not_mask_invalid_action_json(monkeypatch) -> 
             {
                 "choices": [
                     {
-                        "message": {"content": '{"action": "finish", "parameters": ['},
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_test",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": '{"deployment_window": ',
+                                    },
+                                }
+                            ],
+                        },
                         "finish_reason": "length",
                     }
                 ]
@@ -736,17 +858,17 @@ def test_transient_http_error_stops_after_two_retries(monkeypatch) -> None:
 def test_live_config_provides_live_constants_and_derived_max_calls(
     tmp_path: Path, monkeypatch
 ) -> None:
-    config = runner.load_config(
-        ROOT / "examples/session-baselines/mini-live-no-memory.json"
-    )
+    config = runner.load_config(ROOT / "configs/scenarios/mini-live.json")
     assert config["provider"] == "openai_compatible"
     assert config["model"] == "muse-ember-1.1"
     assert config["base_url"] == "https://api.meta.ai/v1"
     assert config["route"] is None
     assert config["allow_fallbacks"] is False
     assert config["reasoning_effort"] == "low"
+    assert config["agent_reasoning_effort"] == "low"
+    assert config["memory_reasoning_effort"] == "minimal"
     assert config["temperature"] == 0.0
-    assert config["timeout_s"] == 120.0
+    assert config["timeout_s"] == 300.0
     assert config["max_output_tokens"] == 4096
     assert config["max_actions"] == 12
     assert config["context_budget_tokens"] == 1_000_000
@@ -757,9 +879,7 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
     assert config["sessions"].endswith("examples/mini-15-rounds/sessions.json")
     assert config["arms"] == ["no_memory"]
     assert config["max_calls"] is None
-    real = runner.load_config(
-        ROOT / "examples/session-baselines/real-live-no-memory.json"
-    )
+    real = runner.load_config(ROOT / "configs/scenarios/all-live.json")
     assert real["sessions"].endswith("data/memory-lifecycle-2026-11-22/sessions.json")
 
     monkeypatch.setenv("MODEL_API_KEY", "dummy-env-key")
@@ -778,9 +898,7 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
 
 
 def test_config_overlay_overrides_default_values(tmp_path: Path) -> None:
-    base = runner.load_config(
-        ROOT / "examples/session-baselines/mini-live-no-memory.json"
-    )
+    base = runner.load_config(ROOT / "configs/scenarios/mini-live.json")
     assert base["reasoning_effort"] == "low"
     overlay = dict(base)
     overlay.update(
@@ -789,6 +907,8 @@ def test_config_overlay_overrides_default_values(tmp_path: Path) -> None:
             "out_dir": str(tmp_path),
             "model": "other-model",
             "reasoning_effort": "minimal",
+            "agent_reasoning_effort": "minimal",
+            "provider_file": str(ROOT / "configs/provider.json"),
         }
     )
     path = tmp_path / "overlay.json"
@@ -807,9 +927,7 @@ def test_token_file_fallback_never_leaks_into_artifacts(
     token_file = tmp_path / "token.txt"
     token_file.write_text(token_value + "\n", encoding="utf-8")
     monkeypatch.delenv("MODEL_API_KEY", raising=False)
-    config = runner.load_config(
-        ROOT / "examples/session-baselines/mini-live-no-memory.json"
-    )
+    config = runner.load_config(ROOT / "configs/scenarios/mini-live.json")
     config["provider_token_file"] = str(token_file)
     config["out_dir"] = str(tmp_path / "runs")
     monkeypatch.setattr(
@@ -826,6 +944,92 @@ def test_token_file_fallback_never_leaks_into_artifacts(
         assert token_value not in path.read_text(encoding="utf-8")
     assert token_value not in json.dumps(summary)
     assert token_value not in json.dumps(config)
+
+
+def test_provider_file_merge_and_scenario_filter() -> None:
+    config = runner.load_config(ROOT / "configs/scenarios/I1.json")
+    # Model constants come from configs/provider.json via provider_file.
+    assert config["model"] == "muse-ember-1.1"
+    assert config["base_url"] == "https://api.meta.ai/v1"
+    assert config["provider_file_sha256"]
+    assert config["scenarios"] == ["I1"]
+    jobs, _, _ = runner.build_jobs(config)
+    assert [job["probe_id"] for job in jobs] == ["I1-P1", "I1-P2"]
+
+
+def test_unknown_scenario_filter_is_rejected(tmp_path: Path) -> None:
+    config = config_for(tmp_path, scenarios=["ZZ9"])
+    with pytest.raises(runner.SessionActionError, match="unknown scenarios"):
+        runner.build_jobs(config)
+
+
+def test_ensure_api_key_missing_token_file_is_a_config_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("MODEL_API_KEY", raising=False)
+    config = {
+        "mode": "live",
+        "api_key_env": "MODEL_API_KEY",
+        "provider_token_file": str(tmp_path / "does-not-exist.token"),
+    }
+    with pytest.raises(runner.SessionActionError, match="not readable"):
+        runner.ensure_api_key(config)
+
+
+def test_aggregate_metrics_sums_tokens_and_cost_from_calls() -> None:
+    trace = {
+        "probe_id": "P1",
+        "evaluation": {
+            "success": True,
+            "correct_field_count": 1,
+            "field_statuses": {"f": "correct"},
+            "manual_review_fields": [],
+            "incorrect_fields": [],
+            "forbidden_current_fields": [],
+        },
+        "action_count": 1,
+        "invalid_action_count": 0,
+        "repeat_count": 0,
+        "termination_reason": "model_finish",
+        "steps": [{"payload_sha256": "x"}],
+        "memory_injection_tokens": 0,
+        "memory_injected_item_count": 0,
+        "memory_injection_omitted_count": 0,
+        "context_overflow_count": 0,
+    }
+    calls = [
+        {
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "reasoning_tokens": 5,
+            }
+        },
+        {
+            "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 10,
+                "reasoning_tokens": 15,
+            }
+        },
+    ]
+    metrics = sab.aggregate_metrics(
+        arm="raw_history",
+        traces=[trace],
+        mode="live",
+        calls=calls,
+        cost_usd=0.001234567,
+        budget_guard={"calls": 2},
+    )
+    assert metrics["tokens"]["agent"] == 180
+    assert metrics["tokens"]["reasoning"] == {
+        "total": 20,
+        "median_per_probe": 10.0,
+        "max": 15,
+    }
+    assert metrics["costs"]["cost_usd"] == 0.00123457
+    assert metrics["budget_guard"] == {"calls": 2}
+    assert metrics["provider_calls"] == 2
 
 
 def test_provider_error_is_isolated_to_one_probe(tmp_path: Path, monkeypatch) -> None:

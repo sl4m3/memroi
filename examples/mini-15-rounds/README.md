@@ -26,7 +26,7 @@ The mini fixture runs through the action-task session baselines
 
 ```bash
 python tools/run_session_baselines.py \
-  --config examples/session-baselines/mini.json
+  --config configs/scenarios/mini.json
 ```
 
 Each of the three arms (`no_memory`, `raw_history`, `sqlite_fts5`)

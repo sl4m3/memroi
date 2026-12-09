@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "provider_file": "../provider.json",
+  "name": "K1",
+  "out_dir": "../memroi-runs/K1",
+  "corpus": "data/memory-lifecycle-2026-11-22/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22/rubric.json",
+  "mode": "offline",
+  "provider": "recording_mock",
+  "allow_live": false,
+  "arms": [
+    "no_memory",
+    "raw_history",
+    "sqlite_fts5"
+  ],
+  "language": "en",
+  "max_actions": 12,
+  "context_budget_tokens": 1000000,
+  "memory_injection_budget_tokens": 4096,
+  "top_k": 8,
+  "budget_cap_usd": "0.00",
+  "mock_reject_probe_ids": [],
+  "scenarios": [
+    "K1"
+  ]
+}

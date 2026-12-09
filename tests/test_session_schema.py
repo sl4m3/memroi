@@ -394,14 +394,14 @@ def test_turns_and_checkpoints_align(suite: str) -> None:
         turns = scenario["turns"]
         assert turns[0]["message_start"] == 0
         assert turns[-1]["message_end"] == len(messages)
-        ends: dict[str, int] = {}
+        bounds: dict[str, tuple[int, int]] = {}
         previous_end = 0
         for turn in turns:
             start, end = turn["message_start"], turn["message_end"]
             assert start == previous_end and start < end
             assert messages[start]["role"] == "user"
             assert all(m["role"] != "user" for m in messages[start + 1 : end])
-            ends[turn["turn_id"]] = end
+            bounds[turn["turn_id"]] = (start, end)
             previous_end = end
 
         legacy_stage_events = {
@@ -411,7 +411,8 @@ def test_turns_and_checkpoints_align(suite: str) -> None:
         assert {c["probe_id"] for c in scenario["checkpoints"]} == probe_ids
         for checkpoint in scenario["checkpoints"]:
             count = checkpoint["message_count"]
-            assert ends[checkpoint["turn_id"]] == count
+            start, end = bounds[checkpoint["turn_id"]]
+            assert start < count <= end
             assert count >= legacy_stage_events[checkpoint["stage_id"]]
             assert not _replay_pending(messages[:count])
 
@@ -535,8 +536,8 @@ def test_loader_rejects_gold_and_broken_links() -> None:
         validate_sessions(dangling)
 
     bad_checkpoint = copy.deepcopy(good)
-    bad_checkpoint["scenarios"][0]["checkpoints"][0]["message_count"] = 3
-    with pytest.raises(ValueError, match="not at a turn boundary"):
+    bad_checkpoint["scenarios"][0]["checkpoints"][0]["message_count"] = 5
+    with pytest.raises(ValueError, match="not inside its turn"):
         validate_sessions(bad_checkpoint)
 
     bad_session = copy.deepcopy(good)

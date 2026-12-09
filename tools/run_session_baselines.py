@@ -1,6 +1,6 @@
 """CLI for offline-first action-task session baselines.
 
-Usage: python tools/run_session_baselines.py --config examples/session-baselines/mini.json
+Usage: python tools/run_session_baselines.py --config configs/scenarios/mini.json
 
 The default mode is offline: no network client is constructed and no paid call
 can be made. Live mode requires every explicit gate described in the config.
@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import statistics
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -41,7 +40,6 @@ from harness.session_action_baselines import (  # noqa: E402
     frozen_task,
     iter_corpus_probes,
     load_json,
-    prefix_events,
     probe_messages,
     retrieval_query,
     run_action_probe,
@@ -79,6 +77,8 @@ DEFAULTS: dict[str, Any] = {
     "max_actions": DEFAULT_MAX_ACTIONS,
     "max_output_tokens": 4096,
     "reasoning_effort": None,
+    "agent_reasoning_effort": None,
+    "memory_reasoning_effort": None,
     "route": None,
     "allow_fallbacks": False,
     "temperature": 0.0,
@@ -95,6 +95,9 @@ DEFAULTS: dict[str, Any] = {
     "provider_rpm": None,
     "provider_tpm": None,
     "provider_token_file": None,
+    "prompt_cache_key": False,
+    "scenarios": None,
+    "provider_file_sha256": "",
 }
 
 
@@ -103,13 +106,46 @@ def resolve_config_path(value: str | Path) -> Path:
     return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
 
 
+def _resolve_provider_file(ref: str, config_path: str | Path) -> Path:
+    ref_path = Path(ref).expanduser()
+    if ref_path.is_absolute():
+        candidates = [ref_path]
+    else:
+        candidates = [
+            (Path(config_path).expanduser().resolve().parent / ref_path),
+            ROOT / ref_path,
+            Path.cwd() / ref_path,
+        ]
+    found = next((c for c in candidates if c.is_file()), None)
+    if found is None:
+        raise SessionActionError(f"provider_file not found: {ref}")
+    return found
+
+
 def load_config(path: str | Path) -> dict[str, Any]:
-    """Load one self-contained run config over the built-in defaults."""
+    """Load a run config, merging its optional ``provider_file`` underneath.
+
+    Scenario keys win over provider keys. The provider file holds model
+    and connection constants (model, base URL, rates, reasoning, token
+    file, quota); the scenario config holds data, arms, mode, and budgets.
+    """
 
     overlay = load_json(path)
     config = dict(DEFAULTS)
+    provider_ref = overlay.get("provider_file")
+    if provider_ref is not None:
+        if not isinstance(provider_ref, str) or not provider_ref.strip():
+            raise SessionActionError("provider_file must be a non-empty string")
+        provider_path = _resolve_provider_file(provider_ref, path)
+        config.update(load_json(provider_path))
+        config["provider_file_sha256"] = digest_file(provider_path)
     config.update(overlay)
     canonicalize_token_file_key(config)
+    # Memory backends in this contour are local and make no model calls:
+    # reasoning effort belongs to the agent alone. Accept the explicit
+    # agent_* name from provider/scenario configs.
+    if config.get("agent_reasoning_effort") is not None:
+        config["reasoning_effort"] = config["agent_reasoning_effort"]
     config["mode"] = str(config["mode"])
     if "provider" not in overlay:
         config["provider"] = (
@@ -123,6 +159,20 @@ def load_config(path: str | Path) -> dict[str, Any]:
     config["arms"] = [arm for arm in config["arms"] if arm in VALID_ARMS]
     if not config["arms"]:
         raise SessionActionError("no valid arms in config")
+    if config.get("scenarios") is not None:
+        raw_scenarios = config["scenarios"]
+        if (
+            not isinstance(raw_scenarios, (list, tuple))
+            or isinstance(raw_scenarios, (str, bytes))
+            or not raw_scenarios
+            or any(
+                not isinstance(item, str) or not item.strip() for item in raw_scenarios
+            )
+        ):
+            raise SessionActionError(
+                "scenarios must be a non-empty list of scenario ids"
+            )
+        config["scenarios"] = [item.strip() for item in raw_scenarios]
     config["language"] = str(config["language"])
     config["max_actions"] = int(config["max_actions"])
     config["max_output_tokens"] = int(config["max_output_tokens"])
@@ -162,7 +212,12 @@ def ensure_api_key(config: Mapping[str, Any]) -> None:
             f"{env_name} is not set and provider_token_file is missing"
         )
     path = resolve_config_path(str(token_file))
-    token = path.read_text(encoding="utf-8").strip()
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise SessionActionError(
+            f"provider token file is not readable: {path}"
+        ) from exc
     if not token:
         raise SessionActionError(f"provider token file is empty: {path}")
     os.environ[env_name] = token
@@ -239,9 +294,18 @@ def build_jobs(
     rubric_index = {str(row["id"]): row for row in rubric.get("probes") or []}
     session_index = {str(row["id"]): row for row in sessions.get("scenarios") or []}
     events_by_scenario = scenario_events(corpus)
+    wanted = config.get("scenarios")
+    wanted_set: set[str] | None = None
+    if wanted is not None:
+        unknown = [item for item in wanted if item not in events_by_scenario]
+        if unknown:
+            raise SessionActionError(f"unknown scenarios in config: {unknown}")
+        wanted_set = set(wanted)
     jobs: list[dict[str, Any]] = []
     derived = False
     for entry in iter_corpus_probes(corpus):
+        if wanted_set is not None and entry["scenario_id"] not in wanted_set:
+            continue
         probe = entry["probe"]
         probe_id = str(probe["id"])
         scenario_id = entry["scenario_id"]
@@ -269,6 +333,7 @@ def build_jobs(
             probe.get("assertion_rubric") is None
         )
         derived = derived or is_derived
+        messages = probe_messages(scenario, probe_id)
         jobs.append(
             {
                 "probe_id": probe_id,
@@ -278,12 +343,14 @@ def build_jobs(
                 "is_derived": is_derived,
                 "task": task,
                 "rubric": assertion_rubric,
-                "events": prefix_events(
-                    scenario, probe_id, events_by_scenario.get(scenario_id, [])
-                ),
-                "messages": probe_messages(scenario, probe_id),
+                # Raw history is the session prefix verbatim (including
+                # tool_calls), exactly as a real agent would have seen it.
+                "events": messages,
+                "messages": messages,
             }
         )
+    if not jobs:
+        raise SessionActionError("no probes matched the scenario filter")
     return jobs, hashes, derived
 
 
@@ -324,6 +391,7 @@ def _empty_overflow_trace(
             "forbidden_current_fields": [],
             "recorded_values": {},
             "rubric_version": 2,
+            "scoring_scope": "closed_typed_assertions_not_unrestricted_prose",
         },
     }
 
@@ -418,37 +486,14 @@ def run_arm(
         source_hashes=hashes,
         derived=derived,
     )
-    metrics = aggregate_metrics(arm=arm, traces=traces, mode=config["mode"])
-    agent_tokens = 0
-    for call in calls:
-        usage = call.get("usage") or {}
-        if isinstance(usage, Mapping):
-            agent_tokens += int(usage.get("prompt_tokens") or 0) + int(
-                usage.get("completion_tokens") or 0
-            )
-    reasoning_values: list[int] = []
-    for call in calls:
-        usage = call.get("usage") or {}
-        if isinstance(usage, Mapping):
-            reasoning_values.append(int(usage.get("reasoning_tokens") or 0))
-    metrics["tokens"] = {
-        "agent": agent_tokens,
-        "reasoning": {
-            "total": sum(reasoning_values),
-            "median_per_probe": (
-                float(statistics.median(reasoning_values)) if reasoning_values else 0.0
-            ),
-            "max": max(reasoning_values) if reasoning_values else 0,
-        },
-        "memory_llm": None,
-    }
-    metrics["costs"] = {
-        "cost_usd": round(guard.spent_usd, 8),
-        "cost_scope": "agent_only",
-        "memory_cost_status": "not_applicable",
-    }
-    metrics["budget_guard"] = guard.as_dict()
-    metrics["provider_calls"] = len(calls)
+    metrics = aggregate_metrics(
+        arm=arm,
+        traces=traces,
+        mode=config["mode"],
+        calls=calls,
+        cost_usd=guard.spent_usd,
+        budget_guard=guard.as_dict(),
+    )
     bundle = write_bundle(
         Path(config["out_dir"]) / config["name"] / arm,
         manifest=manifest,

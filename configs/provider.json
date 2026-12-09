@@ -1,0 +1,18 @@
+{
+  "model": "muse-ember-1.1",
+  "base_url": "https://api.meta.ai/v1",
+  "route": null,
+  "input_rate_usd_per_million": 0.07,
+  "cached_input_rate_usd_per_million": 0.002,
+  "output_rate_usd_per_million": 0.35,
+  "agent_reasoning_effort": "low",
+  "memory_reasoning_effort": "minimal",
+  "temperature": 0.0,
+  "timeout_s": 300,
+  "max_output_tokens": 4096,
+  "api_key_env": "MODEL_API_KEY",
+  "provider_token_file": "../ledgermind/ledgermind-platform/deploy/secrets/meta_token",
+  "provider_rpm": 150,
+  "provider_tpm": 3000000,
+  "prompt_cache_key": true
+}

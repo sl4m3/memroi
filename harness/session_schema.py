@@ -33,8 +33,9 @@ runner. A session file is a converted, read-only view of that corpus:
 ``content``, ``tool_calls`` and ``tool_call_id``. All provenance lives in the
 index-aligned ``meta`` array. Probe prompts stay in ``probes`` so memory
 ingestion can consume ``session_messages()`` without ever seeing a probe.
-Legacy stage checkpoints are preserved in ``checkpoints``, extended to the
-end of the turn so a probe never sees an interrupted tool call. Scoring
+Legacy stage checkpoints are preserved in ``checkpoints`` at the exact
+stage-boundary message count (possibly inside a turn, but never with
+pending tool calls). Scoring
 material (``expected``, ``forbidden``, rubric fields, evidence source ids)
 belongs exclusively in ``rubric.json`` and is rejected here.
 """
@@ -308,6 +309,7 @@ def validate_sessions(
         _require(isinstance(turns, list) and bool(turns), f"{sid}: no turns")
         turn_ids: set[str] = set()
         previous_end = 0
+        turn_starts: dict[str, int] = {}
         turn_ends: dict[str, int] = {}
         for index, turn in enumerate(turns):
             where = f"{sid} turn[{index}]"
@@ -330,6 +332,7 @@ def validate_sessions(
                 all(m["role"] != "user" for m in messages[start + 1 : end]),
                 f"{where}: second user message inside turn",
             )
+            turn_starts[tid] = start
             turn_ends[tid] = end
             previous_end = end
         _require(
@@ -361,8 +364,10 @@ def validate_sessions(
             tid = checkpoint["turn_id"]
             count = checkpoint["message_count"]
             _require(
-                isinstance(tid, str) and turn_ends.get(tid) == count,
-                f"{where}: message_count is not at a turn boundary",
+                isinstance(tid, str)
+                and tid in turn_starts
+                and turn_starts[tid] < count <= turn_ends[tid],
+                f"{where}: message_count is not inside its turn",
             )
             _require(
                 not _replay(messages[:count], f"{where} prefix"),

@@ -15,6 +15,7 @@ import re
 import threading
 import time
 import urllib.error
+import uuid
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
@@ -398,6 +399,7 @@ class RecordingMockProvider:
                 remaining = int(parsed["remaining_actions"])
                 break
         pending = [name for name in fields if name not in issued]
+        action: dict[str, Any]
         if pending and remaining > 1:
             field = pending[0]
             value = _extract_value(field, memory)
@@ -419,6 +421,7 @@ class RecordingMockProvider:
                 action = self._finish(fields, issued)
         else:
             action = self._finish(fields, issued)
+        action["tool_call_id"] = f"call_{task_id}_{step}"
         self.records.append(
             {
                 "task_id": task_id,
@@ -426,8 +429,8 @@ class RecordingMockProvider:
                 "status": "ok",
                 "protocol": ACTION_PROTOCOL,
                 "messages": [dict(message) for message in messages],
-                "response_format": {"type": "json_schema"},
-                "mode": "strict_json_schema",
+                "tool_count": len(output_contract.get("tools") or ()),
+                "mode": "tool_calls",
                 "output_contract_digest": output_contract.get("schema_digest"),
                 "agent_protocol_version": AGENT_PROTOCOL_VERSION,
                 "cost_usd": 0.0,
@@ -467,11 +470,13 @@ class OpenAICompatibleChatProvider:
         temperature: float = 0.0,
         max_output_tokens: int = 4096,
         input_rate: float = 0.0,
+        cached_input_rate: float | None = None,
         output_rate: float = 0.0,
         reasoning_effort: str | None = None,
         route: str | None = None,
         allow_fallbacks: bool = False,
         quota_limiter: ProviderQuotaLimiter | None = None,
+        prompt_cache_key: bool = False,
         sleep_fn: Any = time.sleep,
     ) -> None:
         if not model:
@@ -489,6 +494,12 @@ class OpenAICompatibleChatProvider:
         self.temperature = float(temperature)
         self.max_output_tokens = int(max_output_tokens)
         self.input_rate = float(input_rate)
+        # Cached input falls back to the plain input rate when unpriced.
+        self.cached_input_rate = (
+            float(cached_input_rate)
+            if cached_input_rate is not None
+            else self.input_rate
+        )
         self.output_rate = float(output_rate)
         self.reasoning_effort = str(reasoning_effort) if reasoning_effort else None
         self.reasoning_style = reasoning_style(base_url)
@@ -496,15 +507,27 @@ class OpenAICompatibleChatProvider:
         self.allow_fallbacks = bool(allow_fallbacks)
         self.quota_limiter = quota_limiter
         self.sleep_fn = sleep_fn
+        self.prompt_cache_key = bool(prompt_cache_key)
+        # One nonce per provider instance (= per arm run). Combined with the
+        # task id it routes every step of a probe to the same backend, where
+        # the probe's prefix actually lives in cache, while a fresh run
+        # starts cold instead of inheriting another run's cache state.
+        self._cache_run_id = uuid.uuid4().hex[:12] if self.prompt_cache_key else ""
         self.records: list[dict[str, Any]] = []
+
+    def _cache_key_for(self, task_id: str) -> str | None:
+        if not self.prompt_cache_key:
+            return None
+        return f"memroi-{self._cache_run_id}-{task_id}"
 
     def _payload(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         *,
         with_reasoning: bool,
-        schema: dict[str, Any],
+        tools: list[dict[str, Any]],
         max_tokens: int | None = None,
+        cache_key: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -513,15 +536,12 @@ class OpenAICompatibleChatProvider:
             "max_tokens": (
                 self.max_output_tokens if max_tokens is None else int(max_tokens)
             ),
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "session_action",
-                    "strict": True,
-                    "schema": schema,
-                },
-            },
+            "tools": tools,
+            # Meta Model API accepts only "auto" for tool_choice.
+            "tool_choice": "auto",
         }
+        if cache_key:
+            payload["prompt_cache_key"] = cache_key
         if self.route:
             payload["provider"] = {
                 "only": [self.route],
@@ -556,21 +576,25 @@ class OpenAICompatibleChatProvider:
         task_id: str,
         step: int,
         output_contract: dict[str, Any],
+        cache_key: str | None = None,
     ) -> dict[str, Any]:
-        return {
+        record = {
             "task_id": task_id,
             "step": step,
             "status": "ok",
             "protocol": ACTION_PROTOCOL,
             "reasoning_style": self.reasoning_style,
             "messages": [dict(message) for message in messages],
-            "response_format": {"type": "json_schema"},
-            "mode": "strict_json_schema",
+            "tool_count": len(output_contract.get("tools") or ()),
+            "mode": "tool_calls",
             "output_contract_digest": output_contract.get("schema_digest"),
             "agent_protocol_version": AGENT_PROTOCOL_VERSION,
             "provider": self.name,
             "cost_usd": 0.0,
         }
+        if cache_key:
+            record["prompt_cache_key"] = cache_key
+        return record
 
     @staticmethod
     def _usage(body: dict[str, Any]) -> dict[str, int]:
@@ -581,8 +605,15 @@ class OpenAICompatibleChatProvider:
             if isinstance(details, dict)
             else 0
         )
+        prompt_details = usage.get("prompt_tokens_details")
+        cached = 0
+        if isinstance(prompt_details, dict):
+            cached = int(prompt_details.get("cached_tokens") or 0)
+        if not cached:
+            cached = int(usage.get("cached_tokens") or 0)
         return {
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "cached_tokens": cached,
             "completion_tokens": int(usage.get("completion_tokens") or 0),
             "reasoning_tokens": reasoning,
         }
@@ -596,9 +627,25 @@ class OpenAICompatibleChatProvider:
         if "finish_reason" in choice:
             record["finish_reason"] = choice["finish_reason"]
         message = choice.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(message, dict):
+            return
+        content = message.get("content")
         if content is not None:
             record["content_digest"] = digest_text(str(content))
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            summarized = []
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                fn = (
+                    call.get("function")
+                    if isinstance(call.get("function"), dict)
+                    else {}
+                )
+                summarized.append({"id": call.get("id"), "name": fn.get("name")})
+            if summarized:
+                record["tool_calls"] = summarized
 
     def _fail(
         self,
@@ -622,7 +669,8 @@ class OpenAICompatibleChatProvider:
         output_contract: dict[str, Any],
     ) -> dict[str, Any]:
         self.guard.reserve()
-        record = self._base_record(messages, task_id, step, output_contract)
+        cache_key = self._cache_key_for(task_id)
+        record = self._base_record(messages, task_id, step, output_contract, cache_key)
         reasoning_retry = False
         transient_retries = 0
         length_retried = False
@@ -635,8 +683,9 @@ class OpenAICompatibleChatProvider:
             payload = self._payload(
                 messages,
                 with_reasoning=not reasoning_retry,
-                schema=output_contract["json_schema"],
+                tools=output_contract["tools"],
                 max_tokens=max_tokens,
+                cache_key=cache_key,
             )
             if self.quota_limiter is not None:
                 self.quota_limiter.acquire(estimate_prompt_tokens(messages))
@@ -656,7 +705,9 @@ class OpenAICompatibleChatProvider:
                 ):
                     self._fail(record, message)
                     reasoning_retry = True
-                    record = self._base_record(messages, task_id, step, output_contract)
+                    record = self._base_record(
+                        messages, task_id, step, output_contract, cache_key
+                    )
                     continue
                 if (
                     exc.code in _TRANSIENT_HTTP_CODES
@@ -665,7 +716,9 @@ class OpenAICompatibleChatProvider:
                     self._fail(record, message)
                     self.sleep_fn(_retry_after_seconds(exc.headers, transient_retries))
                     transient_retries += 1
-                    record = self._base_record(messages, task_id, step, output_contract)
+                    record = self._base_record(
+                        messages, task_id, step, output_contract, cache_key
+                    )
                     continue
                 self._fail(record, message)
                 raise ProviderError(
@@ -682,6 +735,16 @@ class OpenAICompatibleChatProvider:
                 finish_reason = choice.get("finish_reason")
                 message = choice.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
+                raw_calls = (
+                    message.get("tool_calls") if isinstance(message, dict) else None
+                )
+                tool_call = (
+                    raw_calls[0]
+                    if isinstance(raw_calls, list)
+                    and raw_calls
+                    and isinstance(raw_calls[0], dict)
+                    else None
+                )
             except (KeyError, IndexError, TypeError) as exc:
                 self._fail(
                     record, "provider returned an unparsable action object", body=body
@@ -698,46 +761,61 @@ class OpenAICompatibleChatProvider:
                     "usage": dict(usage),
                 }
             )
-            if not length_retried and (
-                finish_reason == "length"
-                or not isinstance(content, str)
-                or not content.strip()
-            ):
+            if not length_retried and (finish_reason == "length" or tool_call is None):
                 length_retried = True
                 max_tokens *= 4
                 continue
             break
 
+        if tool_call is None:
+            self._fail(record, "provider returned no tool calls", body=body)
+            raise ProviderError("provider returned no tool calls")
+        function = tool_call.get("function")
+        function = function if isinstance(function, dict) else {}
+        action_name = function.get("name")
+        raw_arguments = function.get("arguments")
         try:
-            decision = parse_json_object_response(content)
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            self._fail(
-                record, "provider returned an unparsable action object", body=body
-            )
-            raise ProviderError(
-                "provider returned an unparsable action object"
-            ) from exc
-        if not isinstance(decision, dict):
-            self._fail(record, "provider action must be a JSON object", body=body)
-            raise ProviderError("provider action must be a JSON object")
-        if "decision" in decision or "arguments" in decision:
-            self._fail(record, "v4 decision/arguments is not enabled", body=body)
-            raise ProviderError("v4 decision/arguments is not enabled for this contour")
-        if not isinstance(decision.get("action"), str) or not isinstance(
-            decision.get("parameters"), list
-        ):
-            self._fail(
-                record, "provider action must use the v3 action envelope", body=body
-            )
-            raise ProviderError("provider action must use the v3 action envelope")
-        cost = sum(
-            (
-                item["prompt_tokens"] * self.input_rate
-                + item["completion_tokens"] * self.output_rate
-            )
-            / 1_000_000
-            for item in usage_records
-        )
+            if isinstance(raw_arguments, str):
+                arguments = json.loads(raw_arguments) if raw_arguments.strip() else {}
+            elif isinstance(raw_arguments, dict):
+                arguments = raw_arguments
+            else:
+                raise ValueError("tool arguments must be a JSON object string")
+            if not isinstance(arguments, dict):
+                raise ValueError("tool arguments must be a JSON object")
+        except ValueError as exc:
+            self._fail(record, "provider returned unparsable tool arguments", body=body)
+            raise ProviderError("provider returned unparsable tool arguments") from exc
+        if not isinstance(action_name, str) or not action_name:
+            self._fail(record, "provider tool call has no function name", body=body)
+            raise ProviderError("provider tool call has no function name")
+        parameters: list[dict[str, str]] = []
+        for key, value in arguments.items():
+            if isinstance(value, bool):
+                text_value = "true" if value else "false"
+            elif isinstance(value, (str, int, float)):
+                text_value = str(value)
+            else:
+                self._fail(record, "provider tool argument is not a scalar", body=body)
+                raise ProviderError("provider tool argument is not a scalar")
+            parameters.append({"name": str(key), "value": text_value})
+        decision = {
+            "action": action_name,
+            "parameters": parameters,
+            "summary": content if isinstance(content, str) else "",
+            "tool_call_id": str(tool_call.get("id") or f"call_{task_id}_{step}"),
+        }
+
+        def _attempt_cost(item: dict[str, Any]) -> float:
+            prompt = int(item.get("prompt_tokens") or 0)
+            cached = min(int(item.get("cached_tokens") or 0), prompt)
+            return (
+                (prompt - cached) * self.input_rate
+                + cached * self.cached_input_rate
+                + int(item.get("completion_tokens") or 0) * self.output_rate
+            ) / 1_000_000
+
+        cost = sum(_attempt_cost(item) for item in usage_records)
         self.guard.record_cost(cost)
         self._note_content(record, body)
         record["usage"] = usage_records[-1]
@@ -799,8 +877,12 @@ def create_chat_provider(
         raise SessionActionError(
             "live mode requires api_key_env (environment variable name)"
         )
-    if not config.get("reasoning_effort"):
+    reasoning_effort = config.get("reasoning_effort") or config.get(
+        "agent_reasoning_effort"
+    )
+    if not reasoning_effort:
         raise SessionActionError("live mode requires an explicit reasoning_effort")
+    cached_rate = config.get("cached_input_rate_usd_per_million")
     return OpenAICompatibleChatProvider(
         base_url=str(config.get("base_url") or "https://api.meta.ai/v1"),
         model=str(config["model"]),
@@ -810,9 +892,11 @@ def create_chat_provider(
         temperature=float(config.get("temperature") or 0.0),
         max_output_tokens=int(config.get("max_output_tokens") or 4096),
         input_rate=float(config.get("input_rate_usd_per_million") or 0.0),
+        cached_input_rate=(float(cached_rate) if cached_rate is not None else None),
         output_rate=float(config.get("output_rate_usd_per_million") or 0.0),
-        reasoning_effort=str(config["reasoning_effort"]),
+        reasoning_effort=str(reasoning_effort),
         route=config.get("route"),
         allow_fallbacks=bool(config.get("allow_fallbacks", False)),
         quota_limiter=quota_limiter or make_provider_quota_limiter(config),
+        prompt_cache_key=bool(config.get("prompt_cache_key", False)),
     )

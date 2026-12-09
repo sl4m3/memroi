@@ -31,9 +31,11 @@ Mapping rules (documented gaps are reported on stderr, never silently fixed):
   * when a wrapper is too corrupted to parse or the source has no tool call at
     all, an explicitly marked placeholder call is emitted with
     ``arguments={"__placeholder__": true, ...}`` and counted as a data gap;
-  * a user message starts a new turn. Stage checkpoints are mapped to message
-    counts and extended to the end of the turn so probes never see a partial
-    tool exchange; such extensions are reported as gaps;
+  * a user message starts a new turn. Stage checkpoints map to the exact
+    message count at the stage boundary (the history a real agent would
+    have seen at that moment), even when the boundary falls inside a turn;
+    cuts inside a turn are reported as gaps. A checkpoint never extends
+    into a later stage;
   * probes are rendered from the public ``agent_view``/``action_task`` only and
     stored outside ``messages``. All gold fields stay in ``rubric.json``.
 """
@@ -386,24 +388,22 @@ def convert_scenario(
             zip(starts, starts[1:] + [len(messages)]), start=1
         )
     ]
-    turn_by_end = {turn["message_end"]: turn for turn in turns}
-
     checkpoints: list[dict[str, Any]] = []
     cursor = 0
     for stage in case["stages"]:
         cursor += len(stage["events"])
         raw_count = event_counts[cursor - 1]
-        aligned = next(
-            (end for end in sorted(turn_by_end) if end >= raw_count), len(messages)
+        aligned = raw_count
+        turn = next(
+            t for t in turns if t["message_start"] < aligned <= t["message_end"]
         )
-        turn = turn_by_end[aligned]
-        if aligned != raw_count:
+        if aligned != turn["message_end"]:
             gaps.add(
                 sid,
                 stage["id"],
-                "checkpoint_extended_to_turn_boundary",
-                f"stage ended at message {raw_count}, probe sees {aligned} "
-                f"({turn['turn_id']})",
+                "checkpoint_inside_turn",
+                f"stage ended at message {raw_count} inside {turn['turn_id']} "
+                f"(ends {turn['message_end']}); probe sees the exact stage prefix",
             )
         for probe in stage.get("probes", []):
             checkpoints.append(
