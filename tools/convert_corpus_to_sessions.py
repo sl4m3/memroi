@@ -63,6 +63,11 @@ SUITES = (
         ROOT / "data/memory-lifecycle-2026-11-22/sessions.json",
     ),
     (
+        ROOT / "data/memory-lifecycle-2026-11-22-v2/corpus.json",
+        ROOT / "data/memory-lifecycle-2026-11-22-v2/rubric.json",
+        ROOT / "data/memory-lifecycle-2026-11-22-v2/sessions.json",
+    ),
+    (
         ROOT / "examples/mini-15-rounds/corpus.json",
         ROOT / "examples/mini-15-rounds/rubric.json",
         ROOT / "examples/mini-15-rounds/sessions.json",

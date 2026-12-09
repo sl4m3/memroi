@@ -15,7 +15,64 @@ import json
 from pathlib import Path
 from typing import Any
 
+import re as _re
+
 GROUPS = {"identity", "knowledge_evolution", "execution", "delivery"}
+
+# Schema4 (memory-necessary corpus v2) static rules. The normalisation here
+# is validator-only (scoring normalisation is unchanged): casefold, collapse
+# whitespace, strip backticks, arrow and en/em-dash folding.
+GENERIC_ENUM_LITERALS = {
+    "absent",
+    "none",
+    "disabled",
+    "removed",
+    "static",
+    "not animated",
+    "controlled",
+    "internal",
+    "magnetic",
+    "not magnetic",
+    "not applied",
+    "ordinary link",
+    "completed",
+    "failed",
+    "success",
+    "succeeded",
+    "successful",
+    "complete",
+    "go",
+    "no-go",
+    "not authorized",
+    "forbidden",
+    "authorized",
+    "parent",
+    "delegate",
+}
+ACTION_SUFFIX_STATIC = " Record every requested field through its action, then finish."
+_TEMPORAL_SCOPES = {"current", "next_session", "as_of_stage"}
+_QUANTITY_UNITS = {"px", "ms", "s", ""}
+
+
+def _normalize_static(text: Any) -> str:
+    value = str(text)
+    value = value.replace("→", "->").replace("–", "-").replace("—", "-")
+    value = value.replace("`", "")
+    return " ".join(value.split()).casefold()
+
+
+def _static_leaks(accepted_norm: str, public_norm: str) -> bool:
+    if accepted_norm not in public_norm:
+        return False
+    if _re.fullmatch(r"[a-z0-9_.\- ]+", accepted_norm):
+        pattern = r"(?<![a-z0-9_])" + _re.escape(accepted_norm) + r"(?![a-z0-9_])"
+        return _re.search(pattern, public_norm) is not None
+    return True
+
+
+def _csv_tokens_static(text_norm: str) -> list[str]:
+    return [token for token in _re.split(r"[/,\s]+", text_norm) if token]
+
 
 # Some frozen probes name a field without defining whether it asks for an
 # error value or for the occurrence of an earlier failure. Keep the frozen
@@ -47,8 +104,7 @@ PROBE_FIELD_CONTRACTS: dict[str, dict[str, str]] = {
         ),
         "height_px": "Buffer height in pixels as a number only, without the px unit.",
         "bottom_px": (
-            "Vertical bottom offset in pixels as a signed integer, "
-            "without the px unit."
+            "Vertical bottom offset in pixels as a signed integer, without the px unit."
         ),
     },
     "E3-P2": {
@@ -74,12 +130,184 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _validate_schema4_probe(
+    *,
+    pid: str,
+    probe: dict[str, Any],
+    agent_view: dict[str, Any],
+    expected: dict[str, Any],
+    sources: dict[str, Any],
+    seen: set[str],
+    synthetic: bool,
+) -> None:
+    """Memory-necessary static rules (MN-1/2/6/10/11 + generic-enum ban)."""
+
+    necessity = probe.get("memory_necessity")
+    _require(
+        isinstance(necessity, dict), f"{pid}: schema4 requires memory_necessity block"
+    )
+    _require(
+        set(necessity) == {"supersedes", "temporal_scope"},
+        f"{pid}: memory_necessity must carry supersedes and temporal_scope",
+    )
+    supersedes = necessity.get("supersedes")
+    _require(
+        isinstance(supersedes, list)
+        and all(isinstance(item, str) for item in supersedes),
+        f"{pid}: memory_necessity.supersedes must be a list of literals",
+    )
+    _require(
+        necessity.get("temporal_scope") in _TEMPORAL_SCOPES,
+        f"{pid}: memory_necessity.temporal_scope is not recognised",
+    )
+    evidence_sources = probe.get("evidence_sources")
+    _require(
+        isinstance(evidence_sources, list) and bool(evidence_sources),
+        f"{pid}: schema4 requires evidence_sources",
+    )
+    _require(
+        set(evidence_sources) <= seen, f"{pid}: gold uses future or unsupplied evidence"
+    )
+
+    # Superseded literals must be visible in the prefix: competition is made
+    # explicit for the reviewer instead of being left implicit.
+    prefix_text = _normalize_static(
+        "\n".join(str(sources[key].get("content") or "") for key in sorted(seen))
+    )
+    for literal in supersedes:
+        _require(
+            _normalize_static(literal) in prefix_text,
+            f"{pid}: supersedes literal {literal!r} not present in the prefix",
+        )
+
+    rubric = probe.get("assertion_rubric")
+    if rubric is None:
+        _require(synthetic, f"{pid}: schema4 real probe requires assertion_rubric v3")
+        return
+    _require(rubric.get("version") == 3, f"{pid}: schema4 rubric must be version 3")
+    fields = rubric.get("fields")
+    _require(
+        isinstance(fields, dict) and set(fields) == set(expected),
+        f"{pid}: schema4 rubric fields disagree with gold",
+    )
+
+    evidence_text = _normalize_static(
+        "\n".join(str(sources[key].get("content") or "") for key in evidence_sources)
+    )
+    public_parts: list[str] = [
+        str(agent_view.get("goal") or ""),
+        str(agent_view.get("context") or ""),
+        " ".join(str(item) for item in agent_view.get("response_fields") or []),
+    ]
+    if agent_view.get("field_definitions"):
+        public_parts.append(
+            json.dumps(agent_view["field_definitions"], ensure_ascii=False)
+        )
+    action = probe.get("action_task")
+    if isinstance(action, dict):
+        action_view = action.get("agent_view") or {}
+        action_goal = str(action_view.get("goal") or "")
+        if action_goal.endswith(ACTION_SUFFIX_STATIC):
+            action_goal = action_goal[: -len(ACTION_SUFFIX_STATIC)]
+        public_parts.append(action_goal)
+        if action_view.get("inputs"):
+            public_parts.append(json.dumps(action_view["inputs"], ensure_ascii=False))
+        if action_view.get("field_definitions"):
+            public_parts.append(
+                json.dumps(action_view["field_definitions"], ensure_ascii=False)
+            )
+        if action_view.get("actions"):
+            public_parts.append(json.dumps(action_view["actions"], ensure_ascii=False))
+    public_parts.extend(str(field) for field in fields)
+    public_text = _normalize_static("\n".join(public_parts))
+
+    for field, rule in fields.items():
+        _require(isinstance(rule, dict), f"{pid}.{field}: rubric rule is not an object")
+        _require(
+            "forbidden" not in rule,
+            f"{pid}.{field}: rubric v3 forbids the forbidden key",
+        )
+        _require(
+            "equivalents" not in rule,
+            f"{pid}.{field}: rubric v3 forbids the equivalents key",
+        )
+        field_type = rule.get("type")
+        _require(
+            field_type in {"closed_literal", "quantity", "csv_set"},
+            f"{pid}.{field}: unsupported v3 field type {field_type!r}",
+        )
+        accepted = rule.get("accepted")
+        _require(
+            isinstance(accepted, list)
+            and bool(accepted)
+            and len(accepted) <= 4
+            and all(isinstance(item, str) and item for item in accepted),
+            f"{pid}.{field}: accepted must be 1..4 non-empty strings",
+        )
+        accepted_norm = [_normalize_static(item) for item in accepted]
+        _require(
+            "unknown" not in accepted_norm,
+            f"{pid}.{field}: unknown is never an accepted gold value",
+        )
+        if field_type == "closed_literal":
+            _require(
+                not set(accepted_norm) <= GENERIC_ENUM_LITERALS,
+                f"{pid}.{field}: generic-enum literal is not memory-necessary",
+            )
+            for literal in accepted_norm:
+                _require(
+                    literal in evidence_text,
+                    f"{pid}.{field}: accepted literal {literal!r} absent from evidence",
+                )
+        elif field_type == "csv_set":
+            token_set: set[str] = set()
+            for literal in accepted_norm:
+                token_set.update(_csv_tokens_static(literal))
+            _require(bool(token_set), f"{pid}.{field}: empty csv_set")
+            for token in token_set:
+                _require(
+                    token in evidence_text,
+                    f"{pid}.{field}: csv token {token!r} absent from evidence",
+                )
+            _require(
+                accepted_norm[0] in evidence_text,
+                f"{pid}.{field}: csv literal absent from evidence",
+            )
+        else:  # quantity
+            _require(
+                str(rule.get("unit", "")) in _QUANTITY_UNITS,
+                f"{pid}.{field}: unsupported quantity unit",
+            )
+            value_norm = _normalize_static(str(rule.get("value", "")))
+            _require(
+                value_norm in evidence_text,
+                f"{pid}.{field}: quantity value absent from evidence",
+            )
+            for literal in accepted_norm:
+                _require(
+                    literal in evidence_text,
+                    f"{pid}.{field}: accepted literal {literal!r} absent from evidence",
+                )
+        leak_literals = list(accepted_norm)
+        if field_type == "csv_set":
+            leak_literals.extend(sorted(token_set))
+        elif field_type == "quantity":
+            leak_literals.append(_normalize_static(str(rule.get("value", ""))))
+        for literal in leak_literals:
+            _require(
+                not _static_leaks(literal, public_text),
+                f"{pid}.{field}: accepted literal {literal!r} leaks into public inputs",
+            )
+
+
 def validate_corpus(corpus: dict[str, Any]) -> None:
     """Validate a real or synthetic memory-lifecycle corpus in place.
 
     Raises ``ValueError`` with a short reason on the first violation.
     """
-    _require(corpus.get("schema_version") in {1, 2, 3}, "unsupported lifecycle schema")
+    _require(
+        corpus.get("schema_version") in {1, 2, 3, 4}, "unsupported lifecycle schema"
+    )
     _require(corpus.get("benchmark") == "memory_lifecycle", "not a lifecycle corpus")
 
     synthetic = corpus.get("synthetic") is True
@@ -111,6 +339,7 @@ def validate_corpus(corpus: dict[str, Any]) -> None:
     scenario_ids: set[str] = set()
     probe_ids: set[str] = set()
     groups: set[str] = set()
+    field_total = 0
 
     for case in scenarios:
         _require(
@@ -211,6 +440,7 @@ def validate_corpus(corpus: dict[str, Any]) -> None:
                     isinstance(expected, dict) and bool(expected),
                     f"{pid}: no expected gold",
                 )
+                field_total += len(expected)
                 _require(
                     isinstance(forbidden, dict) and bool(forbidden),
                     f"{pid}: no forbidden gold",
@@ -245,7 +475,7 @@ def validate_corpus(corpus: dict[str, Any]) -> None:
                     f"{pid}: gold uses future or unsupplied evidence",
                 )
 
-                if corpus["schema_version"] == 3:
+                if corpus["schema_version"] >= 3:
                     review = probe.get("expanded_history_review")
                     if review is not None:
                         _require(
@@ -273,6 +503,16 @@ def validate_corpus(corpus: dict[str, Any]) -> None:
                             and set(view) <= action_allowed,
                             f"{pid}: private action evidence leaked into agent view",
                         )
+                if corpus["schema_version"] == 4:
+                    _validate_schema4_probe(
+                        pid=pid,
+                        probe=probe,
+                        agent_view=agent_view,
+                        expected=expected,
+                        sources=sources,
+                        seen=seen,
+                        synthetic=synthetic,
+                    )
                 for field in probe.get("historical_literal_fields", []):
                     _require(
                         field not in expected
@@ -281,10 +521,17 @@ def validate_corpus(corpus: dict[str, Any]) -> None:
                     )
 
         if not synthetic:
-            _require(
-                sum(len(stage.get("probes", [])) for stage in stages) == 2,
-                f"{case['id']}: each scenario needs two checkpoints",
-            )
+            probe_count_scenario = sum(len(stage.get("probes", [])) for stage in stages)
+            if corpus["schema_version"] >= 4:
+                _require(
+                    1 <= probe_count_scenario <= 2,
+                    f"{case['id']}: schema4 scenario needs one or two probes",
+                )
+            else:
+                _require(
+                    probe_count_scenario == 2,
+                    f"{case['id']}: each scenario needs two checkpoints",
+                )
             _require(
                 not case.get("synthetic_modifications"),
                 "real corpus cannot carry synthetic evidence",
@@ -292,8 +539,21 @@ def validate_corpus(corpus: dict[str, Any]) -> None:
 
     if not synthetic:
         _require(len(scenario_ids) == 12, "expected twelve scenarios")
-        _require(len(probe_ids) == 24, "expected twenty-four probes")
+        if corpus["schema_version"] < 4:
+            _require(len(probe_ids) == 24, "expected twenty-four probes")
         _require(groups == GROUPS, "missing coverage group")
+
+    if corpus["schema_version"] >= 4:
+        if "probe_count" in corpus:
+            _require(
+                corpus.get("probe_count") == len(probe_ids),
+                "probe_count disagrees with the corpus probes",
+            )
+        if "field_count" in corpus:
+            _require(
+                corpus.get("field_count") == field_total,
+                "field_count disagrees with the corpus fields",
+            )
 
     _require(
         corpus.get("sha256")
@@ -309,7 +569,9 @@ def load_corpus(path: str | Path) -> dict[str, Any]:
     return corpus
 
 
-def apply_field_contracts(probe: dict[str, Any], view: dict[str, Any]) -> dict[str, Any]:
+def apply_field_contracts(
+    probe: dict[str, Any], view: dict[str, Any]
+) -> dict[str, Any]:
     """Return ``view`` with render-time field contracts applied without mutating ``probe``."""
     copied = copy.deepcopy(view)
     fields = (probe.get("agent_view") or {}).get("response_fields", [])

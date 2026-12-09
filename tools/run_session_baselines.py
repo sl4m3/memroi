@@ -388,10 +388,15 @@ def _empty_overflow_trace(
             "field_count": len(job["rubric"].get("fields") or {}),
             "incorrect_fields": [],
             "manual_review_fields": [],
+            "unknown_fields": [],
             "forbidden_current_fields": [],
             "recorded_values": {},
-            "rubric_version": 2,
-            "scoring_scope": "closed_typed_assertions_not_unrestricted_prose",
+            "rubric_version": int(job["rubric"].get("version", 2)),
+            "scoring_scope": (
+                "literal_typed_assertions_v3_not_unrestricted_prose"
+                if job["rubric"].get("version") == 3
+                else "closed_typed_assertions_not_unrestricted_prose"
+            ),
         },
     }
 

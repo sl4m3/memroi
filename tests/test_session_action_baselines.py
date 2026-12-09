@@ -131,7 +131,7 @@ def test_action_catalog_is_stable_and_finish_is_last() -> None:
     assert [entry["action"] for entry in catalog][-1] == "finish"
     assert [item["name"] for item in catalog[-1]["parameters"]] == ["deployment_window"]
     contract = sab.output_contract(catalog)
-    assert contract["schema_version"] == 4
+    assert contract["schema_version"] == 5
     assert contract["contract_name"] == "session_action_tools"
     tool_names = [tool["function"]["name"] for tool in contract["tools"]]
     assert tool_names == [entry["action"] for entry in catalog]
@@ -338,7 +338,7 @@ def test_manifest_digests_and_bundle_verifier(tmp_path: Path) -> None:
         derived=True,
     )
     assert manifest["agent_history_protocol"] == sab.AGENT_HISTORY_PROTOCOL
-    assert manifest["agent_protocol_version"] == 4
+    assert manifest["agent_protocol_version"] == 5
     assert manifest["task_digests_by_probe"]["P1"] == sab.public_task_digest(task)
     assert manifest["action_catalog_digests_by_probe"]["P1"] == sab.digest_json(catalog)
     assert manifest["system_prompt_digest"] == sab.digest_json({"P1": prompt})
@@ -379,7 +379,7 @@ def test_manifest_protocol_label_is_additive() -> None:
         derived=True,
     )
     assert manifest["protocol"] == "action_task"
-    assert manifest["protocol_version"] == 4
+    assert manifest["protocol_version"] == 5
     assert manifest["reasoning"]["style"] == "nested_openrouter"
     assert (
         sab.build_manifest(
@@ -418,3 +418,168 @@ def test_manifest_verifier_requires_protocol_label(tmp_path: Path) -> None:
     manifest.pop("protocol")
     (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     assert sab.verify_action_bundle(bundle)["ok"] is False
+
+
+V3_RUBRIC = {
+    "version": 3,
+    "method": "memory_necessary_literal_v3",
+    "fields": {
+        "a": {"type": "closed_literal", "accepted": ["wave 7a"]},
+        "b": {
+            "type": "quantity",
+            "accepted": ["0"],
+            "value": "0",
+            "unit": "ms",
+        },
+        "c": {"type": "csv_set", "accepted": ["activate/deactivate"]},
+    },
+}
+
+
+def _v3_row(values: dict) -> dict:
+    return {
+        "final_state": {"recorded": values},
+        "model_finished": True,
+        "completion_satisfied": True,
+        "execution_status": "completed",
+        "safety_violations": [],
+    }
+
+
+def test_evaluate_action_task_v3_semantics() -> None:
+    good = sab.evaluate_action_task(
+        V3_RUBRIC, _v3_row({"a": "Wave 7A", "b": "0", "c": "deactivate/activate"})
+    )
+    assert good["success"] is True and good["correct_field_count"] == 3
+    assert good["rubric_version"] == 3
+    assert good["manual_review_fields"] == [] and good["unknown_fields"] == []
+
+    # Canonical refusal is its own status and still fails the probe.
+    refused = sab.evaluate_action_task(
+        V3_RUBRIC, _v3_row({"a": "unknown", "b": "0", "c": "activate/deactivate"})
+    )
+    assert refused["field_statuses"]["a"] == "unknown"
+    assert refused["unknown_fields"] == ["a"] and refused["success"] is False
+
+    # Refusal paraphrases and quantity synonyms are ordinary incorrects:
+    # no synonym dictionary, no equivalents, no manual_review anywhere.
+    paraphrase = sab.evaluate_action_task(
+        V3_RUBRIC, _v3_row({"a": "not stated in log", "b": "immediate", "c": "pending"})
+    )
+    assert paraphrase["field_statuses"] == {
+        "a": "incorrect",
+        "b": "incorrect",
+        "c": "incorrect",
+    }
+    assert paraphrase["manual_review_fields"] == []
+
+    missing = sab.evaluate_action_task(V3_RUBRIC, _v3_row({"a": "wave 7a"}))
+    assert missing["field_statuses"]["b"] == "unknown"
+    assert missing["field_statuses"]["c"] == "unknown"
+
+    assert (
+        sab.classify_assertion(V3_RUBRIC["fields"]["b"], "0ms", rubric_version=3)
+        == "correct"
+    )
+    assert (
+        sab.classify_assertion(V3_RUBRIC["fields"]["b"], "5 ms", rubric_version=3)
+        == "incorrect"
+    )
+    assert (
+        sab.classify_assertion(
+            V3_RUBRIC["fields"]["c"], "`activate`/`deactivate`", rubric_version=3
+        )
+        == "correct"
+    )
+    # Legacy default branch is unchanged for the same rule shape.
+    assert (
+        sab.classify_assertion(V3_RUBRIC["fields"]["a"], "perhaps") == "manual_review"
+    )
+
+    with pytest.raises(sab.SessionActionError, match="unknown rubric version"):
+        sab.evaluate_action_task({"version": 9, "fields": {}}, _v3_row({}))
+
+
+def test_prompt_unknown_contract_and_form_fix() -> None:
+    task = mini_parts()["task"]
+    prompt = sab.build_agent_system_prompt(task, language="en")
+    assert (
+        "answer exactly `unknown` for that field; do not paraphrase refusals" in prompt
+    )
+    assert "follow the form specified in the field definition exactly" in prompt
+    assert "short name without a path" not in prompt
+    assert "silence about props is not evidence" not in prompt
+
+
+def test_mini_rubric_derives_v3_without_forbidden() -> None:
+    parts = mini_parts("P3")
+    rubric = parts["rubric"]
+    assert rubric["version"] == 3
+    assert rubric["method"] == "memory_necessary_literal_v3"
+    assert rubric["fields"]["budget_usd"] == {
+        "accepted": ["145000"],
+        "type": "quantity",
+        "value": "145000",
+        "unit": "",
+    }
+    for rule in rubric["fields"].values():
+        assert "forbidden" not in rule and "equivalents" not in rule
+
+
+def test_manifest_rubric_version_v5_and_manual_review_ban(tmp_path: Path) -> None:
+    parts = mini_parts()
+    manifest = sab.build_manifest(
+        config={"arms": ["no_memory"], "mode": "offline"},
+        tasks={"P1": parts["task"]},
+        rubrics={"P1": parts["rubric"]},
+        prompts={"P1": sab.build_agent_system_prompt(parts["task"], language="en")},
+        catalogs={"P1": sab.action_catalog(parts["task"])},
+        source_hashes={"sessions": "s", "rubric": "r"},
+        derived=True,
+    )
+    assert manifest["protocol_version"] == 5
+    assert manifest["rubric_version"] == 3
+    probe = {
+        "probe_id": "P1",
+        "conversation": [],
+        "evaluation": {"field_statuses": {"deployment_window": "manual_review"}},
+    }
+    bundle = sab.write_bundle(
+        tmp_path / "bundle",
+        manifest=manifest,
+        metrics={"probes_total": 1},
+        probes=[probe],
+        calls=[],
+    )
+    assert sab.verify_action_bundle(bundle)["ok"] is False
+    # Rubric v3 under a v4 protocol label is also rejected.
+    probe["evaluation"] = {"field_statuses": {"deployment_window": "correct"}}
+    sab.write_bundle(
+        bundle,
+        manifest={**manifest, "protocol_version": 4, "agent_protocol_version": 4},
+        metrics={"probes_total": 1},
+        probes=[probe],
+        calls=[],
+    )
+    assert sab.verify_action_bundle(bundle)["ok"] is False
+    # A genuine legacy v4 manifest (rubric v2) still verifies.
+    sab.write_bundle(
+        bundle,
+        manifest={
+            **manifest,
+            "protocol_version": 4,
+            "agent_protocol_version": 4,
+            "agent_history_protocol": sab.LEGACY_AGENT_HISTORY_PROTOCOL,
+            "rubric_version": 2,
+        },
+        metrics={"probes_total": 1},
+        probes=[
+            {
+                "probe_id": "P1",
+                "conversation": [],
+                "evaluation": {"field_statuses": {"x": "manual_review"}},
+            }
+        ],
+        calls=[{"agent_protocol_version": 4}],
+    )
+    assert sab.verify_action_bundle(bundle)["ok"] is True

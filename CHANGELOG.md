@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Memory-necessary corpus v2 + rubric v3 (protocol v5):** new frozen
+  season dataset `data/memory-lifecycle-2026-11-22-v2/` (12 scenarios,
+  24 probes, 65 fields; events/sources byte-identical to v1) where every
+  field is a literal/typed-quantity/csv-set value that is verbatim in the
+  probe evidence, absent from public inputs, and jointly unguessable
+  without memory (MN-1..MN-12, enforced by the schema4 validator and the
+  empirical panel gate in `tools/memory_necessity_gate.py`: no-memory
+  0/24 under 5+2 attempts, raw-history oracle 24/24 after ≤2 form reforms,
+  no modal-suspect fields). Rubric v3 removes `manual_review` entirely;
+  the only canonical refusal is exactly `unknown`. The agent protocol
+  bumps v4 → v5 (`rubric_version` in manifests; v4 legacy bundles with
+  rubric v2 remain verifiable, legacy scoring preserved). Mini fixture
+  migrated to schema4/rubric v3. `tools/rescore_session_bundle.py` provides
+  offline v3-semantics rescoring of v1 bundles as sensitivity analysis
+  only (`headline: false`); v1 results are never rescored as headline.
 - **Sticky prompt-cache routing (`prompt_cache_key`):** Meta's prefix
   cache is per backend, and without a routing key repeated prefixes
   landed on random backends (real-corpus raw_history: ~20% cached

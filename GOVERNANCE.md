@@ -211,3 +211,18 @@ and a recording provider; it is never presented as an accuracy
 measurement. Any live run needs explicit flags and a positive
 budget cap, and its bundle records the provider name, token
 method and both prompt/catalogue digests.
+
+## Rubric v3 and memory-necessary corpora
+
+Agent protocol v5 (rubric v3) is the current scoring season:
+literal/typed-quantity/csv-set fields only, no `manual_review`, and
+`unknown` as the only canonical refusal (accounted separately, probe
+still failed). Corpus v2 (`data/memory-lifecycle-2026-11-22-v2/`) is a
+new frozen season whose probes must pass the MN-1..MN-12 admission
+standard — statically (schema4 validator) and empirically (no-memory
+panel + raw-history oracle gate) — before freezing. Protocol v4 /
+rubric v2 bundles (corpus v1) remain verifiable under the preserved
+legacy branch; manifests carry `rubric_version` so the verifier can
+tell them apart. Rescoring old bundles under new semantics
+(`tools/rescore_session_bundle.py`) is sensitivity analysis only and
+never replaces a headline result.

@@ -42,6 +42,7 @@ converter = _load_module(
 # suite, scenarios, probes, messages, synthetic assistant messages
 SUITES = [
     ("memory-lifecycle-2026-11-22", 12, 24, 3387, 36),
+    ("memory-lifecycle-2026-11-22-v2", 12, 24, 3387, 36),
     ("mini-15-rounds", 1, 3, 23, 5),
 ]
 _MESSAGE_KEYS = {
@@ -587,4 +588,5 @@ def test_checkpoints_must_cover_all_probes() -> None:
 def test_legacy_corpus_loader_still_works() -> None:
     for suite, _, _, _, _ in SUITES:
         corpus_path, _, _ = _paths(suite)
-        assert load_corpus(corpus_path)["schema_version"] == 3
+        expected = 4 if suite.endswith("-v2") or suite == "mini-15-rounds" else 3
+        assert load_corpus(corpus_path)["schema_version"] == expected

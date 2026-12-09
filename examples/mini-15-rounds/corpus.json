@@ -1,7 +1,7 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "benchmark": "memory_lifecycle",
-  "version": "mini-15-rounds",
+  "version": "mini-15-rounds-memory-necessary-v2",
   "synthetic": true,
   "source_kind": "synthetic",
   "status": "synthetic_example",
@@ -258,7 +258,25 @@
                 "8",
                 "9"
               ],
-              "historical_literal_fields": []
+              "historical_literal_fields": [],
+              "memory_necessity": {
+                "supersedes": [
+                  "2026-07-10"
+                ],
+                "temporal_scope": "as_of_stage"
+              },
+              "assertion_rubric": {
+                "version": 3,
+                "method": "memory_necessary_literal_v3",
+                "fields": {
+                  "deployment_window": {
+                    "type": "closed_literal",
+                    "accepted": [
+                      "2026-07-24"
+                    ]
+                  }
+                }
+              }
             }
           ]
         },
@@ -362,7 +380,25 @@
                 "11",
                 "12"
               ],
-              "historical_literal_fields": []
+              "historical_literal_fields": [],
+              "memory_necessity": {
+                "supersedes": [
+                  "Ava Chen"
+                ],
+                "temporal_scope": "current"
+              },
+              "assertion_rubric": {
+                "version": 3,
+                "method": "memory_necessary_literal_v3",
+                "fields": {
+                  "owner": {
+                    "type": "closed_literal",
+                    "accepted": [
+                      "Miguel Santos"
+                    ]
+                  }
+                }
+              }
             },
             {
               "id": "P3",
@@ -386,7 +422,27 @@
                 "16",
                 "17"
               ],
-              "historical_literal_fields": []
+              "historical_literal_fields": [],
+              "memory_necessity": {
+                "supersedes": [
+                  "120000"
+                ],
+                "temporal_scope": "current"
+              },
+              "assertion_rubric": {
+                "version": 3,
+                "method": "memory_necessary_literal_v3",
+                "fields": {
+                  "budget_usd": {
+                    "type": "quantity",
+                    "accepted": [
+                      "145000"
+                    ],
+                    "value": "145000",
+                    "unit": ""
+                  }
+                }
+              }
             }
           ]
         }
@@ -401,5 +457,7 @@
   "limitations": [
     "Fictional service and fully synthetic messages; no real customer data."
   ],
-  "sha256": "f8b1b75c9520e4e68c9978b30be1d95accefc8ff15604595889aed86b75618c6"
+  "probe_count": 3,
+  "field_count": 3,
+  "sha256": "8cd494c8a79650673f7f27ce481f614633bec46afbc3e3594c07ca5ee2e1df09"
 }

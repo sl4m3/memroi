@@ -33,9 +33,12 @@ FROZEN_HASHES = {
     "data/memory-lifecycle-2026-11-22/corpus.json": "08629003dc847e3fa749beb110077c85f429bbf5d04425dfec7ece33c35c919f",
     "data/memory-lifecycle-2026-11-22/sessions.json": "48ede580537ae49b319eaf3bf773b1da87b2e2bee1a78b6f6b303ffabc7a94e9",
     "data/memory-lifecycle-2026-11-22/rubric.json": "fca313eb818bbe522c59572ed353d4d49fced7176911a6900bf0b2c033169fc7",
-    "examples/mini-15-rounds/corpus.json": "6d924078283abc1c8eea3f7bc0d905b617c4dfce0e8e216508809664912477e5",
-    "examples/mini-15-rounds/sessions.json": "fcb902fdda8d123c53665bb78e8dafc581c16a6070badcbaeb112e15d018eb1f",
-    "examples/mini-15-rounds/rubric.json": "3f037886bdc7af5c1f146be15edaa89bf2b788fdadfa7311759557c313605859",
+    "data/memory-lifecycle-2026-11-22-v2/corpus.json": "2f47a1c6eb61a8422af6665e9d65f1ec273f1ec0a946c0e22d572451f81feb4f",
+    "data/memory-lifecycle-2026-11-22-v2/sessions.json": "9335034efa3ff38556f6a44ffb2a3897b8971823b0fabdc24adb75511202ed46",
+    "data/memory-lifecycle-2026-11-22-v2/rubric.json": "4525eacd3f93e754c0a83e0b7d03555d9c0c2c92e2190b1c3b3303a9d619f00e",
+    "examples/mini-15-rounds/corpus.json": "f1bf08f5ff856595008b52a2b474ea994b856f43d09b6bb6bfbd8ad4c3f961b3",
+    "examples/mini-15-rounds/sessions.json": "640be7b395f1d1662e96fbc4d2ee125e4e943853ab37cc520ca386a607553248",
+    "examples/mini-15-rounds/rubric.json": "f61160c27a529a9e510e217cf32442111738dbf1b940e7120b621db82868311d",
 }
 
 
@@ -198,7 +201,7 @@ def test_offline_mini_produces_three_verified_bundles(
         assert all(call.get("tool_count", 0) > 0 for call in bundle["calls"])
         first_call = bundle["calls"][0]
         assert first_call["messages"] == bundle["probes"][0]["conversation"][:2]
-        assert all(item["agent_protocol_version"] == 4 for item in bundle["calls"])
+        assert all(item["agent_protocol_version"] == 5 for item in bundle["calls"])
 
 
 def test_budget_guard_checks_before_each_call(tmp_path: Path) -> None:

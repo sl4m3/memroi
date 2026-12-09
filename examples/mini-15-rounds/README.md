@@ -8,7 +8,11 @@ response fields; gold is not exposed to the agent.
 `corpus.json` and `rubric.json` are **CC0 1.0**. No real names, paths or
 customer data appear here. The same action-task harness and evaluator are
 used as for the real corpus; only the corpus flag `synthetic: true`
-changes validation (no hardcoded 12/24 counts).
+changes validation (no hardcoded 12/24 counts). Since the memory-necessary
+migration the mini corpus is schema4 with rubric v3 (protocol v5):
+`closed_literal`/`quantity` fields only, no `forbidden` keys, `unknown` is
+the only canonical refusal, and each probe carries a `memory_necessity`
+block. Live gate on mini: no-memory panel 0/3, raw oracle 3/3.
 
 `sessions.json` is the OpenCode-shaped view of this fixture: one session
 (`LF`), 18 messages and three probes kept outside the history. `checkpoints`

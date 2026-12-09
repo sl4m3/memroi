@@ -24,7 +24,11 @@ coding-agent (Codex-style) action loop:
   tags, or suffixes;
 - the simulator is deterministic; scoring uses typed assertion rules
   with `correct` / `incorrect` / `manual_review` statuses (a review is
-  not a success), never an LLM judge.
+  not a success), never an LLM judge. The current corpus
+  (`data/memory-lifecycle-2026-11-22-v2/`, rubric v3, protocol v5) has no
+  `manual_review`: fields are literal/typed-quantity/csv-set only and the
+  sole canonical refusal is `unknown`. The frozen v1 corpus stays on
+  rubric v2 / protocol v4 legacy scoring.
 
 This is a compatible reimplementation of the observable LedgerMind
 benchmark protocol in MemROI; no LedgerMind source is imported

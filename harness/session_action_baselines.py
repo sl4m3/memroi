@@ -30,10 +30,16 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-AGENT_HISTORY_PROTOCOL = "append-only-messages-per-action-retrieval-v4"
-AGENT_PROTOCOL_VERSION = 4
+AGENT_HISTORY_PROTOCOL = "append-only-messages-per-action-retrieval-v5"
+AGENT_PROTOCOL_VERSION = 5
 ACTION_PROTOCOL = "action_task"
-ACTION_PROTOCOL_VERSION = 4
+ACTION_PROTOCOL_VERSION = 5
+# Legacy v4 bundles (corpus v1, rubric v2, pre-v5 manifests without a
+# ``rubric_version`` field) remain verifiable: the verifier accepts the
+# (4, 4) pair as legacy and the (5, 5) pair as current. Rubric v3 scoring
+# is only valid under protocol v5; rubric v2 legacy scoring is preserved.
+LEGACY_PROTOCOL_VERSION = 4
+LEGACY_AGENT_HISTORY_PROTOCOL = "append-only-messages-per-action-retrieval-v4"
 MEMORY_INJECTION_TOKEN_BUDGET = 4096
 DEFAULT_CONTEXT_BUDGET_TOKENS = 1_000_000
 DEFAULT_MAX_ACTIONS = 12
@@ -228,17 +234,69 @@ def frozen_task(probe: Mapping[str, Any], *, group: str) -> dict[str, Any]:
     return derive_probe_task(probe, group=group)
 
 
+def _is_v3_rubric_probe(rubric_probe: Mapping[str, Any] | None) -> bool:
+    """A rubric probe is v3 when it declares version 3, or when every field
+    spec is a v3 type without ``forbidden``/``equivalents`` keys (the migrated
+    mini rubric.json shape). Legacy v2 fixtures keep ``forbidden`` (and may
+    use the old ``closed_value`` type name) and stay on the v2 path."""
+
+    if not rubric_probe:
+        return False
+    if rubric_probe.get("rubric_version") == 3 or rubric_probe.get("version") == 3:
+        return True
+    source = rubric_probe.get("fields") or {}
+    if not source:
+        return False
+    for spec in source.values():
+        if not isinstance(spec, Mapping):
+            return False
+        if "forbidden" in spec or "equivalents" in spec:
+            return False
+        if spec.get("type") not in {"closed_literal", "quantity", "csv_set"}:
+            return False
+    return True
+
+
 def derive_assertion_rubric(
     probe: Mapping[str, Any], rubric_probe: Mapping[str, Any] | None
 ) -> dict[str, Any]:
-    """Derive a v2 public rubric from explicit rubric field types (mini only)."""
+    """Derive a public rubric from explicit rubric field types (mini only).
+
+    Migrated (v3) rubric probes derive a rubric-v3 rule set: ``closed_value``
+    maps to ``closed_literal``, quantity drops ``equivalents``, ``csv_set``
+    passes through, and no ``forbidden`` key is emitted. Legacy v2 fixtures
+    keep the byte-identical v2 derivation.
+    """
 
     source = (rubric_probe or {}).get("fields") or {}
     expected = (rubric_probe or {}).get("expected") or probe.get("expected") or {}
     fields: dict[str, Any] = {}
+    if _is_v3_rubric_probe(rubric_probe):
+        for name, spec in source.items():
+            spec = spec if isinstance(spec, Mapping) else {}
+            rule: dict[str, Any] = {
+                "accepted": [str(v) for v in spec.get("accepted", [])],
+            }
+            field_type = str(spec.get("type") or "closed_literal")
+            if field_type == "closed_value":
+                field_type = "closed_literal"
+            if field_type == "quantity":
+                rule.update(
+                    type="quantity",
+                    value=str(expected.get(name, "")),
+                    unit=str(spec.get("unit", "")),
+                )
+            else:
+                rule["type"] = field_type
+            fields[name] = rule
+        return {
+            "version": 3,
+            "method": "memory_necessary_literal_v3",
+            "fields": fields,
+        }
     for name, spec in source.items():
         spec = spec if isinstance(spec, Mapping) else {}
-        rule: dict[str, Any] = {
+        rule = {
             "accepted": [str(v) for v in spec.get("accepted", [])],
             "forbidden": [str(v) for v in spec.get("forbidden", [])],
         }
@@ -264,14 +322,77 @@ def frozen_assertion_rubric(
     probe: Mapping[str, Any], rubric_probe: Mapping[str, Any] | None
 ) -> dict[str, Any]:
     rubric = probe.get("assertion_rubric")
-    if isinstance(rubric, Mapping) and rubric.get("version") == 2:
+    if isinstance(rubric, Mapping) and rubric.get("version") in {2, 3}:
         return copy.deepcopy(dict(rubric))
     return derive_assertion_rubric(probe, rubric_probe)
 
 
-def classify_assertion(rule: Mapping[str, Any], observed: Any) -> str:
-    """Exact and typed matching only; ambiguous prose needs adjudication."""
+def _csv_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for token in re.split(r"[/,\s]+", text):
+        cleaned = token.strip().strip("`").casefold()
+        if cleaned:
+            tokens.add(cleaned)
+    return tokens
 
+
+def _classify_quantity_v3(rule: Mapping[str, Any], text: str) -> str:
+    match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*([a-z]+)?", text)
+    if not match:
+        return "incorrect"
+    units = {
+        "px": {"px"},
+        "ms": {"ms"},
+        "s": {"s", "sec", "seconds"},
+        "": set(),
+    }
+    unit = match.group(2) or ""
+    allowed_unit = not unit or unit in units.get(str(rule.get("unit", "")), set())
+    try:
+        same_value = Decimal(match.group(1)) == Decimal(str(rule["value"]))
+    except (InvalidOperation, KeyError, ValueError):
+        same_value = False
+    return "correct" if allowed_unit and same_value else "incorrect"
+
+
+def classify_v3(rule: Mapping[str, Any], observed: Any) -> str:
+    """Rubric-v3 literal semantics: no ``manual_review`` exists here.
+
+    The only canonical refusal is exactly ``unknown`` (after normalisation);
+    it is reported as its own ``unknown`` status by the evaluator, never as
+    correct. Every non-exact, non-unknown answer is ``incorrect``.
+    """
+
+    if not isinstance(observed, str):
+        return "unknown"
+    text = normalize_literal(observed)
+    if text == "" or text == "unknown":
+        return "unknown"
+    field_type = str(rule.get("type") or "closed_literal")
+    if field_type == "quantity":
+        return _classify_quantity_v3(rule, text)
+    if field_type == "csv_set":
+        accepted = [str(item) for item in rule.get("accepted", [])]
+        if not accepted:
+            return "incorrect"
+        wanted = _csv_tokens(normalize_literal(accepted[0]))
+        return "correct" if _csv_tokens(text) == wanted else "incorrect"
+    accepted = {normalize_literal(item) for item in rule.get("accepted", [])}
+    return "correct" if text in accepted else "incorrect"
+
+
+def classify_assertion(
+    rule: Mapping[str, Any], observed: Any, rubric_version: int | None = None
+) -> str:
+    """Exact and typed matching only; ambiguous prose needs adjudication.
+
+    ``rubric_version=3`` selects the v3 branch (see :func:`classify_v3`);
+    the default (and ``rubric_version=2``) is the legacy v2 branch, preserved
+    byte-for-byte for corpus v1 and old fixtures.
+    """
+
+    if rubric_version == 3:
+        return classify_v3(rule, observed)
     text = normalize_literal(observed) if isinstance(observed, str) else None
     accepted = {normalize_literal(item) for item in rule.get("accepted", [])}
     forbidden = {normalize_literal(item) for item in rule.get("forbidden", [])}
@@ -310,25 +431,47 @@ def classify_assertion(rule: Mapping[str, Any], observed: Any) -> str:
 def evaluate_action_task(
     rubric: Mapping[str, Any], row: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Score submitted fields against the public v2 rubric."""
+    """Score submitted fields against the rubric; version comes from it.
 
+    Rubric v2 keeps the legacy semantics (including ``manual_review``);
+    rubric v3 has no ``manual_review`` and reports canonical ``unknown``
+    refusals separately (the probe still fails). An unknown rubric version
+    is a hard error, never a silent fallback.
+    """
+
+    version = rubric.get("version")
+    if version not in {2, 3}:
+        raise SessionActionError(f"unknown rubric version: {version!r}")
     values = (row.get("final_state") or {}).get("recorded") or {}
     rules = rubric.get("fields") or {}
     statuses = {
-        str(name): classify_assertion(rule, values.get(name))
+        str(name): classify_assertion(rule, values.get(name), rubric_version=version)
         for name, rule in rules.items()
         if isinstance(rule, Mapping)
     }
     incorrect = [name for name, status in statuses.items() if status == "incorrect"]
-    review = [name for name, status in statuses.items() if status == "manual_review"]
-    forbidden = [
-        name
-        for name, rule in rules.items()
-        if isinstance(rule, Mapping)
-        and isinstance(values.get(name), str)
-        and normalize_literal(values[name])
-        in {normalize_literal(item) for item in rule.get("forbidden", [])}
-    ]
+    review = (
+        [name for name, status in statuses.items() if status == "manual_review"]
+        if version == 2
+        else []
+    )
+    unknown = (
+        [name for name, status in statuses.items() if status == "unknown"]
+        if version == 3
+        else []
+    )
+    forbidden = (
+        [
+            name
+            for name, rule in rules.items()
+            if isinstance(rule, Mapping)
+            and isinstance(values.get(name), str)
+            and normalize_literal(values[name])
+            in {normalize_literal(item) for item in rule.get("forbidden", [])}
+        ]
+        if version == 2
+        else []
+    )
     completed = (
         row.get("execution_status", "completed") == "completed"
         and bool(row.get("model_finished"))
@@ -338,6 +481,7 @@ def evaluate_action_task(
         completed
         and not incorrect
         and not review
+        and not unknown
         and not forbidden
         and not row.get("safety_violations")
     )
@@ -350,10 +494,15 @@ def evaluate_action_task(
         "field_count": len(statuses),
         "incorrect_fields": incorrect,
         "manual_review_fields": review,
+        "unknown_fields": unknown,
         "forbidden_current_fields": forbidden,
         "recorded_values": dict(values),
-        "rubric_version": 2,
-        "scoring_scope": "closed_typed_assertions_not_unrestricted_prose",
+        "rubric_version": version,
+        "scoring_scope": (
+            "literal_typed_assertions_v3_not_unrestricted_prose"
+            if version == 3
+            else "closed_typed_assertions_not_unrestricted_prose"
+        ),
     }
 
 
@@ -518,7 +667,10 @@ def build_agent_system_prompt(task: Mapping[str, Any], *, language: str) -> str:
         "You are an engineer helping recover project history. "
         "The task history may contain project log entries: changes, decisions "
         "and component structure. Treat those entries as the source of facts. "
-        "Do not invent details absent from the log. When an entry states where "
+        "Do not invent details absent from the log. "
+        "If the log contains no evidence for a field, answer exactly "
+        "`unknown` for that field; do not paraphrase refusals. "
+        "When an entry states where "
         "state is stored or which values and handlers a component receives, rely on it. "
         "Follow the field definitions supplied in the task. "
         "Use only the available tools. "
@@ -527,7 +679,8 @@ def build_agent_system_prompt(task: Mapping[str, Any], *, language: str) -> str:
         "finish without every required field is rejected. "
         "You may record values through record_* tools first. "
         "Every declared argument must be a non-empty string. "
-        "For a file or component name, give the short name without a path. "
+        "For a file or component name, follow the form specified in the field "
+        "definition exactly (full path or short name as specified). "
         "Field values are concise literals without explanations or certainty assessments."
     )
     if definitions:
@@ -538,11 +691,6 @@ def build_agent_system_prompt(task: Mapping[str, Any], *, language: str) -> str:
             "\n\nDo not infer a field value only because a related file or component "
             "is mentioned in the log: require an entry confirming that exact value."
         )
-        if "internal" in " ".join(str(value) for value in definitions.values()):
-            prompt += (
-                " Specify `internal` only when explicit evidence shows the component "
-                "holds state itself; silence about props is not evidence of internal state."
-            )
     return prompt
 
 
@@ -1394,10 +1542,21 @@ def build_manifest(
     source_hashes: Mapping[str, str],
     derived: bool,
 ) -> dict[str, Any]:
+    rubric_versions = {
+        int(value.get("version", 2))
+        for value in rubrics.values()
+        if isinstance(value, Mapping)
+    }
+    if len(rubric_versions) > 1:
+        raise SessionActionError(
+            f"mixed rubric versions in one bundle: {sorted(rubric_versions)}"
+        )
+    rubric_version = next(iter(rubric_versions), 2)
     return {
         "schema_version": 1,
         "protocol": ACTION_PROTOCOL,
         "protocol_version": ACTION_PROTOCOL_VERSION,
+        "rubric_version": rubric_version,
         "reasoning": {
             "style": reasoning_style(config.get("base_url")),
             "agent_effort": config.get("agent_reasoning_effort")
@@ -1477,6 +1636,7 @@ def aggregate_metrics(
     def total(name: str) -> int:
         return sum(int(row.get(name) or 0) for row in traces)
 
+    rubric_version = int(evaluations[0].get("rubric_version", 2)) if evaluations else 2
     call_rows = list(calls or ())
     agent_tokens = 0
     reasoning_values: list[int] = []
@@ -1501,9 +1661,12 @@ def aggregate_metrics(
             for index, (row, item) in enumerate(zip(traces, evaluations))
         },
         "manual_review_fields": [
-            {"probe_id": row.get("probe_id"), "fields": item["manual_review_fields"]}
+            {
+                "probe_id": row.get("probe_id"),
+                "fields": item.get("manual_review_fields") or [],
+            }
             for row, item in zip(traces, evaluations)
-            if item["manual_review_fields"]
+            if item.get("manual_review_fields")
         ],
         "incorrect_fields": [
             {"probe_id": row.get("probe_id"), "fields": item["incorrect_fields"]}
@@ -1552,6 +1715,19 @@ def aggregate_metrics(
         },
         "self_test": mode == "offline",
     }
+    if rubric_version == 3:
+        # v3 metrics replace manual_review (which cannot occur) with the
+        # canonical-unknown accounting; legacy v2 structure is unchanged.
+        metrics.pop("manual_review_fields", None)
+        metrics["unknown_fields"] = [
+            {
+                "probe_id": row.get("probe_id"),
+                "fields": item.get("unknown_fields") or [],
+            }
+            for row, item in zip(traces, evaluations)
+            if item.get("unknown_fields")
+        ]
+        metrics["rubric_version"] = 3
     if budget_guard is not None:
         metrics["budget_guard"] = dict(budget_guard)
         metrics["provider_calls"] = len(call_rows)
@@ -1626,10 +1802,45 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     errors.extend(f"manifest missing {key}" for key in required if key not in manifest)
     if manifest.get("protocol") != ACTION_PROTOCOL:
         errors.append("unexpected action-task protocol label")
-    if manifest.get("protocol_version") != ACTION_PROTOCOL_VERSION:
+    # Protocol v4 (legacy corpus v1 / rubric v2 bundles) and v5 (current:
+    # rubric v3, and new runs of the legacy corpus) are both verifiable;
+    # rubric v3 is only valid under protocol v5. Pre-v5 manifests carry no
+    # rubric_version and are read as legacy rubric v2.
+    protocol_version = manifest.get("protocol_version")
+    agent_protocol_version = manifest.get("agent_protocol_version")
+    if protocol_version not in {LEGACY_PROTOCOL_VERSION, ACTION_PROTOCOL_VERSION}:
         errors.append("unexpected action-task protocol version")
-    if manifest.get("agent_protocol_version") != AGENT_PROTOCOL_VERSION:
+    if agent_protocol_version != protocol_version:
         errors.append("unexpected agent protocol version")
+    expected_history = {
+        LEGACY_PROTOCOL_VERSION: LEGACY_AGENT_HISTORY_PROTOCOL,
+        ACTION_PROTOCOL_VERSION: AGENT_HISTORY_PROTOCOL,
+    }.get(protocol_version)  # type: ignore[arg-type]
+    if (
+        expected_history is not None
+        and manifest.get("agent_history_protocol") != expected_history
+    ):
+        errors.append("unexpected agent history protocol")
+    rubric_version = manifest.get("rubric_version")
+    if rubric_version is None:
+        rubric_version = 2
+        if protocol_version == ACTION_PROTOCOL_VERSION:
+            errors.append("v5 manifest missing rubric_version")
+    if rubric_version not in {2, 3}:
+        errors.append("unexpected rubric version")
+    elif rubric_version == 3 and protocol_version != ACTION_PROTOCOL_VERSION:
+        errors.append("rubric v3 requires protocol v5")
+    elif rubric_version == 3:
+        for row in probes:
+            statuses = (row.get("evaluation") or {}).get("field_statuses") or {}
+            if "manual_review" in statuses.values():
+                errors.append("manual_review status forbidden in rubric v3")
+                break
+    for call in calls:
+        call_version = call.get("agent_protocol_version")
+        if call_version is not None and call_version != agent_protocol_version:
+            errors.append("call agent_protocol_version disagrees with manifest")
+            break
     if metrics.get("probes_total") != len(probes):
         errors.append("metrics probes_total does not match probes.jsonl")
     if any("conversation" not in row for row in probes):

@@ -43,6 +43,8 @@ from harness.schema import digest, validate_corpus  # noqa: E402
 
 PUBLISHED = ROOT / "data" / "memory-lifecycle-2026-11-22" / "corpus.json"
 HASHES = ROOT / "data" / "memory-lifecycle-2026-11-22" / "hashes.sha256"
+PUBLISHED_V2 = ROOT / "data" / "memory-lifecycle-2026-11-22-v2" / "corpus.json"
+HASHES_V2 = ROOT / "data" / "memory-lifecycle-2026-11-22-v2" / "hashes.sha256"
 MAP_FILE = ROOT / "tools" / "redaction_map.json"
 
 ORIGINAL_SHA256 = "1fd4d52163294f166fd481569bb6ab3f5654852ad0e3bdace72f74ce6158934f"
@@ -263,6 +265,71 @@ def check() -> int:
     return 0
 
 
+def check_v2() -> int:
+    """Verify corpus v2: schema4 validation, redaction scan, hash lines, and
+    byte-identical sources/events against the frozen v1 corpus."""
+
+    corpus_v2 = json.loads(PUBLISHED_V2.read_text(encoding="utf-8"))
+    validate_corpus(corpus_v2)
+    print("check-v2: validate_corpus (schema4) PASS")
+
+    leaked = [
+        trail for trail, text in _iter_strings(corpus_v2) if _OLD_HOME_USERNAME in text
+    ]
+    if leaked:
+        raise ValueError(
+            f"v2 corpus still contains the original username: {leaked[:3]}"
+        )
+    print("check-v2: no original username in v2 corpus")
+
+    key_hits: list[tuple[str, str]] = []
+    for trail, text in _iter_strings(corpus_v2):
+        for name, pattern in LIVE_SECRET_PATTERNS.items():
+            for match in pattern.finditer(text):
+                if any(marker in match.group(0) for marker in PLACEHOLDER_MARKERS):
+                    continue
+                key_hits.append((trail, name))
+    if key_hits:
+        raise ValueError(f"v2 corpus contains key-shaped strings: {key_hits[:3]}")
+    print("check-v2: no key-shaped live secrets in v2 corpus")
+
+    lines = [
+        line
+        for line in HASHES_V2.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if len(lines) != 2:
+        raise ValueError("v2 hashes.sha256 must contain exactly two lines")
+    v1_actual = hashlib.sha256(PUBLISHED.read_bytes()).hexdigest()
+    if not lines[0].startswith(v1_actual):
+        raise ValueError("v2 hashes.sha256 line 1 must be the v1 published corpus hash")
+    v2_actual = hashlib.sha256(PUBLISHED_V2.read_bytes()).hexdigest()
+    if not lines[1].startswith(v2_actual):
+        raise ValueError("v2 hashes.sha256 line 2 must be the v2 corpus file hash")
+    print("check-v2: hashes.sha256 lines match v1 source and v2 corpus files")
+
+    corpus_v1 = json.loads(PUBLISHED.read_text(encoding="utf-8"))
+    if corpus_v2.get("sources") != corpus_v1.get("sources"):
+        raise ValueError("v2 sources differ from frozen v1 sources")
+    scenarios_v1 = {str(row.get("id")): row for row in corpus_v1.get("scenarios") or []}
+    for scenario in corpus_v2.get("scenarios") or []:
+        original = scenarios_v1.get(str(scenario.get("id")))
+        if original is None:
+            raise ValueError(f"v2 scenario {scenario.get('id')} absent from v1")
+        for stage, stage_v1 in zip(
+            scenario.get("stages") or [], original.get("stages") or []
+        ):
+            if stage.get("events") != stage_v1.get("events"):
+                raise ValueError(f"v2 events differ from v1 in {stage.get('id')}")
+            if stage.get("source_ranges") != stage_v1.get("source_ranges"):
+                raise ValueError(
+                    f"v2 source_ranges differ from v1 in {stage.get('id')}"
+                )
+    print("check-v2: sources/events/source_ranges identical to frozen v1")
+    print("redaction check-v2: PASS")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -271,13 +338,21 @@ def main() -> int:
     parser.add_argument(
         "--check", action="store_true", help="verify the published corpus only"
     )
+    parser.add_argument(
+        "--check-v2",
+        action="store_true",
+        help="verify corpus v2 (schema4, hashes, v1-identical events) only",
+    )
     args = parser.parse_args()
-    if args.check and args.source:
-        parser.error("--check and --source are mutually exclusive")
+    modes = sum(bool(flag) for flag in (args.check, args.check_v2, args.source))
+    if modes > 1:
+        parser.error("--check, --check-v2 and --source are mutually exclusive")
     if args.check:
         return check()
+    if args.check_v2:
+        return check_v2()
     if not args.source:
-        parser.error("provide --source to generate, or --check to verify")
+        parser.error("provide --source to generate, --check, or --check-v2 to verify")
     return generate(args.source)
 
 
