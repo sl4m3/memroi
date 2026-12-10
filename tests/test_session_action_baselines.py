@@ -149,7 +149,7 @@ def test_action_catalog_is_stable_and_finish_is_last() -> None:
     names = [item["action"] for item in sab.action_catalog(task)]
     assert names == [item["action"] for item in sab.action_catalog(task)]
     assert names[-1] == "finish"
-    assert set(names[:-1]) == {"record_diarizer", "record_device"}
+    assert set(names[:-1]) == {"record_diarizer", "record_transcription_model"}
     assert sab.digest_json(sab.action_catalog(task)) == sab.digest_json(
         sab.action_catalog(task)
     )

@@ -41,16 +41,16 @@ MINI = ROOT / "configs" / "scenarios" / "mini.json"
 LIVE_FILES = (
     "mini.json",
     "all.json",
-    "all-v3-baselines.json",
-    "all-v3-mem0.json",
-    "all-v3-ledgermind.json",
+    "all-baselines.json",
+    "all-mem0.json",
+    "all-ledgermind.json",
 )
 LIVE_BUDGETS = {
     "mini.json": 3.0,
     "all.json": 3.0,
-    "all-v3-baselines.json": 3.0,
-    "all-v3-mem0.json": 3.0,
-    "all-v3-ledgermind.json": 3.0,
+    "all-baselines.json": 3.0,
+    "all-mem0.json": 3.0,
+    "all-ledgermind.json": 3.0,
 }
 
 

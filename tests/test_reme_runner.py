@@ -253,10 +253,10 @@ def test_runner_offline_full_run_with_fake_reme_server_and_backend(tmp_path):
     )
     config["reme_file_sha256"] = "a" * 64
     config["reme_config_digest"] = "sha256:" + "b" * 64
-    # Seed block exactly as load_config builds it for all-v3-reme.json
+    # Seed block exactly as load_config builds it for all-reme.json
     # (_trim_offline cleared the shipped mini reme sidecar, so transplant
     # the shipped seed).
-    shipped = runner.load_config(ROOT / "configs" / "scenarios" / "all-v3-reme.json")
+    shipped = runner.load_config(ROOT / "configs" / "scenarios" / "all-reme.json")
     config["reme"] = dict(shipped["reme"])
     runner.validate_config(config)
 

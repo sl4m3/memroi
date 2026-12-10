@@ -1,12 +1,12 @@
 """Canonical scenario-config inventory.
 
 The benchmark launches from exactly six shipped scenario configs, all
-of them live on the v3 data canon; live configs must declare their
+of them live on the current corpus; live configs must declare their
 parallelism/budget explicitly in the scenario file and must enable the
 semantic judge ``judge_enabled=true`` there (the loader rejects silent
-DEFAULTS and literal scoring — see load_config). ``all-v3-mem0.json``
-is the canonical v3 mem0 config (continuous family path) and
-``all-v3-reme.json`` its reme twin; ``mini.json`` keeps the synthetic
+DEFAULTS and literal scoring — see load_config). ``all-mem0.json``
+is the canonical mem0 config (continuous family path) and
+``all-reme.json`` its reme twin; ``mini.json`` keeps the synthetic
 mini fixture by design.
 """
 
@@ -29,26 +29,26 @@ SCENARIOS_DIR = ROOT / "configs" / "scenarios"
 CANONICAL = {
     "mini.json",
     "all.json",
-    "all-v3-baselines.json",
-    "all-v3-ledgermind.json",
-    "all-v3-mem0.json",
-    "all-v3-reme.json",
+    "all-baselines.json",
+    "all-ledgermind.json",
+    "all-mem0.json",
+    "all-reme.json",
 }
 LIVE_FILES = (
     "mini.json",
     "all.json",
-    "all-v3-baselines.json",
-    "all-v3-ledgermind.json",
-    "all-v3-mem0.json",
-    "all-v3-reme.json",
+    "all-baselines.json",
+    "all-ledgermind.json",
+    "all-mem0.json",
+    "all-reme.json",
 )
 LIVE_BUDGETS = {
     "mini.json": 3.0,
     "all.json": 3.0,
-    "all-v3-baselines.json": 3.0,
-    "all-v3-ledgermind.json": 3.0,
-    "all-v3-mem0.json": 3.0,
-    "all-v3-reme.json": 3.0,
+    "all-baselines.json": 3.0,
+    "all-ledgermind.json": 3.0,
+    "all-mem0.json": 3.0,
+    "all-reme.json": 3.0,
 }
 ALL_SIX_ARMS = [
     "no_memory",
@@ -61,14 +61,14 @@ ALL_SIX_ARMS = [
 LIVE_ARMS_BY_FILE = {
     "mini.json": ALL_SIX_ARMS,
     "all.json": ALL_SIX_ARMS,
-    "all-v3-baselines.json": ["no_memory", "raw_history", "sqlite_fts5"],
-    "all-v3-ledgermind.json": ["ledgermind"],
-    "all-v3-mem0.json": ["mem0_oss"],
-    "all-v3-reme.json": ["reme"],
+    "all-baselines.json": ["no_memory", "raw_history", "sqlite_fts5"],
+    "all-ledgermind.json": ["ledgermind"],
+    "all-mem0.json": ["mem0_oss"],
+    "all-reme.json": ["reme"],
 }
-MEM0_FILES = {"mini.json", "all.json", "all-v3-mem0.json"}
-LEDGERMIND_FILES = {"mini.json", "all.json", "all-v3-ledgermind.json"}
-REME_FILES = {"mini.json", "all.json", "all-v3-reme.json"}
+MEM0_FILES = {"mini.json", "all.json", "all-mem0.json"}
+LEDGERMIND_FILES = {"mini.json", "all.json", "all-ledgermind.json"}
+REME_FILES = {"mini.json", "all.json", "all-reme.json"}
 
 
 def _raw(name: str) -> dict:
@@ -219,7 +219,7 @@ def test_offline_ledgermind_without_shards_loads_as_one_family_shard() -> None:
 def test_live_config_without_ledgermind_arm_loads_without_shards() -> None:
     # The shards gate fires only for live configs carrying the ledgermind
     # arm; other live arms load with the key unset (None).
-    for name in ("all-v3-baselines.json", "all-v3-mem0.json"):
+    for name in ("all-baselines.json", "all-mem0.json"):
         config = runner.load_config(SCENARIOS_DIR / name)
         assert "ledgermind" not in config["arms"]
         assert config["ledgermind_shards"] is None
@@ -248,7 +248,7 @@ def test_loader_rejects_live_config_without_semantic_judge(
 def test_loader_rejects_live_reme_config_without_reme_shards(
     tmp_path: Path, as_null: bool
 ) -> None:
-    raw = _raw("all-v3-reme.json")  # live, reme arm present
+    raw = _raw("all-reme.json")  # live, reme arm present
     assert raw["reme_shards"] == 4
     if as_null:
         raw["reme_shards"] = None
@@ -263,17 +263,17 @@ def test_loader_rejects_live_reme_config_without_reme_shards(
 def test_loader_rejects_invalid_reme_shards_value(
     tmp_path: Path, value: object
 ) -> None:
-    raw = _raw("all-v3-reme.json")
+    raw = _raw("all-reme.json")
     raw["reme_shards"] = value
     path = _write_tmp_scenario(tmp_path, raw)
     with pytest.raises(SessionActionError, match="reme_shards"):
         runner.load_config(path)
 
 
-def test_all_v3_mem0_config_loads_with_v3_paths() -> None:
-    # Canonical continuous-family mem0 v3 config: judge-only scoring,
-    # explicit parallelism/budget, v3 data paths that exist.
-    config = runner.load_config(SCENARIOS_DIR / "all-v3-mem0.json")
+def test_all_mem0_config_loads_with_corpus_paths() -> None:
+    # Canonical continuous-family mem0 config: judge-only scoring,
+    # explicit parallelism/budget, current-corpus data paths that exist.
+    config = runner.load_config(SCENARIOS_DIR / "all-mem0.json")
     assert config["arms"] == ["mem0_oss"]
     assert config["judge_enabled"] is True
     assert config["workers"] == 4
@@ -282,14 +282,14 @@ def test_all_v3_mem0_config_loads_with_v3_paths() -> None:
     assert config["top_k"] == 8
     assert config["memory_injection_budget_tokens"] == 4096
     for key in ("corpus", "sessions", "rubric"):
-        assert "memory-lifecycle-2026-11-22-v3" in str(config[key])
+        assert "memory-lifecycle-2026-11-22" in str(config[key])
         assert (ROOT / str(config[key])).is_file()
 
 
-def test_all_v3_reme_config_loads_with_v3_paths() -> None:
-    # Canonical continuous-family reme v3 config: judge-only scoring,
-    # explicit parallelism/budget/shards, v3 data paths that exist.
-    config = runner.load_config(SCENARIOS_DIR / "all-v3-reme.json")
+def test_all_reme_config_loads_with_corpus_paths() -> None:
+    # Canonical continuous-family reme config: judge-only scoring,
+    # explicit parallelism/budget/shards, current-corpus paths that exist.
+    config = runner.load_config(SCENARIOS_DIR / "all-reme.json")
     assert config["arms"] == ["reme"]
     assert config["judge_enabled"] is True
     assert config["workers"] == 4
@@ -301,5 +301,5 @@ def test_all_v3_reme_config_loads_with_v3_paths() -> None:
     assert config["_reme_config"] is not None
     assert config["reme"]["probe_read_path"] == "hook_fork_recall_only"
     for key in ("corpus", "sessions", "rubric"):
-        assert "memory-lifecycle-2026-11-22-v3" in str(config[key])
+        assert "memory-lifecycle-2026-11-22" in str(config[key])
         assert (ROOT / str(config[key])).is_file()

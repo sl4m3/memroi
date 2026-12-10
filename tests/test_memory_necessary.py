@@ -1,4 +1,4 @@
-"""Corpus v2/mini rubric invariants and rescore tests."""
+"""Current-corpus/mini rubric invariants and rescore tests."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from harness.session_action_baselines import digest_json  # noqa: E402
+
 
 def _load_tool(name: str, path: Path) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
@@ -28,8 +30,7 @@ rescore_tool = _load_tool(
 )
 
 MINI = ROOT / "examples" / "mini-15-rounds"
-V1 = ROOT / "data" / "memory-lifecycle-2026-11-22"
-V2 = ROOT / "data" / "memory-lifecycle-2026-11-22-v2"
+CORPUS = ROOT / "data" / "memory-lifecycle-2026-11-22"
 
 
 def _load_json(path: Path) -> dict:
@@ -92,9 +93,9 @@ def test_mini_schema4_loads_and_rubric_aligns() -> None:
     assert _rubric_violations(corpus, rubric) == []
 
 
-def test_v2_corpus_counts_and_frozen_v1_events() -> None:
-    corpus = _load_json(V2 / "corpus.json")
-    rubric = _load_json(V2 / "rubric.json")
+def test_corpus_counts_and_frozen_events() -> None:
+    corpus = _load_json(CORPUS / "corpus.json")
+    rubric = _load_json(CORPUS / "rubric.json")
     assert corpus["schema_version"] == 4
     assert _rubric_violations(corpus, rubric) == []
     probes = [
@@ -107,21 +108,31 @@ def test_v2_corpus_counts_and_frozen_v1_events() -> None:
     fields = sum(len(probe["expected"]) for probe in probes)
     assert corpus["field_count"] == fields == rubric["field_count"]
     for probe in probes:
-        assert probe["assertion_rubric"]["version"] == 3
+        assert probe["assertion_rubric"]["version"] == 4
         assert set(probe["historical_literal_fields"]) == set(probe["expected"])
 
-    corpus_v1 = _load_json(V1 / "corpus.json")
-    assert corpus["sources"] == corpus_v1["sources"]
-    for scenario, scenario_v1 in zip(corpus["scenarios"], corpus_v1["scenarios"]):
-        for stage, stage_v1 in zip(scenario["stages"], scenario_v1["stages"]):
-            assert stage["events"] == stage_v1["events"]
-            assert stage["source_ranges"] == stage_v1["source_ranges"]
+    # Frozen-events invariant: sources/events/source_ranges were verified
+    # identical across the superseded v1/v2 corpora and the current corpus
+    # before v1/v2 were dropped; pin their digest so the check survives
+    # without keeping the superseded files.
+    frozen_payload = {
+        "sources": corpus["sources"],
+        "stages": [
+            {"events": stage["events"], "source_ranges": stage["source_ranges"]}
+            for scenario in corpus["scenarios"]
+            for stage in scenario["stages"]
+        ],
+    }
+    assert (
+        digest_json(frozen_payload)
+        == "sha256:fb3c9db02369e271fbadb607d257a903a1f918914de056c0fb54039d1343fc86"
+    )
 
 
-def test_v2_offline_jobs_use_rubric_v3(tmp_path: Path) -> None:
+def test_offline_jobs_use_rubric_v3(tmp_path: Path) -> None:
     from tools import run_session_baselines as runner
 
-    # The canonical v2 config is the live one; job assembly itself is
+    # The canonical config is the live one; job assembly itself is
     # offline data work, so trim it to the legacy arms/mode in memory.
     config = runner.load_config(ROOT / "configs" / "scenarios" / "all.json")
     config["mode"] = "offline"
@@ -136,7 +147,7 @@ def test_v2_offline_jobs_use_rubric_v3(tmp_path: Path) -> None:
 
 
 def rubric_probe_count() -> int:
-    rubric = json.loads((V2 / "rubric.json").read_text(encoding="utf-8"))
+    rubric = json.loads((CORPUS / "rubric.json").read_text(encoding="utf-8"))
     return int(rubric["probe_count"])
 
 

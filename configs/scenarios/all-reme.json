@@ -1,19 +1,18 @@
 {
   "schema_version": 1,
   "provider_file": "../provider.json",
-  "name": "all-v3-live-baselines",
-  "out_dir": "../memroi-runs/session-actions-all-v3-baselines",
-  "corpus": "data/memory-lifecycle-2026-11-22-v3/corpus.json",
-  "sessions": "data/memory-lifecycle-2026-11-22-v3/sessions.json",
-  "rubric": "data/memory-lifecycle-2026-11-22-v3/rubric.json",
+  "reme_file": "../reme.json",
+  "name": "all-live-reme",
+  "out_dir": "../memroi-runs/session-actions-all-reme",
+  "corpus": "data/memory-lifecycle-2026-11-22/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22/rubric.json",
   "mode": "live",
   "provider": "openai_compatible",
   "allow_live": true,
   "judge_enabled": true,
   "arms": [
-    "no_memory",
-    "raw_history",
-    "sqlite_fts5"
+    "reme"
   ],
   "language": "en",
   "max_actions": 12,
@@ -23,5 +22,6 @@
   "budget_cap_usd": 3.0,
   "mock_reject_probe_ids": [],
   "workers": 4,
-  "generation_concurrency": 50
+  "generation_concurrency": 50,
+  "reme_shards": 4
 }

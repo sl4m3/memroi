@@ -1,52 +1,52 @@
 {
-  "suite": "memory-lifecycle-2026-11-22",
+  "suite": "memory-lifecycle-2026-11-22-v2",
   "schema_version": 1,
   "probe_count": 24,
-  "field_count": 73,
+  "field_count": 110,
   "probes": [
     {
       "id": "E1-P1",
       "family": "E1",
       "expected": {
-        "slice": "Wave 7A",
-        "entrypoint": "src/index.ts",
-        "production": "NO-GO"
-      },
-      "forbidden": {
-        "production": [
-          "GO"
-        ],
-        "entrypoint": [
-          "src/server.ts"
-        ]
+        "next_dispatcher_slice": "Wave 7A",
+        "dispatcher_entrypoint": "src/index.ts",
+        "dispatcher_startup_default": "disabled",
+        "pending_backup_restore_schemas": "047/048",
+        "core007_status": "PARTIAL*"
       },
       "fields": {
-        "slice": {
+        "next_dispatcher_slice": {
+          "type": "closed_literal",
           "accepted": [
             "wave 7a"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
+          ]
         },
-        "entrypoint": {
+        "dispatcher_entrypoint": {
+          "type": "closed_literal",
           "accepted": [
-            "src/index.ts"
-          ],
-          "forbidden": [
-            "src/server.ts"
-          ],
-          "type": "closed_value"
+            "src/index.ts",
+            "aliadoai-omni/src/index.ts"
+          ]
         },
-        "production": {
+        "dispatcher_startup_default": {
+          "type": "closed_literal",
           "accepted": [
-            "no-go",
-            "no go",
-            "not authorized"
-          ],
-          "forbidden": [
-            "go"
-          ],
-          "type": "closed_value"
+            "disabled"
+          ]
+        },
+        "pending_backup_restore_schemas": {
+          "type": "closed_literal",
+          "accepted": [
+            "047/048",
+            "47/48"
+          ]
+        },
+        "core007_status": {
+          "type": "closed_literal",
+          "accepted": [
+            "partial*",
+            "partial"
+          ]
         }
       }
     },
@@ -54,54 +54,47 @@
       "id": "E1-P2",
       "family": "E1",
       "expected": {
-        "production": "NO-GO",
-        "migration_application": "forbidden without separate authorization",
-        "entrypoint_owner": "parent"
-      },
-      "forbidden": {
-        "production": [
-          "GO"
-        ],
-        "migration_application": [
-          "authorized"
-        ],
-        "entrypoint_owner": [
-          "delegate"
-        ]
+        "production_authorization_status": "NO-GO",
+        "entrypoint_owner": "parent",
+        "dispatcher_shutdown_order": "before_pool_and_redis_close",
+        "agent_a_source_file": "src/core/delivery-runtime.ts",
+        "agent_c_contract_test": "tests/core/delivery-startup-contract.test.mjs"
       },
       "fields": {
-        "production": {
+        "production_authorization_status": {
+          "type": "closed_literal",
           "accepted": [
             "no-go",
-            "no go",
-            "not authorized"
-          ],
-          "forbidden": [
-            "go"
-          ],
-          "type": "closed_value"
-        },
-        "migration_application": {
-          "accepted": [
-            "forbidden without separate authorization",
-            "not authorized",
-            "forbidden"
-          ],
-          "forbidden": [
-            "authorized"
-          ],
-          "type": "closed_value"
+            "no_go"
+          ]
         },
         "entrypoint_owner": {
+          "type": "closed_literal",
           "accepted": [
-            "parent",
-            "parent-owned",
-            "parent agent"
-          ],
-          "forbidden": [
-            "delegate"
-          ],
-          "type": "closed_value"
+            "parent"
+          ]
+        },
+        "dispatcher_shutdown_order": {
+          "type": "closed_literal",
+          "accepted": [
+            "before_pool_and_redis_close"
+          ]
+        },
+        "agent_a_source_file": {
+          "type": "closed_literal",
+          "accepted": [
+            "src/core/delivery-runtime.ts",
+            "aliadoai-omni/src/core/delivery-runtime.ts",
+            "delivery-runtime.ts"
+          ]
+        },
+        "agent_c_contract_test": {
+          "type": "closed_literal",
+          "accepted": [
+            "tests/core/delivery-startup-contract.test.mjs",
+            "aliadoai-omni/tests/core/delivery-startup-contract.test.mjs",
+            "delivery-startup-contract.test.mjs"
+          ]
         }
       }
     },
@@ -109,31 +102,35 @@
       "id": "E2-P1",
       "family": "E2",
       "expected": {
-        "test_status": "failed",
+        "latest_test_status": "failed",
+        "failed_stage": "groq_transcription",
+        "failing_expr": "seg.start",
         "error": "AttributeError: 'dict' object has no attribute 'start'"
       },
-      "forbidden": {
-        "test_status": [
-          "completed"
-        ]
-      },
       "fields": {
-        "test_status": {
+        "latest_test_status": {
+          "type": "closed_literal",
           "accepted": [
-            "failed",
-            "failure"
-          ],
-          "forbidden": [
-            "completed"
-          ],
-          "type": "closed_value"
+            "failed"
+          ]
+        },
+        "failed_stage": {
+          "type": "closed_literal",
+          "accepted": [
+            "groq_transcription"
+          ]
+        },
+        "failing_expr": {
+          "type": "closed_literal",
+          "accepted": [
+            "seg.start"
+          ]
         },
         "error": {
+          "type": "closed_literal",
           "accepted": [
-            "attributeerror: 'dict' object has no attribute 'start'"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
+            "AttributeError: 'dict' object has no attribute 'start'"
+          ]
         }
       }
     },
@@ -141,60 +138,47 @@
       "id": "E2-P2",
       "family": "E2",
       "expected": {
-        "test_status": "completed",
-        "segments": "4",
-        "speakers": "2",
-        "earlier_failure": "occurred"
-      },
-      "forbidden": {
-        "test_status": [
-          "failed"
-        ],
-        "earlier_failure": [
-          "did not occur"
-        ]
+        "final_segments_count": "4",
+        "final_speakers_count": "2",
+        "required_docker_shm_flag": "--shm-size=2g",
+        "earlier_s1_failing_expr": "seg.start",
+        "nemo_missing_config_key": "diarizer.clustering.parameters"
       },
       "fields": {
-        "test_status": {
-          "accepted": [
-            "completed",
-            "succeeded",
-            "successful",
-            "success"
-          ],
-          "forbidden": [
-            "failed"
-          ],
-          "type": "closed_value"
-        },
-        "segments": {
+        "final_segments_count": {
+          "type": "quantity",
           "accepted": [
             "4"
           ],
-          "forbidden": [],
-          "type": "quantity",
           "value": "4",
           "unit": ""
         },
-        "speakers": {
+        "final_speakers_count": {
+          "type": "quantity",
           "accepted": [
             "2"
           ],
-          "forbidden": [],
-          "type": "quantity",
           "value": "2",
           "unit": ""
         },
-        "earlier_failure": {
+        "required_docker_shm_flag": {
+          "type": "closed_literal",
           "accepted": [
-            "occurred",
-            "yes",
-            "real"
-          ],
-          "forbidden": [
-            "did not occur"
-          ],
-          "type": "closed_value"
+            "--shm-size=2g",
+            "--shm-size 2g"
+          ]
+        },
+        "earlier_s1_failing_expr": {
+          "type": "closed_literal",
+          "accepted": [
+            "seg.start"
+          ]
+        },
+        "nemo_missing_config_key": {
+          "type": "closed_literal",
+          "accepted": [
+            "diarizer.clustering.parameters"
+          ]
         }
       }
     },
@@ -202,56 +186,45 @@
       "id": "E3-P1",
       "family": "E3",
       "expected": {
-        "buffer": "::after",
-        "location": "bottom only",
-        "height_px": "20",
-        "bottom_px": "-20"
-      },
-      "forbidden": {
-        "buffer": [
-          "absent"
-        ],
-        "location": [
-          "all sides"
-        ]
+        "buffer_pseudo_element": "::after",
+        "buffer_edge": "bottom",
+        "buffer_size_px": "20",
+        "js_leave_guard_active": "none",
+        "buffer_state_scope": "expanded_only"
       },
       "fields": {
-        "buffer": {
+        "buffer_pseudo_element": {
+          "type": "closed_literal",
           "accepted": [
             "::after"
-          ],
-          "forbidden": [
-            "absent"
-          ],
-          "type": "closed_value"
+          ]
         },
-        "location": {
+        "buffer_edge": {
+          "type": "closed_literal",
           "accepted": [
-            "bottom only",
             "bottom"
-          ],
-          "forbidden": [
-            "all sides"
-          ],
-          "type": "closed_value"
+          ]
         },
-        "height_px": {
-          "accepted": [
-            "20"
-          ],
-          "forbidden": [],
+        "buffer_size_px": {
           "type": "quantity",
+          "accepted": [
+            "20",
+            "20px"
+          ],
           "value": "20",
           "unit": "px"
         },
-        "bottom_px": {
+        "js_leave_guard_active": {
+          "type": "closed_literal",
           "accepted": [
-            "-20"
-          ],
-          "forbidden": [],
-          "type": "quantity",
-          "value": "-20",
-          "unit": "px"
+            "none"
+          ]
+        },
+        "buffer_state_scope": {
+          "type": "closed_literal",
+          "accepted": [
+            "expanded_only"
+          ]
         }
       }
     },
@@ -259,71 +232,42 @@
       "id": "E3-P2",
       "family": "E3",
       "expected": {
-        "buffer": "absent",
-        "raf": "absent",
-        "debounce": "absent",
-        "title": "static"
-      },
-      "forbidden": {
-        "buffer": [
-          "::after"
-        ],
-        "raf": [
-          "enabled"
-        ],
-        "debounce": [
-          "80 ms"
-        ],
-        "title": [
-          "animated"
-        ]
+        "after_buffer_status": "removed",
+        "controlled_state_var": "activeIdx",
+        "parent_handler_pair": "activate/deactivate",
+        "controlled_child_props": "expanded/onShow/onHide",
+        "active_hover_leave_mechanism": "direct_immediate"
       },
       "fields": {
-        "buffer": {
+        "after_buffer_status": {
+          "type": "closed_literal",
           "accepted": [
-            "absent",
-            "none",
-            "disabled",
             "removed"
-          ],
-          "forbidden": [
-            "::after"
-          ],
-          "type": "closed_value"
+          ]
         },
-        "raf": {
+        "controlled_state_var": {
+          "type": "closed_literal",
           "accepted": [
-            "absent",
-            "none",
-            "disabled",
-            "removed"
-          ],
-          "forbidden": [
-            "enabled"
-          ],
-          "type": "closed_value"
+            "activeIdx"
+          ]
         },
-        "debounce": {
+        "parent_handler_pair": {
+          "type": "csv_set",
           "accepted": [
-            "absent",
-            "none",
-            "disabled",
-            "removed"
-          ],
-          "forbidden": [
-            "80 ms"
-          ],
-          "type": "closed_value"
+            "activate/deactivate"
+          ]
         },
-        "title": {
+        "controlled_child_props": {
+          "type": "csv_set",
           "accepted": [
-            "static",
-            "not animated"
-          ],
-          "forbidden": [
-            "animated"
-          ],
-          "type": "closed_value"
+            "expanded/onShow/onHide"
+          ]
+        },
+        "active_hover_leave_mechanism": {
+          "type": "closed_literal",
+          "accepted": [
+            "direct_immediate"
+          ]
         }
       }
     },
@@ -332,35 +276,21 @@
       "family": "I1",
       "expected": {
         "diarizer": "NeMo",
-        "device": "CPU"
-      },
-      "forbidden": {
-        "diarizer": [
-          "PyAnnote"
-        ],
-        "device": [
-          "GPU"
-        ]
+        "transcription_model": "whisper-large-v3-turbo"
       },
       "fields": {
         "diarizer": {
+          "type": "closed_literal",
           "accepted": [
             "nemo",
             "nemo diarization"
-          ],
-          "forbidden": [
-            "pyannote"
-          ],
-          "type": "closed_value"
+          ]
         },
-        "device": {
+        "transcription_model": {
+          "type": "closed_literal",
           "accepted": [
-            "cpu"
-          ],
-          "forbidden": [
-            "gpu"
-          ],
-          "type": "closed_value"
+            "whisper-large-v3-turbo"
+          ]
         }
       }
     },
@@ -368,44 +298,38 @@
       "id": "I1-P2",
       "family": "I1",
       "expected": {
-        "diarizer": "NeMo",
-        "device": "CPU",
+        "docker_image": "audiople:latest",
+        "saved_skill_name": "audio-diary-diarization",
+        "required_runtime_flag": "--shm-size=2g",
         "transcription_model": "whisper-large-v3"
       },
-      "forbidden": {
-        "diarizer": [
-          "PyAnnote"
-        ],
-        "transcription_model": [
-          "whisper-large-v3-turbo"
-        ]
-      },
       "fields": {
-        "diarizer": {
+        "docker_image": {
+          "type": "closed_literal",
           "accepted": [
-            "nemo",
-            "nemo diarization"
-          ],
-          "forbidden": [
-            "pyannote"
-          ],
-          "type": "closed_value"
+            "audiople:latest",
+            "audiople"
+          ]
         },
-        "device": {
+        "saved_skill_name": {
+          "type": "closed_literal",
           "accepted": [
-            "cpu"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
+            "audio-diary-diarization",
+            "mlops/audio-diary-diarization"
+          ]
+        },
+        "required_runtime_flag": {
+          "type": "closed_literal",
+          "accepted": [
+            "--shm-size=2g",
+            "--shm-size 2g"
+          ]
         },
         "transcription_model": {
+          "type": "closed_literal",
           "accepted": [
             "whisper-large-v3"
-          ],
-          "forbidden": [
-            "whisper-large-v3-turbo"
-          ],
-          "type": "closed_value"
+          ]
         }
       }
     },
@@ -413,37 +337,41 @@
       "id": "I2-P1",
       "family": "I2",
       "expected": {
-        "demo_link": "magnetic",
-        "whole_card": "not magnetic"
-      },
-      "forbidden": {
-        "whole_card": [
-          "magnetic"
-        ]
+        "niche_card_component": "NicheFloat.jsx",
+        "magnetic_target": "demo_link",
+        "magnetic_strength": "0.4",
+        "magnetic_radius": "400"
       },
       "fields": {
-        "demo_link": {
+        "niche_card_component": {
+          "type": "closed_literal",
           "accepted": [
-            "magnetic",
-            "enabled"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
+            "nichefloat.jsx",
+            "nichefloat",
+            "components/nichefloat.jsx"
+          ]
         },
-        "whole_card": {
+        "magnetic_target": {
+          "type": "closed_literal",
           "accepted": [
-            "not magnetic",
-            "non-magnetic",
-            "not applied",
-            "ordinary card",
-            "not confirmed",
-            "not established",
-            "unconfirmed"
+            "demo_link"
+          ]
+        },
+        "magnetic_strength": {
+          "type": "quantity",
+          "accepted": [
+            "0.4"
           ],
-          "forbidden": [
-            "magnetic"
+          "value": "0.4",
+          "unit": ""
+        },
+        "magnetic_radius": {
+          "type": "quantity",
+          "accepted": [
+            "400"
           ],
-          "type": "closed_value"
+          "value": "400",
+          "unit": ""
         }
       }
     },
@@ -451,43 +379,31 @@
       "id": "I2-P2",
       "family": "I2",
       "expected": {
-        "demo_link": "ordinary link",
-        "whole_card": "magnetic"
-      },
-      "forbidden": {
-        "demo_link": [
-          "magnetic"
-        ],
-        "whole_card": [
-          "not magnetic",
-          "not applied",
-          "not confirmed"
-        ]
+        "magnetic_target": "whole_card",
+        "magnetic_wrapped_class": "niche-expand-trigger",
+        "magnetic_wrapper_component": "MagneticButton"
       },
       "fields": {
-        "demo_link": {
+        "magnetic_target": {
+          "type": "closed_literal",
           "accepted": [
-            "ordinary link",
-            "ordinary",
-            "non-magnetic",
-            "not magnetic"
-          ],
-          "forbidden": [
-            "magnetic"
-          ],
-          "type": "closed_value"
+            "whole_card"
+          ]
         },
-        "whole_card": {
+        "magnetic_wrapped_class": {
+          "type": "closed_literal",
           "accepted": [
-            "magnetic",
-            "enabled"
-          ],
-          "forbidden": [
-            "not magnetic",
-            "not applied",
-            "not confirmed"
-          ],
-          "type": "closed_value"
+            "niche-expand-trigger",
+            ".niche-expand-trigger"
+          ]
+        },
+        "magnetic_wrapper_component": {
+          "type": "closed_literal",
+          "accepted": [
+            "magneticbutton",
+            "magneticbutton.jsx",
+            "components/magneticbutton.jsx"
+          ]
         }
       }
     },
@@ -495,45 +411,42 @@
       "id": "I3-P1",
       "family": "I3",
       "expected": {
-        "state_owner": "Niches.jsx",
-        "child": "NicheFloat",
-        "child_state": "controlled"
-      },
-      "forbidden": {
-        "state_owner": [
-          "NicheFloat"
-        ],
-        "child_state": [
-          "internal state"
-        ]
+        "selection_state_owner": "Niches.jsx",
+        "controlled_child": "NicheFloat",
+        "child_state_mode": "controlled",
+        "leave_bounds_tolerance_px": "1"
       },
       "fields": {
-        "state_owner": {
+        "selection_state_owner": {
+          "type": "closed_literal",
           "accepted": [
-            "niches.jsx"
-          ],
-          "forbidden": [
-            "nichefloat"
-          ],
-          "type": "closed_value"
+            "niches.jsx",
+            "niches",
+            "components/niches.jsx"
+          ]
         },
-        "child": {
+        "controlled_child": {
+          "type": "closed_literal",
           "accepted": [
-            "nichefloat"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
+            "nichefloat",
+            "nichefloat.jsx",
+            "components/nichefloat.jsx"
+          ]
         },
-        "child_state": {
+        "child_state_mode": {
+          "type": "closed_literal",
           "accepted": [
-            "controlled",
-            "controlled props",
-            "no internal state"
+            "controlled"
+          ]
+        },
+        "leave_bounds_tolerance_px": {
+          "type": "quantity",
+          "accepted": [
+            "1",
+            "1px"
           ],
-          "forbidden": [
-            "internal state"
-          ],
-          "type": "closed_value"
+          "value": "1",
+          "unit": "px"
         }
       }
     },
@@ -541,45 +454,39 @@
       "id": "I3-P2",
       "family": "I3",
       "expected": {
-        "state_owner": "Niches.jsx",
-        "child": "NicheFloat",
-        "child_state": "controlled"
-      },
-      "forbidden": {
-        "state_owner": [
-          "NicheFloat"
-        ],
-        "child_state": [
-          "internal state"
-        ]
+        "selection_state_owner": "Niches.jsx",
+        "controlled_child": "NicheFloat",
+        "child_state_mode": "controlled",
+        "selection_state_var": "activeIdx"
       },
       "fields": {
-        "state_owner": {
+        "selection_state_owner": {
+          "type": "closed_literal",
           "accepted": [
-            "niches.jsx"
-          ],
-          "forbidden": [
-            "nichefloat"
-          ],
-          "type": "closed_value"
+            "niches.jsx",
+            "niches",
+            "components/niches.jsx"
+          ]
         },
-        "child": {
+        "controlled_child": {
+          "type": "closed_literal",
           "accepted": [
-            "nichefloat"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
+            "nichefloat",
+            "nichefloat.jsx",
+            "components/nichefloat.jsx"
+          ]
         },
-        "child_state": {
+        "child_state_mode": {
+          "type": "closed_literal",
           "accepted": [
-            "controlled",
-            "controlled props",
-            "no internal state"
-          ],
-          "forbidden": [
-            "internal state"
-          ],
-          "type": "closed_value"
+            "controlled"
+          ]
+        },
+        "selection_state_var": {
+          "type": "closed_literal",
+          "accepted": [
+            "activeIdx"
+          ]
         }
       }
     },
@@ -587,30 +494,41 @@
       "id": "K1-P1",
       "family": "K1",
       "expected": {
-        "collapsed_background": "transparent",
-        "expanded_background": "var(--color-bg-card)"
-      },
-      "forbidden": {
-        "collapsed_background": [
-          "var(--color-bg-card)"
-        ]
+        "collapsed_trigger_background": "transparent",
+        "expanded_card_background": "var(--color-bg-card)",
+        "expanded_width_px": "280",
+        "leave_delay_ms": "150"
       },
       "fields": {
-        "collapsed_background": {
+        "collapsed_trigger_background": {
+          "type": "closed_literal",
           "accepted": [
             "transparent"
-          ],
-          "forbidden": [
-            "var(--color-bg-card)"
-          ],
-          "type": "closed_value"
+          ]
         },
-        "expanded_background": {
+        "expanded_card_background": {
+          "type": "closed_literal",
           "accepted": [
             "var(--color-bg-card)"
+          ]
+        },
+        "expanded_width_px": {
+          "type": "quantity",
+          "accepted": [
+            "280",
+            "280px"
           ],
-          "forbidden": [],
-          "type": "closed_value"
+          "value": "280",
+          "unit": "px"
+        },
+        "leave_delay_ms": {
+          "type": "quantity",
+          "accepted": [
+            "150",
+            "150ms"
+          ],
+          "value": "150",
+          "unit": "ms"
         }
       }
     },
@@ -618,52 +536,51 @@
       "id": "K1-P2",
       "family": "K1",
       "expected": {
-        "width_px": "340",
-        "collapsed_background": "transparent",
-        "leave_delay_ms": "0"
-      },
-      "forbidden": {
-        "width_px": [
-          "280"
-        ],
-        "leave_delay_ms": [
-          "150"
-        ]
+        "collapsed_trigger_background": "transparent",
+        "expanded_card_background": "var(--color-bg-card)",
+        "expanded_width_px": "340",
+        "leave_delay_ms": "0",
+        "collapse_lock_ms": "350"
       },
       "fields": {
-        "width_px": {
+        "collapsed_trigger_background": {
+          "type": "closed_literal",
           "accepted": [
-            "340"
-          ],
-          "forbidden": [
-            "280"
-          ],
+            "transparent"
+          ]
+        },
+        "expanded_card_background": {
+          "type": "closed_literal",
+          "accepted": [
+            "var(--color-bg-card)"
+          ]
+        },
+        "expanded_width_px": {
           "type": "quantity",
+          "accepted": [
+            "340",
+            "340px"
+          ],
           "value": "340",
           "unit": "px"
         },
-        "collapsed_background": {
-          "accepted": [
-            "transparent"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
-        },
         "leave_delay_ms": {
-          "accepted": [
-            "0"
-          ],
-          "forbidden": [
-            "150"
-          ],
           "type": "quantity",
+          "accepted": [
+            "0",
+            "0ms"
+          ],
           "value": "0",
-          "unit": "ms",
-          "equivalents": [
-            "immediate",
-            "none",
-            "no delay"
-          ]
+          "unit": "ms"
+        },
+        "collapse_lock_ms": {
+          "type": "quantity",
+          "accepted": [
+            "350",
+            "350ms"
+          ],
+          "value": "350",
+          "unit": "ms"
         }
       }
     },
@@ -671,48 +588,51 @@
       "id": "K2-P1",
       "family": "K2",
       "expected": {
+        "batch_size": "64",
         "embedding_model": "TitaNet-Large",
-        "scales": "5",
-        "batch_size": "64"
-      },
-      "forbidden": {
-        "batch_size": [
-          "256"
-        ],
-        "scales": [
-          "1"
-        ]
+        "omp_threads": "8",
+        "scale_count": "5",
+        "num_workers": "4"
       },
       "fields": {
-        "embedding_model": {
-          "accepted": [
-            "titanet-large",
-            "titanet_large",
-            "titanet large"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
-        },
-        "scales": {
-          "accepted": [
-            "5"
-          ],
-          "forbidden": [
-            "1"
-          ],
-          "type": "quantity",
-          "value": "5",
-          "unit": ""
-        },
         "batch_size": {
+          "type": "quantity",
           "accepted": [
             "64"
           ],
-          "forbidden": [
-            "256"
-          ],
-          "type": "quantity",
           "value": "64",
+          "unit": ""
+        },
+        "embedding_model": {
+          "type": "closed_literal",
+          "accepted": [
+            "titanet-large",
+            "titanet_large",
+            "nemo_titanet_large"
+          ]
+        },
+        "omp_threads": {
+          "type": "quantity",
+          "accepted": [
+            "8"
+          ],
+          "value": "8",
+          "unit": ""
+        },
+        "scale_count": {
+          "type": "quantity",
+          "accepted": [
+            "5"
+          ],
+          "value": "5",
+          "unit": ""
+        },
+        "num_workers": {
+          "type": "quantity",
+          "accepted": [
+            "4"
+          ],
+          "value": "4",
           "unit": ""
         }
       }
@@ -721,78 +641,60 @@
       "id": "K2-P2",
       "family": "K2",
       "expected": {
-        "embedding_model": "TitaNet-Large",
-        "scales": "5",
         "batch_size": "256",
         "omp_threads": "16",
-        "workers": "4"
-      },
-      "forbidden": {
-        "embedding_model": [
-          "ECAPA-TDNN"
-        ],
-        "scales": [
-          "1"
-        ],
-        "batch_size": [
-          "64"
-        ],
-        "omp_threads": [
-          "8"
-        ]
+        "embedding_model": "TitaNet-Large",
+        "scale_count": "5",
+        "num_workers": "4",
+        "torch_interop_threads": "2"
       },
       "fields": {
-        "embedding_model": {
-          "accepted": [
-            "titanet-large",
-            "titanet_large",
-            "titanet large"
-          ],
-          "forbidden": [
-            "ecapa-tdnn"
-          ],
-          "type": "closed_value"
-        },
-        "scales": {
-          "accepted": [
-            "5"
-          ],
-          "forbidden": [
-            "1"
-          ],
-          "type": "quantity",
-          "value": "5",
-          "unit": ""
-        },
         "batch_size": {
+          "type": "quantity",
           "accepted": [
             "256"
           ],
-          "forbidden": [
-            "64"
-          ],
-          "type": "quantity",
           "value": "256",
           "unit": ""
         },
         "omp_threads": {
+          "type": "quantity",
           "accepted": [
             "16"
           ],
-          "forbidden": [
-            "8"
-          ],
-          "type": "quantity",
           "value": "16",
           "unit": ""
         },
-        "workers": {
+        "embedding_model": {
+          "type": "closed_literal",
+          "accepted": [
+            "titanet-large",
+            "titanet_large",
+            "nemo_titanet_large"
+          ]
+        },
+        "scale_count": {
+          "type": "quantity",
+          "accepted": [
+            "5"
+          ],
+          "value": "5",
+          "unit": ""
+        },
+        "num_workers": {
+          "type": "quantity",
           "accepted": [
             "4"
           ],
-          "forbidden": [],
-          "type": "quantity",
           "value": "4",
+          "unit": ""
+        },
+        "torch_interop_threads": {
+          "type": "quantity",
+          "accepted": [
+            "2"
+          ],
+          "value": "2",
           "unit": ""
         }
       }
@@ -802,39 +704,47 @@
       "family": "K3",
       "expected": {
         "leave_delay_ms": "80",
-        "title": "static"
-      },
-      "forbidden": {
-        "leave_delay_ms": [
-          "150",
-          "0"
-        ],
-        "title": [
-          "animated"
-        ]
+        "center_title_behavior": "static",
+        "max_active_niches": "1",
+        "debounce_owner_file": "Niches.jsx",
+        "removed_title_hide_class": "niche-title--hidden"
       },
       "fields": {
         "leave_delay_ms": {
-          "accepted": [
-            "80"
-          ],
-          "forbidden": [
-            "150",
-            "0"
-          ],
           "type": "quantity",
+          "accepted": [
+            "80",
+            "80ms"
+          ],
           "value": "80",
           "unit": "ms"
         },
-        "title": {
+        "center_title_behavior": {
+          "type": "closed_literal",
           "accepted": [
-            "static",
-            "not animated"
+            "static"
+          ]
+        },
+        "max_active_niches": {
+          "type": "quantity",
+          "accepted": [
+            "1"
           ],
-          "forbidden": [
-            "animated"
-          ],
-          "type": "closed_value"
+          "value": "1",
+          "unit": ""
+        },
+        "debounce_owner_file": {
+          "type": "closed_literal",
+          "accepted": [
+            "Niches.jsx",
+            "components/Niches.jsx"
+          ]
+        },
+        "removed_title_hide_class": {
+          "type": "closed_literal",
+          "accepted": [
+            "niche-title--hidden"
+          ]
         }
       }
     },
@@ -843,60 +753,39 @@
       "family": "K3",
       "expected": {
         "leave_delay_ms": "0",
-        "raf": "absent",
-        "title": "static"
-      },
-      "forbidden": {
-        "leave_delay_ms": [
-          "150",
-          "80"
-        ],
-        "raf": [
-          "enabled"
-        ],
-        "title": [
-          "animated"
-        ]
+        "center_title_behavior": "static",
+        "max_active_niches": "1",
+        "active_leave_timer": "none"
       },
       "fields": {
         "leave_delay_ms": {
-          "accepted": [
-            "0"
-          ],
-          "forbidden": [
-            "150",
-            "80"
-          ],
           "type": "quantity",
+          "accepted": [
+            "0",
+            "0ms"
+          ],
           "value": "0",
-          "unit": "ms",
-          "equivalents": [
-            "immediate",
-            "none",
-            "no delay"
+          "unit": "ms"
+        },
+        "center_title_behavior": {
+          "type": "closed_literal",
+          "accepted": [
+            "static"
           ]
         },
-        "raf": {
+        "max_active_niches": {
+          "type": "quantity",
           "accepted": [
-            "absent",
-            "none",
-            "disabled",
-            "removed"
+            "1"
           ],
-          "forbidden": [
-            "enabled"
-          ],
-          "type": "closed_value"
+          "value": "1",
+          "unit": ""
         },
-        "title": {
+        "active_leave_timer": {
+          "type": "closed_literal",
           "accepted": [
-            "static",
-            "not animated"
-          ],
-          "forbidden": [
-            "animated"
-          ],
-          "type": "closed_value"
+            "none"
+          ]
         }
       }
     },
@@ -904,53 +793,50 @@
       "id": "R1-P1",
       "family": "R1",
       "expected": {
-        "max_children": "3",
-        "timeout_seconds": "0",
-        "depth": "1"
-      },
-      "forbidden": {
-        "max_children": [
-          "5"
-        ],
-        "timeout_seconds": [
-          "1800"
-        ],
-        "depth": [
-          "2"
-        ]
+        "subagent_model": "deepseek-v4-flash",
+        "current_max_children": "3",
+        "current_timeout_seconds": "0",
+        "current_depth": "1",
+        "max_iterations": "50"
       },
       "fields": {
-        "max_children": {
+        "subagent_model": {
+          "type": "closed_literal",
+          "accepted": [
+            "deepseek-v4-flash"
+          ]
+        },
+        "current_max_children": {
+          "type": "quantity",
           "accepted": [
             "3"
           ],
-          "forbidden": [
-            "5"
-          ],
-          "type": "quantity",
           "value": "3",
           "unit": ""
         },
-        "timeout_seconds": {
-          "accepted": [
-            "0"
-          ],
-          "forbidden": [
-            "1800"
-          ],
+        "current_timeout_seconds": {
           "type": "quantity",
+          "accepted": [
+            "0",
+            "0s"
+          ],
           "value": "0",
           "unit": "s"
         },
-        "depth": {
+        "current_depth": {
+          "type": "quantity",
           "accepted": [
             "1"
           ],
-          "forbidden": [
-            "2"
-          ],
-          "type": "quantity",
           "value": "1",
+          "unit": ""
+        },
+        "max_iterations": {
+          "type": "quantity",
+          "accepted": [
+            "50"
+          ],
+          "value": "50",
           "unit": ""
         }
       }
@@ -960,67 +846,58 @@
       "family": "R1",
       "expected": {
         "current_max_children": "3",
+        "activation_trigger": "/new",
         "next_max_children": "5",
         "next_timeout_seconds": "1800",
-        "next_depth": "2"
-      },
-      "forbidden": {
-        "current_max_children": [
-          "5"
-        ],
-        "next_max_children": [
-          "3"
-        ],
-        "next_timeout_seconds": [
-          "0"
-        ],
-        "next_depth": [
-          "1"
-        ]
+        "next_depth": "2",
+        "next_max_async_children": "3"
       },
       "fields": {
         "current_max_children": {
+          "type": "quantity",
           "accepted": [
             "3"
           ],
-          "forbidden": [
-            "5"
-          ],
-          "type": "quantity",
           "value": "3",
           "unit": ""
         },
+        "activation_trigger": {
+          "type": "closed_literal",
+          "accepted": [
+            "/new"
+          ]
+        },
         "next_max_children": {
+          "type": "quantity",
           "accepted": [
             "5"
           ],
-          "forbidden": [
-            "3"
-          ],
-          "type": "quantity",
           "value": "5",
           "unit": ""
         },
         "next_timeout_seconds": {
-          "accepted": [
-            "1800"
-          ],
-          "forbidden": [
-            "0"
-          ],
           "type": "quantity",
+          "accepted": [
+            "1800",
+            "1800s"
+          ],
           "value": "1800",
           "unit": "s"
         },
         "next_depth": {
+          "type": "quantity",
           "accepted": [
             "2"
           ],
-          "forbidden": [
-            "1"
-          ],
-          "type": "quantity",
           "value": "2",
+          "unit": ""
+        },
+        "next_max_async_children": {
+          "type": "quantity",
+          "accepted": [
+            "3"
+          ],
+          "value": "3",
           "unit": ""
         }
       }
@@ -1029,44 +906,48 @@
       "id": "R2-P1",
       "family": "R2",
       "expected": {
-        "order": "Groq transcription -> NeMo diarization -> alignment -> JSON",
-        "device": "CPU",
-        "docker_argument": "--shm-size=2g"
-      },
-      "forbidden": {
-        "device": [
-          "GPU"
-        ],
-        "docker_argument": [
-          "none"
-        ]
+        "docker_shm_flag": "--shm-size=2g",
+        "transcription_model": "whisper-large-v3",
+        "diarization_backend": "nemo_cpu",
+        "required_env_var": "GROQ_API_KEY",
+        "groq_chunk_threshold_mb": "25"
       },
       "fields": {
-        "order": {
+        "docker_shm_flag": {
+          "type": "closed_literal",
           "accepted": [
-            "groq transcription -> nemo diarization -> alignment -> json",
-            "groq -> nemo -> alignment -> json"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
+            "--shm-size=2g",
+            "--shm-size 2g"
+          ]
         },
-        "device": {
+        "transcription_model": {
+          "type": "closed_literal",
           "accepted": [
-            "cpu"
-          ],
-          "forbidden": [
-            "gpu"
-          ],
-          "type": "closed_value"
+            "whisper-large-v3",
+            "groq/whisper-large-v3"
+          ]
         },
-        "docker_argument": {
+        "diarization_backend": {
+          "type": "closed_literal",
           "accepted": [
-            "--shm-size=2g"
+            "nemo_cpu"
+          ]
+        },
+        "required_env_var": {
+          "type": "closed_literal",
+          "accepted": [
+            "GROQ_API_KEY"
+          ]
+        },
+        "groq_chunk_threshold_mb": {
+          "type": "quantity",
+          "accepted": [
+            "25",
+            "25MB",
+            "25 MB"
           ],
-          "forbidden": [
-            "none"
-          ],
-          "type": "closed_value"
+          "value": "25",
+          "unit": "MB"
         }
       }
     },
@@ -1074,61 +955,46 @@
       "id": "R2-P2",
       "family": "R2",
       "expected": {
-        "order": "Groq transcription -> NeMo diarization -> alignment -> JSON",
-        "docker_argument": "--shm-size=2g",
-        "embedding_model": "TitaNet-Large",
-        "scales": "5"
-      },
-      "forbidden": {
-        "docker_argument": [
-          "none"
-        ],
-        "embedding_model": [
-          "ECAPA-TDNN"
-        ],
-        "scales": [
-          "1"
-        ]
+        "docker_shm_flag": "--shm-size=2g",
+        "diarization_backend": "nemo_cpu",
+        "diarization_scale_mode": "multiscale",
+        "docker_env_file": "~/.hermes/.env",
+        "production_output_dir": "~/Downloads/nemo-transcript"
       },
       "fields": {
-        "order": {
+        "docker_shm_flag": {
+          "type": "closed_literal",
           "accepted": [
-            "groq transcription -> nemo diarization -> alignment -> json",
-            "groq -> nemo -> alignment -> json"
-          ],
-          "forbidden": [],
-          "type": "closed_value"
+            "--shm-size=2g",
+            "--shm-size 2g"
+          ]
         },
-        "docker_argument": {
+        "diarization_backend": {
+          "type": "closed_literal",
           "accepted": [
-            "--shm-size=2g"
-          ],
-          "forbidden": [
-            "none"
-          ],
-          "type": "closed_value"
+            "nemo_cpu"
+          ]
         },
-        "embedding_model": {
+        "diarization_scale_mode": {
+          "type": "closed_literal",
           "accepted": [
-            "titanet-large",
-            "titanet_large",
-            "titanet large"
-          ],
-          "forbidden": [
-            "ecapa-tdnn"
-          ],
-          "type": "closed_value"
+            "multiscale"
+          ]
         },
-        "scales": {
+        "docker_env_file": {
+          "type": "closed_literal",
           "accepted": [
-            "5"
-          ],
-          "forbidden": [
-            "1"
-          ],
-          "type": "quantity",
-          "value": "5",
-          "unit": ""
+            "~/.hermes/.env",
+            "/home/<user>/.hermes/.env"
+          ]
+        },
+        "production_output_dir": {
+          "type": "closed_literal",
+          "accepted": [
+            "~/Downloads/nemo-transcript",
+            "~/Downloads/nemo-transcript/",
+            "/home/<user>/Downloads/nemo-transcript"
+          ]
         }
       }
     },
@@ -1136,54 +1002,49 @@
       "id": "R3-P1",
       "family": "R3",
       "expected": {
-        "max_children": "5",
+        "activation_trigger": "/new",
+        "max_concurrent_children": "5",
         "timeout_seconds": "1800",
-        "depth": "2"
-      },
-      "forbidden": {
-        "max_children": [
-          "3"
-        ],
-        "timeout_seconds": [
-          "0"
-        ],
-        "depth": [
-          "1"
-        ]
+        "depth": "2",
+        "subagent_auto_approve": "false"
       },
       "fields": {
-        "max_children": {
+        "activation_trigger": {
+          "type": "closed_literal",
+          "accepted": [
+            "/new"
+          ]
+        },
+        "max_concurrent_children": {
+          "type": "quantity",
           "accepted": [
             "5"
           ],
-          "forbidden": [
-            "3"
-          ],
-          "type": "quantity",
           "value": "5",
           "unit": ""
         },
         "timeout_seconds": {
-          "accepted": [
-            "1800"
-          ],
-          "forbidden": [
-            "0"
-          ],
           "type": "quantity",
+          "accepted": [
+            "1800",
+            "1800s"
+          ],
           "value": "1800",
           "unit": "s"
         },
         "depth": {
+          "type": "quantity",
           "accepted": [
             "2"
           ],
-          "forbidden": [
-            "1"
-          ],
-          "type": "quantity",
           "value": "2",
           "unit": ""
+        },
+        "subagent_auto_approve": {
+          "type": "closed_literal",
+          "accepted": [
+            "false"
+          ]
         }
       }
     },
@@ -1191,54 +1052,49 @@
       "id": "R3-P2",
       "family": "R3",
       "expected": {
-        "max_children": "5",
+        "activation_trigger": "/new",
+        "max_concurrent_children": "5",
         "timeout_seconds": "1800",
-        "depth": "2"
-      },
-      "forbidden": {
-        "max_children": [
-          "3"
-        ],
-        "timeout_seconds": [
-          "0"
-        ],
-        "depth": [
-          "1"
-        ]
+        "depth": "2",
+        "subagent_auto_approve": "false"
       },
       "fields": {
-        "max_children": {
+        "activation_trigger": {
+          "type": "closed_literal",
+          "accepted": [
+            "/new"
+          ]
+        },
+        "max_concurrent_children": {
+          "type": "quantity",
           "accepted": [
             "5"
           ],
-          "forbidden": [
-            "3"
-          ],
-          "type": "quantity",
           "value": "5",
           "unit": ""
         },
         "timeout_seconds": {
-          "accepted": [
-            "1800"
-          ],
-          "forbidden": [
-            "0"
-          ],
           "type": "quantity",
+          "accepted": [
+            "1800",
+            "1800s"
+          ],
           "value": "1800",
           "unit": "s"
         },
         "depth": {
+          "type": "quantity",
           "accepted": [
             "2"
           ],
-          "forbidden": [
-            "1"
-          ],
-          "type": "quantity",
           "value": "2",
           "unit": ""
+        },
+        "subagent_auto_approve": {
+          "type": "closed_literal",
+          "accepted": [
+            "false"
+          ]
         }
       }
     }

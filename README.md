@@ -26,10 +26,10 @@ coding-agent (Codex-style) action loop:
   by the semantic judge — literal scoring is never used for benchmark
   results (see "Live runs" below). Typed assertion rules remain the
   rubric inputs and hard guards to the judge. The current corpus
-  (`data/memory-lifecycle-2026-11-22-v3/`, rubric v3, protocol v5) has no
+  (`data/memory-lifecycle-2026-11-22/`, rubric v3, protocol v5) has no
   `manual_review`: fields are literal/typed-quantity/csv-set only and the
-  sole canonical refusal is `unknown`. The frozen v1 corpus stays
-  verifiable under the preserved rubric v2 / protocol v4 legacy branch.
+  sole canonical refusal is `unknown`. Legacy rubric v2 / protocol v4
+  bundles remain verifiable under the preserved legacy branch.
 
 This is a compatible reimplementation of the observable LedgerMind
 benchmark protocol in MemROI; no LedgerMind source is imported
@@ -80,10 +80,10 @@ fragments, or tool-execution quality beyond the recorded field values.
 ## Corpus
 
 Primary input: `data/memory-lifecycle-2026-11-22/` — a real
-continuous-history corpus (`sessions.json` + `rubric.json`, schema v3)
+continuous-history corpus (`sessions.json` + `rubric.json`, schema v4)
 published with minimal redaction under CC BY 4.0:
 
-- **12 scenarios**, **24 probes**, **73 checked fields**
+- **12 scenarios**, **24 probes**, **110 checked fields**
 - **323 source rounds**, **1240 source messages**, **5 sessions**
 
 The CC0 synthetic quick start lives in `examples/mini-15-rounds/`
@@ -118,19 +118,19 @@ Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl`, and
 
 Launching is always `--config <one file>` — there are no other CLI
 arguments. Exactly six canonical scenario configs are shipped, all of
-them live on the v3 data canon:
+them live on the current corpus:
 
 | Config | Mode | Corpus | Arms | Purpose |
 | --- | --- | --- | --- | --- |
 | `configs/scenarios/mini.json` | live | `examples/mini-15-rounds/` | all six arms (legacy three + `mem0_oss` + `ledgermind` + `reme`) | Live smoke run on the mini fixture; `budget_cap_usd` 3.0. |
-| `configs/scenarios/all.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | all six arms (legacy three + `mem0_oss` + `ledgermind` + `reme`) | Full live run on the v3 corpus; `budget_cap_usd` 3.0. |
-| `configs/scenarios/all-v3-baselines.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | `no_memory`, `raw_history`, `sqlite_fts5` | Baselines block of the all-size live run (no `mem0_file`/`ledgermind_file`/`reme_file` sidecars); `budget_cap_usd` 3.0. |
-| `configs/scenarios/all-v3-mem0.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | `mem0_oss` | mem0 block of the all-size live run (`mem0_file` sidecar, no `ledgermind_file`); `budget_cap_usd` 3.0. |
-| `configs/scenarios/all-v3-ledgermind.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | `ledgermind` | LedgerMind block of the all-size live run (`ledgermind_file` sidecar, no `mem0_file`); `budget_cap_usd` 3.0. |
-| `configs/scenarios/all-v3-reme.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | `reme` | ReMe block of the all-size live run (`reme_file` sidecar, no `mem0_file`/`ledgermind_file`); `budget_cap_usd` 3.0. |
+| `configs/scenarios/all.json` | live | `data/memory-lifecycle-2026-11-22/` | all six arms (legacy three + `mem0_oss` + `ledgermind` + `reme`) | Full live run on the current corpus; `budget_cap_usd` 3.0. |
+| `configs/scenarios/all-baselines.json` | live | `data/memory-lifecycle-2026-11-22/` | `no_memory`, `raw_history`, `sqlite_fts5` | Baselines block of the all-size live run (no `mem0_file`/`ledgermind_file`/`reme_file` sidecars); `budget_cap_usd` 3.0. |
+| `configs/scenarios/all-mem0.json` | live | `data/memory-lifecycle-2026-11-22/` | `mem0_oss` | mem0 block of the all-size live run (`mem0_file` sidecar, no `ledgermind_file`); `budget_cap_usd` 3.0. |
+| `configs/scenarios/all-ledgermind.json` | live | `data/memory-lifecycle-2026-11-22/` | `ledgermind` | LedgerMind block of the all-size live run (`ledgermind_file` sidecar, no `mem0_file`); `budget_cap_usd` 3.0. |
+| `configs/scenarios/all-reme.json` | live | `data/memory-lifecycle-2026-11-22/` | `reme` | ReMe block of the all-size live run (`reme_file` sidecar, no `mem0_file`/`ledgermind_file`); `budget_cap_usd` 3.0. |
 
-The four all-size block configs (`all-v3-baselines.json`,
-`all-v3-mem0.json`, `all-v3-ledgermind.json`, `all-v3-reme.json`) split
+The four all-size block configs (`all-baselines.json`,
+`all-mem0.json`, `all-ledgermind.json`, `all-reme.json`) split
 the all-arms `all.json` run by arm group so each block can be launched
 (and budgeted) separately. All six configs
 declare `workers`, `generation_concurrency`, and `budget_cap_usd`
@@ -217,8 +217,8 @@ operator code — no sandbox is promised. See
 - `tools/run_session_baselines.py` — the only runner.
 - `configs/provider.json` — the one model/provider preset;
   `configs/scenarios/*.json` — the six canonical run configs
-  (`mini.json`, `all.json`, `all-v3-baselines.json`, `all-v3-mem0.json`,
-  `all-v3-ledgermind.json`, `all-v3-reme.json`) referencing it via
+  (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,
+  `all-ledgermind.json`, `all-reme.json`) referencing it via
   `provider_file`. Launching
   is always `--config <one file>`.
 - `data/`, `examples/` — real and synthetic fixtures.

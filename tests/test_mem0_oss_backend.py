@@ -1544,11 +1544,9 @@ def test_offline_mem0_without_factory_rejected(tmp_path):
 
 
 def test_load_config_baselines_has_no_mem0_config():
-    # The shipped mini.json now carries mem0_file; all-v3-baselines.json is
+    # The shipped mini.json now carries mem0_file; all-baselines.json is
     # the canonical shipped config without one.
-    config = runner.load_config(
-        ROOT / "configs" / "scenarios" / "all-v3-baselines.json"
-    )
+    config = runner.load_config(ROOT / "configs" / "scenarios" / "all-baselines.json")
     assert "_mem0_config" not in config
     assert config["mem0_file"] is None
     assert config["mem0_file_sha256"] == ""

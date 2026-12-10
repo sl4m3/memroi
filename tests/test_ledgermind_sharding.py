@@ -33,7 +33,7 @@ from harness import session_action_baselines as sab  # noqa: E402
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds  # noqa: E402
 from tools import run_session_baselines as runner  # noqa: E402
 
-ALL_LM_CONFIG = ROOT / "configs" / "scenarios" / "all-v3-ledgermind.json"
+ALL_LM_CONFIG = ROOT / "configs" / "scenarios" / "all-ledgermind.json"
 MINI_CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 
 
