@@ -9,8 +9,10 @@ every family's probe messages are a message-prefix continuation of
 the previous probe (P1 subset P2), the unique-round total is 322 and
 LPT loads over 4 shards are {72, 90, 88, 72}. One family (E2) has a
 mid-round checkpoint — P1 ends inside a round that P2 continues — so
-the boundary round is re-ingested in full once (323 actual
-submissions); see ``_ledgermind_families``.
+the boundary round is split into part1/part2 fragments (323 actual
+submissions, 323 unique stable round_ids); see
+``_ledgermind_families``. Ledgermind always runs this family path,
+regardless of ``workers``/``ledgermind_shards``.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from harness import session_action_baselines as sab  # noqa: E402
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds  # noqa: E402
 from tools import run_session_baselines as runner  # noqa: E402
 
-ALL_LM_CONFIG = ROOT / "configs" / "scenarios" / "all-ledgermind.json"
+ALL_LM_CONFIG = ROOT / "configs" / "scenarios" / "all-v3-ledgermind.json"
 MINI_CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 
 
@@ -52,7 +54,7 @@ def test_real_corpus_families_prefix_and_loads() -> None:
     assert len(families) == 12
     assert sum(len(fam["entries"]) for fam in families) == 24
     assert sum(fam["total_rounds"] for fam in families) == 322
-    # Actual submissions: 322 unique rounds + 1 boundary re-ingest (E2).
+    # Actual submissions: 322 unique rounds + 1 boundary fragment (E2).
     assert sum(fam["rounds_planned"] for fam in families) == 323
 
     for fam in families:
@@ -62,19 +64,50 @@ def test_real_corpus_families_prefix_and_loads() -> None:
             prev_messages = prev["job"]["messages"]
             cur_messages = cur["job"]["messages"]
             assert list(cur_messages[: len(prev_messages)]) == list(prev_messages)
-        # ... and delta concatenation reconstructs the last probe's
-        # rounds (E2: boundary round submitted partial, then in full).
-        concatenated: list = []
+        # ... and segment concatenation reconstructs the last probe's
+        # messages (clean split) or, under the Q1 fallback format,
+        # the last probe's messages with the boundary round repeated
+        # in full as part2 (see _LEDGERMIND_PART2_FULL_ROUND).
+        concatenated_messages: list = []
+        segment_ids: list[str] = []
         for entry in entries:
-            concatenated.extend(entry["delta_rounds"])
+            for segment in entry["segments"]:
+                segment_ids.append(segment["round_id"])
+                concatenated_messages.extend(segment["messages"])
+        assert len(segment_ids) == len(set(segment_ids))
         last_rounds = split_rounds(entries[-1]["job"]["messages"])
-        if fam["scenario_id"] == "E2":
-            assert entries[-1]["boundary_repeat"] is True
-            partial_last = split_rounds(entries[0]["job"]["messages"])[-1]
-            assert concatenated == last_rounds[:-1] + [partial_last, last_rounds[-1]]
+        if runner._LEDGERMIND_PART2_FULL_ROUND:
+            expected_messages = (
+                list(entries[0]["job"]["messages"]) + list(last_rounds[-1])
+                if fam["scenario_id"] == "E2"
+                else list(entries[-1]["job"]["messages"])
+            )
         else:
-            assert all(not entry["boundary_repeat"] for entry in entries)
-            assert concatenated == last_rounds
+            expected_messages = list(entries[-1]["job"]["messages"])
+        assert concatenated_messages == expected_messages
+        if fam["scenario_id"] == "E2":
+            partial_last = split_rounds(entries[0]["job"]["messages"])[-1]
+            full_boundary = last_rounds[-1]
+            part1 = entries[0]["segments"][-1]
+            part2 = entries[-1]["segments"][0]
+            assert (part1["round_id"], part1["part"]) == ("E2-r3-part1", "1")
+            assert part1["messages"] == partial_last
+            assert (part2["round_id"], part2["part"]) == ("E2-r3-part2", "2")
+            if runner._LEDGERMIND_PART2_FULL_ROUND:
+                assert part2["messages"] == full_boundary
+                assert not part2.get("prompt")
+            else:
+                assert part2["messages"] == full_boundary[len(partial_last) :]
+                assert part2["prompt"]
+            # Semantic rounds stay 322 corpus-wide; submissions are 323.
+            assert fam["rounds_planned"] == fam["total_rounds"] + 1
+        else:
+            assert all(
+                segment["part"] == "full"
+                for entry in entries
+                for segment in entry["segments"]
+            )
+            assert fam["rounds_planned"] == fam["total_rounds"]
         assert fam["total_rounds"] == len(last_rounds)
         assert fam["space_id"] == f"memroi-{fam['scenario_id']}"
 
@@ -140,10 +173,35 @@ def test_family_grouping_midround_and_empty_delta() -> None:
     families = runner._ledgermind_families(jobs)
     fam = next(row for row in families if row["scenario_id"] == "S2")
     assert fam["total_rounds"] == 3
-    # P1: 2 rounds; P2: boundary round in full + round 3; P3: empty.
-    assert [len(entry["delta_rounds"]) for entry in fam["entries"]] == [2, 2, 0]
-    assert fam["entries"][1]["boundary_repeat"] is True
-    assert fam["entries"][2]["delta_rounds"] == []
+    # P1: round 1 + boundary part1; P2: boundary part2 + round 3; P3: empty.
+    assert [len(entry["segments"]) for entry in fam["entries"]] == [2, 2, 0]
+    part1 = fam["entries"][0]["segments"][-1]
+    part2 = fam["entries"][1]["segments"][0]
+    assert (part1["round_id"], part1["part"]) == ("S2-r2-part1", "1")
+    assert (part2["round_id"], part2["part"]) == ("S2-r2-part2", "2")
+    if runner._LEDGERMIND_PART2_FULL_ROUND:
+        assert part2["messages"] == [
+            {"role": "user", "content": "two"},
+            {"role": "assistant", "content": "partial"},
+            {"role": "assistant", "content": "continued"},
+        ]
+        assert not part2.get("prompt")
+    else:
+        assert part2["messages"] == [{"role": "assistant", "content": "continued"}]
+        assert part2["prompt"] == "two"
+    assert fam["entries"][1]["segments"][1]["round_id"] == "S2-r3"
+    assert fam["entries"][2]["segments"] == []
+    concatenated = [
+        message
+        for entry in fam["entries"]
+        for segment in entry["segments"]
+        for message in segment["messages"]
+    ]
+    if runner._LEDGERMIND_PART2_FULL_ROUND:
+        # part1 (to checkpoint) + full boundary round as part2 + round 3.
+        assert concatenated == first + continued[2:]
+    else:
+        assert concatenated == continued
     assert fam["rounds_planned"] == 4
     solo = next(row for row in families if row["scenario_id"] == "SOLO")
     assert len(solo["entries"]) == 1
@@ -167,12 +225,27 @@ def test_assign_families_lpt_tie_breaks() -> None:
         runner._assign_ledgermind_families([fam("A", 1)], 0)
 
 
-def test_family_mode_predicate() -> None:
-    base = {"arms": ["ledgermind"], "ledgermind_shards": 4, "workers": 4}
-    assert runner._ledgermind_family_mode(base) is True
-    assert runner._ledgermind_family_mode(dict(base, workers=1)) is False
-    assert runner._ledgermind_family_mode(dict(base, ledgermind_shards=None)) is False
-    assert runner._ledgermind_family_mode(dict(base, arms=["mem0_oss"])) is False
+def test_family_path_regardless_of_workers_and_shards(tmp_path: Path) -> None:
+    # workers=1 / ledgermind_shards=None now run the same family path
+    # (single pool thread / single shard) instead of the legacy
+    # per-probe re-seed path: mini family (LF, 6 unique rounds).
+    for label, workers, shards in (("w1", 1, None), ("w2", 2, None), ("w1s", 1, 1)):
+        config, registry = _offline_config(
+            tmp_path / label, MINI_CONFIG, workers=workers, shards=shards
+        )
+        runner.run(config)
+        bundle = _read_bundle(tmp_path / label, config["name"])
+        extraction = bundle["metrics"]["memory_extraction"]
+        assert extraction["rounds_submitted"] == 6, label
+        assert extraction["rounds_terminal"] == 6, label
+        assert extraction["live_rounds_submitted"] == 0, label
+        shards_block = bundle["manifest"]["ledgermind"]["shards"]
+        assert len(shards_block) == 1, label
+        assert shards_block[0]["probe_read_path"] == "hook_fork", label
+        assert bundle["manifest"]["ledgermind"]["probe_read_path"] == "hook_fork"
+        assert all(not backend.live_requested for backend in registry["backends"]), (
+            label
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +379,7 @@ def _make_real_backend(tmp_path, hook, server, **overrides):
         "server": server,
         "run_token": "fixedtok",
         "sleep_fn": lambda _seconds: None,
+        "memory_space_id": "memroi-P1",
     }
     kwargs.update(overrides)
     return lmb.LedgerMindBackend(_resolved(hook), **kwargs)
@@ -320,8 +394,15 @@ def _round(text: str) -> list[dict]:
 
 def test_backend_family_facades_cumulative_terminal(tmp_path, monkeypatch) -> None:
     hook = _write_fake_hook(tmp_path)
-    monkeypatch.setenv("FAKE_LM_RECORD", str(tmp_path / "records.jsonl"))
+    record_path = tmp_path / "records.jsonl"
+    monkeypatch.setenv("FAKE_LM_RECORD", str(record_path))
     server = EchoServer(tmp_path / "home")
+    shared_counter: dict = {"rounds": 0}
+    shared_lock = threading.Lock()
+
+    def seg(round_id: str, text: str) -> dict:
+        return {"round_id": round_id, "messages": _round(text), "part": "full"}
+
     first = _make_real_backend(
         tmp_path,
         hook,
@@ -330,9 +411,11 @@ def test_backend_family_facades_cumulative_terminal(tmp_path, monkeypatch) -> No
         workdir=tmp_path / "w1",
         memory_space_id="memroi-FAM",
         prior_rounds_submitted=0,
+        run_counter=shared_counter,
+        run_lock=shared_lock,
     )
     assert first.memory_space_id == "memroi-FAM"
-    first.ingest_rounds([_round("a"), _round("b")])
+    first.ingest_rounds([seg("FAM-r1", "a"), seg("FAM-r2", "b")])
     second = _make_real_backend(
         tmp_path,
         hook,
@@ -341,8 +424,10 @@ def test_backend_family_facades_cumulative_terminal(tmp_path, monkeypatch) -> No
         workdir=tmp_path / "w2",
         memory_space_id="memroi-FAM",
         prior_rounds_submitted=2,
+        run_counter=shared_counter,
+        run_lock=shared_lock,
     )
-    second.ingest_rounds([_round("c")])
+    second.ingest_rounds([seg("FAM-r3", "c")])
     # Server-side waits are cumulative over the shared space.
     assert server.wait_calls == [("memroi-FAM", 2), ("memroi-FAM", 3)]
     # Per-facade stats stay local.
@@ -351,6 +436,24 @@ def test_backend_family_facades_cumulative_terminal(tmp_path, monkeypatch) -> No
     assert second.stats()["rounds_submitted"] == 1
     assert second.stats()["rounds_terminal"] == 1
     assert first.stats()["rounds_submitted"] + second.stats()["rounds_submitted"] == 3
+    # Stable ids: every facade of the family ingests under the same
+    # seed session with the planner's turn_ids verbatim.
+    records = [
+        json.loads(line)
+        for line in record_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    ups = [row for row in records if row["event"] == "UserPromptSubmit"]
+    assert [row["payload"]["turn_id"] for row in ups] == ["FAM-r1", "FAM-r2", "FAM-r3"]
+    assert {row["payload"]["session_id"] for row in ups} == {"memroi-FAM-fixedtok-seed"}
+    seed_starts = [
+        row
+        for row in records
+        if row["event"] == "SessionStart"
+        and row["payload"].get("source") == "startup"
+        and row["payload"].get("session_id") == "memroi-FAM-fixedtok-seed"
+    ]
+    assert len(seed_starts) == 1  # once per family, not per facade
     # Empty delta: no-op ingest, no terminal wait, no failure.
     third = _make_real_backend(
         tmp_path,
@@ -360,15 +463,17 @@ def test_backend_family_facades_cumulative_terminal(tmp_path, monkeypatch) -> No
         workdir=tmp_path / "w3",
         memory_space_id="memroi-FAM",
         prior_rounds_submitted=3,
+        run_counter=shared_counter,
+        run_lock=shared_lock,
     )
     third.ingest_rounds([])
     assert third.stats()["rounds_submitted"] == 0
     assert server.wait_calls == [("memroi-FAM", 2), ("memroi-FAM", 3)]
-    # No override: per-probe default space, prior defaults to 0.
-    plain = _make_real_backend(tmp_path, hook, server, probe_id="PX")
-    assert plain.memory_space_id == "memroi-PX"
-    assert plain.prior_rounds_submitted == 0
-    for backend in (first, second, third, plain):
+    # No explicit space: loud error instead of the legacy per-probe
+    # default (``memroi-PX`` used to be minted silently).
+    with pytest.raises(sab.SessionActionError, match="memory_space_id"):
+        _make_real_backend(tmp_path, hook, server, probe_id="PX", memory_space_id=None)
+    for backend in (first, second, third):
         backend.close()
 
 
@@ -561,6 +666,7 @@ class FakeShardServer:
         self.core_source = "fake"
         self._lock = threading.Lock()
         self._spaces: dict[str, list[str]] = {sid: [] for sid in space_ids}
+        self._space_ids_by_space: dict[str, list[str]] = {sid: [] for sid in space_ids}
         self.wait_calls: list[tuple[str, int]] = []
         self.started = False
         self.closed = False
@@ -572,15 +678,24 @@ class FakeShardServer:
         with self._lock:
             self._spaces.setdefault(space_id, [])
 
-    def append_rounds(self, space_id: str, rounds) -> None:
+    def append_rounds(self, space_id: str, segments) -> None:
         with self._lock:
-            self._spaces.setdefault(space_id, []).extend(
-                _fingerprint(round_messages) for round_messages in rounds
-            )
+            fps = self._spaces.setdefault(space_id, [])
+            ids = self._space_ids_by_space.setdefault(space_id, [])
+            for segment in segments:
+                messages = segment["messages"] if isinstance(segment, dict) else segment
+                fps.append(_fingerprint(messages))
+                ids.append(
+                    str(segment.get("round_id")) if isinstance(segment, dict) else None
+                )
 
     def receipt(self, space_id: str) -> list[str]:
         with self._lock:
             return list(self._spaces.get(space_id, []))
+
+    def receipt_ids(self, space_id: str) -> list:
+        with self._lock:
+            return list(self._space_ids_by_space.get(space_id, []))
 
     def wait_space_terminal(self, space_id, submitted, **kwargs):
         with self._lock:
@@ -636,6 +751,7 @@ class FakeFamilyBackend:
         self.live_requested = False
         self.live_stops = 0
         self.closed = False
+        self.events: list[str] = []
 
     def prepare(self) -> None:
         self.server.bind_space(self.space_id)
@@ -645,10 +761,20 @@ class FakeFamilyBackend:
 
     def ingest_rounds(self, rounds) -> dict:
         self.prepare()
+        self.events.append("ingest")
         if self._fail_ingest:
             raise MemoryBackendError(f"injected ingest failure for {self.probe_id}")
-        self.server.append_rounds(self.space_id, rounds)
-        self.submitted += len(rounds)
+        segments = [
+            item
+            if isinstance(item, dict)
+            else {
+                "round_id": f"{self.probe_id}-r{index}",
+                "messages": list(item),
+            }
+            for index, item in enumerate(rounds)
+        ]
+        self.server.append_rounds(self.space_id, segments)
+        self.submitted += len(segments)
         result = self.server.wait_space_terminal(
             self.space_id, self.prior + self.submitted
         )
@@ -661,6 +787,7 @@ class FakeFamilyBackend:
         return self.stats()
 
     def recall(self, query: str) -> sab.MemoryContext:
+        self.events.append("recall")
         chunks = [
             f"round-{index}:{fp}"
             for index, fp in enumerate(self.server.receipt(self.space_id))
@@ -675,6 +802,7 @@ class FakeFamilyBackend:
             diagnostics={
                 "backend": "ledgermind",
                 "memory_space_id": self.space_id,
+                "probe_read_path": "hook_fork",
             },
         )
 
@@ -841,16 +969,23 @@ def test_workers2_family_matches_workers1_seq(tmp_path: Path) -> None:
     assert sab.verify_action_bundle(par["dir"])["ok"] is True
     assert [row["probe_id"] for row in par["probes"]] == ["P1", "P2", "P3"]
     assert _signature(par) == _signature(seq)
-    # Sequential per-probe seeding submits 3+6+6=15 rounds; family
-    # mode submits each unique round once: 3 + 3 (delta) + 0 = 6.
-    assert seq["metrics"]["memory_extraction"]["rounds_submitted"] == 15
+    # Both sides run the family path now: each unique round is
+    # submitted once (3 + 3 segment + 0 empty) = 6, also at workers=1
+    # (the legacy per-probe re-seed used to submit 3+6+6=15 there).
+    assert seq["metrics"]["memory_extraction"]["rounds_submitted"] == 6
+    assert seq["metrics"]["memory_extraction"]["rounds_terminal"] == 6
     assert par["metrics"]["memory_extraction"]["rounds_submitted"] == 6
     assert par["metrics"]["memory_extraction"]["rounds_terminal"] == 6
-    # Live capture only for the family's last probe (P3).
-    live_by_probe = {
-        backend.probe_id: backend.live_requested for backend in par_registry["backends"]
-    }
-    assert live_by_probe == {"P1": False, "P2": False, "P3": True}
+    # The probe fork never requests live capture, for any probe.
+    for registry in (_seq_registry, par_registry):
+        live_by_probe = {
+            backend.probe_id: backend.live_requested for backend in registry["backends"]
+        }
+        assert live_by_probe == {"P1": False, "P2": False, "P3": False}
+        # Stage barrier per facade: ingest (terminal wait) before recall.
+        assert all(
+            backend.events == ["ingest", "recall"] for backend in registry["backends"]
+        )
     # The shared family space received exactly the unique rounds.
     assert len(par_registry["servers"]) == 1
     server = par_registry["servers"][0]
@@ -858,6 +993,14 @@ def test_workers2_family_matches_workers1_seq(tmp_path: Path) -> None:
     receipt = server.receipt("memroi-LF")
     assert len(receipt) == 6
     assert len(set(receipt)) == 6
+    assert server.receipt_ids("memroi-LF") == [
+        "LF-r1",
+        "LF-r2",
+        "LF-r3",
+        "LF-r4",
+        "LF-r5",
+        "LF-r6",
+    ]
     assert all(backend.closed for backend in par_registry["backends"])
     # Single effective shard: template concurrency untouched.
     shards_block = par["manifest"]["ledgermind"]["shards"]
@@ -922,13 +1065,12 @@ def test_full_corpus_fake_run_shards_manifest_and_derived(
         job["probe_id"] for job in jobs
     ]
     extraction = bundle["metrics"]["memory_extraction"]
-    # 323 submissions (322 unique + E2 boundary re-ingest), all terminal.
+    # 323 submissions (322 unique + E2 boundary fragment), all terminal.
     assert extraction["rounds_submitted"] == 323
     assert extraction["rounds_terminal"] == 323
-    # S6 derived: agent calls (24 x max_actions) + submissions + one
-    # live Stop per family; actual reserves in this fake run stay far
-    # below because the fake backend does not reserve per round.
-    expected_max_calls = len(jobs) * int(config["max_actions"]) + 323 + 12
+    # Derived: agent calls (24 x max_actions) + segment submissions,
+    # with NO per-family live-Stop reserve (probes seal nothing).
+    expected_max_calls = len(jobs) * int(config["max_actions"]) + 323
     assert bundle["metrics"]["budget_guard"]["max_calls"] == expected_max_calls
     assert bundle["metrics"]["budget_guard"]["calls"] <= expected_max_calls
 
@@ -974,27 +1116,37 @@ def test_full_corpus_fake_run_shards_manifest_and_derived(
     assert sum(len(spaces) for spaces in server_spaces) == 12
     assert len(set().union(*server_spaces)) == 12
 
-    # Live capture requested exactly for each family's last probe.
-    families = runner._ledgermind_families(jobs)
-    live_by_probe = {
-        backend.probe_id: backend.live_requested for backend in registry["backends"]
-    }
-    assert len(live_by_probe) == 24
-    for fam in families:
-        members = [entry["job"]["probe_id"] for entry in fam["entries"]]
-        for probe_id in members[:-1]:
-            assert live_by_probe[probe_id] is False, probe_id
-        assert live_by_probe[members[-1]] is True, members[-1]
+    # Live capture is never requested, for any probe including the
+    # last probe of each family; nothing is sealed by probes.
+    assert len(registry["backends"]) == 24
+    assert all(not backend.live_requested for backend in registry["backends"])
+    assert all(
+        backend.events == ["ingest", "recall"] for backend in registry["backends"]
+    )
+    assert block["probe_read_path"] == "hook_fork"
+    assert all(entry.get("probe_read_path") == "hook_fork" for entry in shards_block)
 
-    # E2 space holds the partial boundary round plus its full
-    # re-ingestion: 4 stored rounds for 3 semantic rounds.
+    # E2 space holds boundary part1 + part2 (clean split): 4 stored
+    # submissions for 3 semantic rounds, ids distinct and stable.
     e2_server = next(srv for srv in registry["servers"] if "memroi-E2" in srv.space_ids)
     e2_jobs = sorted(
         (job for job in jobs if job["scenario_id"] == "E2"),
         key=lambda job: len(job["messages"]),
     )
     e2_rounds_last = split_rounds(e2_jobs[-1]["messages"])
+    partial_boundary = split_rounds(e2_jobs[0]["messages"])[-1]
+    continuation = e2_rounds_last[-1][len(partial_boundary) :]
     receipt = e2_server.receipt("memroi-E2")
     assert len(receipt) == 4
-    assert receipt[-1] == _fingerprint(e2_rounds_last[-1])
+    assert receipt[-2] == _fingerprint(partial_boundary)
+    expected_last = (
+        e2_rounds_last[-1] if runner._LEDGERMIND_PART2_FULL_ROUND else continuation
+    )
+    assert receipt[-1] == _fingerprint(expected_last)
+    assert e2_server.receipt_ids("memroi-E2") == [
+        "E2-r1",
+        "E2-r2",
+        "E2-r3-part1",
+        "E2-r3-part2",
+    ]
     assert all(backend.closed for backend in registry["backends"])

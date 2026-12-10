@@ -63,6 +63,11 @@ def _trim_offline(config: dict) -> dict:
     config["mem0_config_digest"] = ""
     config["mem0ai_version"] = ""
     config["mem0"] = {}
+    config.pop("_reme_config", None)
+    config["reme_file"] = None
+    config["reme_file_sha256"] = ""
+    config["reme_config_digest"] = ""
+    config["reme"] = {}
     return config
 
 
@@ -235,6 +240,7 @@ def make_backend(
     guard: BudgetGuard | None = None,
     raw: dict | None = None,
     workdir_name: str = "work",
+    memory_space_id: str | None = None,
 ):
     record_path = tmp_path / f"records-{workdir_name}.jsonl"
     monkeypatch.setenv("FAKE_LM_RECORD", str(record_path))
@@ -251,6 +257,7 @@ def make_backend(
         server=server,
         guard=guard,
         sleep_fn=lambda _seconds: None,
+        memory_space_id=memory_space_id or f"memroi-{probe_id}",
     )
     return backend, server, record_path
 
@@ -446,8 +453,9 @@ def test_prepare_missing_hook_binary_aborts(tmp_path, monkeypatch):
 
 def test_prepare_marker_aborts_for_bridge_without_transcript(tmp_path, monkeypatch):
     # A binary named ledgermind-integrations whose interpreter cannot import
-    # a bridge with _round_from_transcript must abort prepare() loudly
-    # (review HIGH-1/LOW-3), not degrade to silent per-probe loss.
+    # a bridge with _round_from_transcript/round_from_native_transcript
+    # must abort prepare() loudly (review HIGH-1/LOW-3), not degrade to
+    # silent per-probe loss.
     shim = tmp_path / "ledgermind-integrations"
     shim.write_text(f"#!{sys.executable}\n" + FAKE_HOOK_BODY, encoding="utf-8")
     shim.chmod(0o755)
@@ -651,7 +659,7 @@ def test_ingest_caps_raise(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_recall_codex_form_and_visibility_reset(tmp_path, monkeypatch):
+def test_recall_fork_session_and_visibility_isolation(tmp_path, monkeypatch):
     hook = write_fake_hook(tmp_path)
     backend, _server, record_path = make_backend(
         tmp_path, monkeypatch, hook, context=CANNED_CONTEXT
@@ -663,35 +671,63 @@ def test_recall_codex_form_and_visibility_reset(tmp_path, monkeypatch):
     assert "2026-07-10" in ctx.text
     assert ctx.diagnostics["backend"] == "ledgermind"
     assert ctx.diagnostics["returned_count"] == 2
+    assert ctx.diagnostics["probe_read_path"] == "hook_fork"
     records = read_records(record_path)
     seed_session = records[0]["payload"]["session_id"]
-    live_index = next(
+    assert seed_session.startswith("memroi-P1-") and seed_session.endswith("-seed")
+    fork_index = next(
         index
         for index, row in enumerate(records)
         if row["event"] == "SessionStart" and row["payload"].get("source") == "clear"
     )
-    live_start = records[live_index]["payload"]
-    live_ups = records[live_index + 1]
-    assert live_ups["event"] == "UserPromptSubmit"
-    assert live_start["session_id"] == live_ups["payload"]["session_id"]
-    assert live_start["session_id"] != seed_session
-    assert live_ups["payload"]["prompt"] == "when is the deploy window?"
+    fork_start = records[fork_index]["payload"]
+    fork_ups = records[fork_index + 1]
+    assert fork_ups["event"] == "UserPromptSubmit"
+    assert fork_start["session_id"] == fork_ups["payload"]["session_id"]
+    assert fork_start["session_id"] != seed_session
+    assert fork_start["session_id"].startswith("P1-")
+    assert fork_start["session_id"].endswith("-fork")
+    assert fork_ups["payload"]["prompt"] == "when is the deploy window?"
+    assert fork_ups["payload"]["turn_id"] == "P1-fork"
+    # The fork seals nothing: no tool capture and no Stop for the fork
+    # session anywhere in the hook record (the draft is discarded).
+    fork_events = [
+        row
+        for row in records
+        if row["payload"].get("session_id") == fork_start["session_id"]
+    ]
+    assert [row["event"] for row in fork_events] == [
+        "SessionStart",
+        "UserPromptSubmit",
+    ]
+    assert backend.stats()["live_rounds_submitted"] == 0
     backend.close()
 
 
-@pytest.mark.parametrize("mode", ["empty", "garbage", "fail"])
-def test_recall_fail_open_modes(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["garbage", "fail"])
+def test_recall_hook_failure_raises_memory_error(tmp_path, monkeypatch, mode):
     hook = write_fake_hook(tmp_path)
     backend, _server, _records = make_backend(
         tmp_path, monkeypatch, hook, mode=mode, workdir_name=f"recall-{mode}"
     )
-    ctx = backend.recall("anything")
-    assert ctx.empty
-    assert ctx.tokens == 0
+    with pytest.raises(MemoryBackendError):
+        backend.recall("anything")
     backend.close()
 
 
-def test_recall_hang_times_out_fail_open(tmp_path, monkeypatch):
+def test_recall_empty_hook_output_is_empty_context(tmp_path, monkeypatch):
+    hook = write_fake_hook(tmp_path)
+    backend, _server, _records = make_backend(
+        tmp_path, monkeypatch, hook, mode="empty", workdir_name="recall-empty"
+    )
+    ctx = backend.recall("anything")
+    assert ctx.empty
+    assert ctx.tokens == 0
+    assert ctx.diagnostics["probe_read_path"] == "hook_fork"
+    backend.close()
+
+
+def test_recall_hang_times_out_as_memory_error(tmp_path, monkeypatch):
     hook = write_fake_hook(tmp_path)
     backend, _server, _records = make_backend(
         tmp_path, monkeypatch, hook, mode="hang", workdir_name="recall-hang"
@@ -702,9 +738,9 @@ def test_recall_hang_times_out_fail_open(tmp_path, monkeypatch):
     )
     backend.config = cfg
     started = time.monotonic()
-    ctx = backend.recall("anything")
+    with pytest.raises(MemoryBackendError):
+        backend.recall("anything")
     assert time.monotonic() - started < 4
-    assert ctx.empty
     assert backend.stats()["hook_failures"] > 0
     backend.close()
 
@@ -730,56 +766,29 @@ def test_recall_oversize_packs_to_budget_and_topk(tmp_path, monkeypatch):
     backend.close()
 
 
-def test_live_capture_emission_and_budget_skip(tmp_path, monkeypatch):
+def test_probe_fork_never_seals_into_family_space(tmp_path, monkeypatch):
+    """Fork isolation: no live capture API, no Stop seal, stats stay 0."""
     hook = write_fake_hook(tmp_path)
     backend, _server, record_path = make_backend(
-        tmp_path, monkeypatch, hook, context=CANNED_CONTEXT, workdir_name="livecap"
+        tmp_path, monkeypatch, hook, context=CANNED_CONTEXT, workdir_name="forkiso"
     )
     backend.ingest(multi_turn_messages())
     backend.recall("query")
-    capturer = backend.live_capture()
-    capturer.on_pre_tool(1, "record_x", {"value": "1"}, "tc-1", "summary")
-    capturer.on_post_tool(1, "record_x", {"value": "1"}, "tc-1", "ok", True, None)
-    capturer.on_stop("final summary")
+    # The backend exposes no live-capture emitter for probe steps.
+    assert not callable(getattr(backend, "live_capture", None))
     records = read_records(record_path)
-    live_events = [
+    assert [
+        row for row in records if row["event"] in ("PreToolUse", "PostToolUse")
+    ] == []
+    fork_stops = [
         row
         for row in records
-        if row["event"] in ("PreToolUse", "PostToolUse")
-        or (row["event"] == "Stop" and row["payload"].get("turn_id") == "P1-live")
+        if row["event"] == "Stop" and row["payload"].get("turn_id") == "P1-fork"
     ]
-    assert [row["event"] for row in live_events] == [
-        "PreToolUse",
-        "PostToolUse",
-        "Stop",
-    ]
-    assert live_events[0]["payload"]["tool_name"] == "record_x"
-    assert live_events[0]["payload"]["tool_use_id"] == "tc-1"
-    assert live_events[1]["payload"]["result"] == "ok"
-    assert backend.stats()["live_rounds_submitted"] == 1
+    assert fork_stops == []
+    assert backend.stats()["live_rounds_submitted"] == 0
+    assert backend.stats()["live_skipped_budget"] == 0
     backend.close()
-
-    # Guard exhausted at live Stop: Stop is skipped silently, probe survives.
-    guard = BudgetGuard(max_calls=1, budget_cap_usd=10.0)
-    backend2, _server2, record_path2 = make_backend(
-        tmp_path,
-        monkeypatch,
-        hook,
-        context=CANNED_CONTEXT,
-        guard=guard,
-        workdir_name="livecap-budget",
-    )
-    backend2.ingest(multi_turn_messages())  # consumes the single guard call
-    backend2.live_capture().on_stop("too late")
-    assert backend2.stats()["live_skipped_budget"] == 1
-    assert backend2.stats()["live_rounds_submitted"] == 0
-    live_stops = [
-        row
-        for row in read_records(record_path2)
-        if row["event"] == "Stop" and row["payload"].get("turn_id") == "P1-live"
-    ]
-    assert live_stops == []
-    backend2.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1494,13 +1503,18 @@ transcripts_dir = Path(sys.argv[2])
 sys.path.insert(0, k_root + "/integrations/src")
 sys.path.insert(0, k_root + "/protocol/python/src")
 sys.path.insert(0, k_root + "/local/src")
-from ledgermind_integrations.adapters.lifecycle.bridge import _round_from_transcript
+from ledgermind_integrations.adapters.lifecycle import bridge as _bridge
 from ledgermind_integrations.adapters.hermes.round_capture import build_raw_round
 from ledgermind_protocol.models import RawRoundRequest
 
 results = {}
 for path in sorted(transcripts_dir.glob("*.jsonl")):
-    events = _round_from_transcript(str(path), "sess-seed", "")
+    if hasattr(_bridge, "_round_from_transcript"):
+        events = _bridge._round_from_transcript(str(path), "sess-seed", "")
+    else:
+        events = _bridge.round_from_native_transcript(
+            "claude-code", str(path), "sess-seed", ""
+        )
     finals = sum(1 for event in events if event.get("final"))
     entry = {"finals": finals, "ok": False}
     try:
@@ -1878,6 +1892,7 @@ def test_real_hook_binary_against_fake_local_http(tmp_path, monkeypatch):
         backend = lmb.LedgerMindBackend(
             resolved_config(str(hook)),
             probe_id="P1",
+            memory_space_id="memroi-P1",
             workdir=Path("rel-work"),
             budget_tokens=4096,
             top_k=8,
@@ -1916,6 +1931,7 @@ def test_real_hook_binary_against_fake_local_http(tmp_path, monkeypatch):
         bad_backend = lmb.LedgerMindBackend(
             resolved_config(str(hook)),
             probe_id="P1",
+            memory_space_id="memroi-P1",
             workdir=Path("rel-work-bad"),
             budget_tokens=4096,
             top_k=8,
@@ -2166,6 +2182,7 @@ def test_shipped_template_and_scenario_seed_and_lifecycle(tmp_path, monkeypatch)
     backend = lmb.LedgerMindBackend(
         cfg,
         probe_id="P1",
+        memory_space_id="memroi-P1",
         workdir=tmp_path / "combined-work",
         budget_tokens=4096,
         top_k=8,
@@ -2240,6 +2257,7 @@ def test_live_mini_ledgermind_recall_nonempty(tmp_path):
         backend = lmb.LedgerMindBackend(
             cfg,
             probe_id="P1",
+            memory_space_id="memroi-P1",
             workdir=tmp_path / "live-work",
             budget_tokens=4096,
             top_k=8,

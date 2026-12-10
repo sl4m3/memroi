@@ -71,6 +71,11 @@ def config_for(tmp_path: Path, **overrides: object) -> dict:
     config["ledgermind_hook_sha256"] = ""
     config["ledgermind_core_sha256"] = ""
     config["ledgermind"] = {}
+    config.pop("_reme_config", None)
+    config["reme_file"] = None
+    config["reme_file_sha256"] = ""
+    config["reme_config_digest"] = ""
+    config["reme"] = {}
     config["out_dir"] = str(tmp_path)
     config.update(overrides)
     runner.validate_config(config)
@@ -913,11 +918,12 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
         "sqlite_fts5",
         "mem0_oss",
         "ledgermind",
+        "reme",
     ]
     assert config["max_calls"] is None
     real = runner.load_config(ROOT / "configs/scenarios/all.json")
     assert real["sessions"].endswith(
-        "data/memory-lifecycle-2026-11-22-v2/sessions.json"
+        "data/memory-lifecycle-2026-11-22-v3/sessions.json"
     )
 
     monkeypatch.setenv("MODEL_API_KEY", "dummy-env-key")
@@ -930,7 +936,7 @@ def test_live_config_provides_live_constants_and_derived_max_calls(
     )
     config["out_dir"] = str(tmp_path)
     # Isolate the single-arm derivation this test pins (36 = 3 probes * 12):
-    # the canonical live config carries all five arms and parallel workers.
+    # the canonical live config carries all six arms and parallel workers.
     # The semantic judge is stripped here: this test pins the agent-only
     # derivation with a mocked agent provider (judge slots are pinned in
     # test_semantic_judge.py).
@@ -961,6 +967,7 @@ def test_config_overlay_overrides_default_values(tmp_path: Path) -> None:
             "provider_file": str(ROOT / "configs/provider.json"),
             "mem0_file": str(ROOT / "configs/mem0_oss.json"),
             "ledgermind_file": str(ROOT / "configs/ledgermind.json"),
+            "reme_file": str(ROOT / "configs/reme.json"),
         }
     )
     path = tmp_path / "overlay.json"

@@ -3,11 +3,12 @@
   "provider_file": "../provider.json",
   "mem0_file": "../mem0_oss.json",
   "ledgermind_file": "../ledgermind.json",
-  "name": "all-v2-live",
-  "out_dir": "../memroi-runs/session-actions-real-v2-live",
-  "corpus": "data/memory-lifecycle-2026-11-22-v2/corpus.json",
-  "sessions": "data/memory-lifecycle-2026-11-22-v2/sessions.json",
-  "rubric": "data/memory-lifecycle-2026-11-22-v2/rubric.json",
+  "reme_file": "../reme.json",
+  "name": "all-v3-live",
+  "out_dir": "../memroi-runs/session-actions-all-v3-live",
+  "corpus": "data/memory-lifecycle-2026-11-22-v3/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22-v3/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22-v3/rubric.json",
   "mode": "live",
   "provider": "openai_compatible",
   "allow_live": true,
@@ -17,7 +18,8 @@
     "raw_history",
     "sqlite_fts5",
     "mem0_oss",
-    "ledgermind"
+    "ledgermind",
+    "reme"
   ],
   "language": "en",
   "max_actions": 12,
@@ -28,5 +30,6 @@
   "mock_reject_probe_ids": [],
   "workers": 4,
   "ledgermind_shards": 4,
+  "reme_shards": 4,
   "generation_concurrency": 50
 }

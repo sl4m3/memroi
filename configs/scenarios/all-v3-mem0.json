@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
   "provider_file": "../provider.json",
-  "ledgermind_file": "../ledgermind.json",
-  "name": "all-v2-live-ledgermind",
-  "out_dir": "../memroi-runs/session-actions-real-v2-live-ledgermind",
-  "corpus": "data/memory-lifecycle-2026-11-22-v2/corpus.json",
-  "sessions": "data/memory-lifecycle-2026-11-22-v2/sessions.json",
-  "rubric": "data/memory-lifecycle-2026-11-22-v2/rubric.json",
+  "mem0_file": "../mem0_oss.json",
+  "name": "all-v3-live-mem0",
+  "out_dir": "../memroi-runs/session-actions-all-v3-mem0-fixed",
+  "corpus": "data/memory-lifecycle-2026-11-22-v3/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22-v3/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22-v3/rubric.json",
   "mode": "live",
   "provider": "openai_compatible",
   "allow_live": true,
   "judge_enabled": true,
   "arms": [
-    "ledgermind"
+    "mem0_oss"
   ],
   "language": "en",
   "max_actions": 12,
@@ -22,6 +22,5 @@
   "budget_cap_usd": 3.0,
   "mock_reject_probe_ids": [],
   "workers": 4,
-  "ledgermind_shards": 4,
   "generation_concurrency": 50
 }

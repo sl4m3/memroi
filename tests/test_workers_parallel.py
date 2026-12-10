@@ -54,6 +54,11 @@ def config_for(tmp_path: Path, **overrides: object) -> dict:
     config["ledgermind_hook_sha256"] = ""
     config["ledgermind_core_sha256"] = ""
     config["ledgermind"] = {}
+    config.pop("_reme_config", None)
+    config["reme_file"] = None
+    config["reme_file_sha256"] = ""
+    config["reme_config_digest"] = ""
+    config["reme"] = {}
     config["out_dir"] = str(tmp_path)
     config.update(overrides)
     runner.validate_config(config)
@@ -178,7 +183,7 @@ def _valid_raw() -> dict:
             "max_rendered_benchmark_tokens_per_add": 3500,
         },
         "limits": {
-            "max_add_calls_per_probe": 240,
+            "max_add_calls_per_family": 240,
             "max_add_calls_per_run": 2000,
             "timeout_s": 300,
             "add_max_retries": 0,
@@ -222,7 +227,10 @@ def test_workers2_mem0_extraction_aggregates(tmp_path, monkeypatch):
     assert [row["probe_id"] for row in bundle["probes"]] == ["P1", "P2", "P3"]
     assert all(row["status"] != "memory_error" for row in bundle["probes"])
     extraction = bundle["metrics"]["memory_extraction"]
-    # mini segments: P1=3 rounds, P2=6, P3=6 -> 15 adds, one search per probe.
-    assert extraction["add_calls"] == 15
+    # Continuous family path (mini LF): each of the family's 6 rounds is
+    # submitted exactly once (old per-probe path added 3+6+6=15), and
+    # each of the 3 probes searches once.
+    assert extraction["add_calls"] == 6
+    assert extraction["planner_segments_submitted"] == 6
     assert extraction["search_calls"] == 3
     assert extraction["cap_exceeded_probes"] == []

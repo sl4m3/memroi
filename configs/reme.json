@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "image": {
+    "name": "ghcr.io/agentscope-ai/reme",
+    "tag": "0.4.2.3",
+    "digest": "sha256:b2ef47a40fbbad8e05c4621b8e8f6f2266706b3fb777fe1d656d14dbd5e11c06"
+  },
+  "plugin": {
+    "root": "/home/stanislav/Проекты/reme-v0.4.2.3",
+    "hook_script": "/home/stanislav/Проекты/reme-v0.4.2.3/integrations/codex/plugins/reme/hooks/auto_memory.py",
+    "hook_script_sha256": "d15d5f04a0179d11eb219d9d9a0afa81f880b487237aec1d1d970f0555dc2633",
+    "hooks_json_sha256": "e3427fdbe999ac8401be250b9245d17df2387cda2e0ccf14db83ffcd1687be3c",
+    "python3": "/home/stanislav/Проекты/reme-hook-venv/bin/python"
+  },
+  "service": {
+    "port": 2333,
+    "workspace_dir": "/data",
+    "timezone": "UTC"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "temperature": 0.0,
+    "max_tokens": 16384,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null
+  },
+  "embedding": {
+    "upstream_base_url": "http://127.0.0.1:8766/v1",
+    "model": "nemotron-3-embed-1b-bf16",
+    "dimensions": 2048,
+    "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
+    "api_key_token_file": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/deploy/secrets/inference.token"
+  },
+  "limits": {
+    "max_rounds_per_probe": 240,
+    "max_rounds_per_run": 4000,
+    "hook_timeout_s": 125,
+    "capture_timeout_s": 30,
+    "async_timeout_s": 3600,
+    "barrier_timeout_s": 600,
+    "poll_interval_s": 1.0,
+    "settle_s": 15,
+    "startup_timeout_s": 180
+  }
+}

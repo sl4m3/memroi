@@ -85,6 +85,7 @@ _LLM_KEYS = frozenset(
         "model",
         "base_url",
         "temperature",
+        "max_tokens",
         "api_key_env",
         "api_key_token_file",
     }
@@ -110,7 +111,7 @@ _INGEST_KEYS = frozenset(
 )
 _LIMITS_KEYS = frozenset(
     {
-        "max_add_calls_per_probe",
+        "max_add_calls_per_family",
         "max_add_calls_per_run",
         "timeout_s",
         "add_max_retries",
@@ -120,7 +121,7 @@ _LIMITS_KEYS = frozenset(
 
 
 class MemoryBackendError(SessionActionError):
-    """Ingest/search/cap failure isolated to one probe (status memory_error)."""
+    """Ingest/search/cap failure isolated to one family (status memory_error)."""
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +326,7 @@ class ResolvedMem0Config:
     llm_model: str
     llm_base_url: str
     llm_temperature: float
+    llm_max_tokens: int | None
     llm_api_key_env: str | None
     llm_api_key_token_file: str | None
     embedder_base_url: str
@@ -339,14 +341,14 @@ class ResolvedMem0Config:
     rounds_per_add: int
     max_messages_per_add: int | None
     max_rendered_benchmark_tokens_per_add: int | None
-    max_add_calls_per_probe: int
+    max_add_calls_per_family: int
     max_add_calls_per_run: int
     timeout_s: float
     add_max_retries: int
     search_max_retries: int
 
     def redacted_dict(self) -> dict[str, Any]:
-        """Digest input: secret references only, never values; per-probe
+        """Digest input: secret references only, never values; per-family
         store paths replaced by templates (plan §4)."""
 
         return {
@@ -355,6 +357,7 @@ class ResolvedMem0Config:
                 "model": self.llm_model,
                 "base_url": self.llm_base_url,
                 "temperature": self.llm_temperature,
+                "max_tokens": self.llm_max_tokens,
                 "api_key": None,
                 "api_key_env": self.llm_api_key_env,
                 "api_key_token_file": self.llm_api_key_token_file,
@@ -376,10 +379,10 @@ class ResolvedMem0Config:
             "vector_store": {
                 "provider": "qdrant",
                 "collection_name": self.collection_name,
-                "path": "<work>/<probe>/qdrant",
+                "path": "<work>/<family>/qdrant",
                 "embedding_model_dims": self.embedder_dimensions,
             },
-            "history_db_path": "<work>/<probe>/history.db",
+            "history_db_path": "<work>/<family>/history.db",
             "ingest": {
                 "rounds_per_add": self.rounds_per_add,
                 "max_messages_per_add": self.max_messages_per_add,
@@ -388,7 +391,7 @@ class ResolvedMem0Config:
                 ),
             },
             "limits": {
-                "max_add_calls_per_probe": self.max_add_calls_per_probe,
+                "max_add_calls_per_family": self.max_add_calls_per_family,
                 "max_add_calls_per_run": self.max_add_calls_per_run,
                 "timeout_s": self.timeout_s,
                 "add_max_retries": self.add_max_retries,
@@ -437,6 +440,17 @@ def validate_mem0_config(
         raise SessionActionError(
             "mem0 config: llm.temperature must be a number in [0.0, 0.2]"
         )
+    # Optional extraction ceiling. mem0ai 2.2.1: ``llm.config.max_tokens``
+    # lands on ``OpenAIConfig.max_tokens`` (configs/llms/openai.py:18,
+    # default 2000) and is forwarded as ``max_tokens`` /
+    # ``max_completion_tokens`` to chat completions (llms/base.py:162-165).
+    # Absent/null keeps the library default (2000), which truncates the
+    # extraction JSON on large segments -> mem0 extracts nothing.
+    llm_max_tokens: int | None = None
+    if llm.get("max_tokens") is not None:
+        llm_max_tokens = _positive_int(llm.get("max_tokens"), "llm.max_tokens")
+        if llm_max_tokens > 1_000_000:
+            raise SessionActionError("mem0 config: llm.max_tokens must be <= 1000000")
 
     embedder = _section(raw, "embedder")
     _check_keys(embedder, _EMBEDDER_KEYS, "embedder")
@@ -487,13 +501,13 @@ def validate_mem0_config(
     if vector.get("path") is not None:
         raise SessionActionError(
             "mem0 config: vector_store.path must be null in phase 1 "
-            "(per-probe stores are mandatory for isolation)"
+            "(per-family stores are mandatory for isolation)"
         )
     collection = vector.get("collection_name") or "memroi_mem0_oss"
     if raw.get("history_db_path") is not None:
         raise SessionActionError(
             "mem0 config: history_db_path must be null in phase 1 "
-            "(per-probe stores are mandatory for isolation)"
+            "(per-family stores are mandatory for isolation)"
         )
 
     ingest = _section(raw, "ingest")
@@ -523,6 +537,7 @@ def validate_mem0_config(
         llm_model=llm_model,
         llm_base_url=llm_base_url,
         llm_temperature=float(temperature),
+        llm_max_tokens=llm_max_tokens,
         llm_api_key_env=_optional_name(llm.get("api_key_env"), "llm.api_key_env"),
         llm_api_key_token_file=_optional_name(
             llm.get("api_key_token_file"), "llm.api_key_token_file"
@@ -543,8 +558,8 @@ def validate_mem0_config(
         rounds_per_add=rounds_per_add,
         max_messages_per_add=max_messages,
         max_rendered_benchmark_tokens_per_add=max_rendered,
-        max_add_calls_per_probe=_positive_int(
-            limits.get("max_add_calls_per_probe"), "limits.max_add_calls_per_probe"
+        max_add_calls_per_family=_positive_int(
+            limits.get("max_add_calls_per_family"), "limits.max_add_calls_per_family"
         ),
         max_add_calls_per_run=_positive_int(
             limits.get("max_add_calls_per_run"), "limits.max_add_calls_per_run"
@@ -1003,6 +1018,8 @@ class _Counters:
     segments: int = 0
     rounds: int = 0
     messages: int = 0
+    planner_segments_submitted: int = 0
+    empty_segments: int = 0
     add_duration_ms_max: float = 0.0
     add_duration_ms_last: float = 0.0
     search_duration_ms_max: float = 0.0
@@ -1011,12 +1028,17 @@ class _Counters:
 
 
 class Mem0OssBackend:
-    """Per-probe mem0 backend: fresh local store, host-forced rounds ingest.
+    """Per-family continuous mem0 backend: one local store per scenario.
+
+    One instance lives for the whole family (scenario): stage segments
+    are submitted exactly once via ``ingest_rounds`` in checkpoint order
+    and probes only read (``recall`` never writes). ``prepare()``/``reset()``
+    run once at family start; later stages never re-seed the store.
 
     Retention invariant (benchmark evidence): ``close()`` retention is
     governed solely by the global ``KEEP_STORE_DEFAULT`` constant
     (``harness/run_retention.py``) — ``"always"`` preserves the full
-    probe store after every run, on success and on error alike. There
+    family store after every run, on success and on error alike. There
     is no per-instance policy knob; the shipped path never deletes
     traces.
     """
@@ -1027,7 +1049,7 @@ class Mem0OssBackend:
         self,
         resolved_config: ResolvedMem0Config,
         *,
-        probe_id: str,
+        scenario_id: str,
         workdir: str | Path,
         budget_tokens: int,
         top_k: int,
@@ -1041,7 +1063,7 @@ class Mem0OssBackend:
         if budget_tokens <= 0 or top_k <= 0:
             raise SessionActionError("mem0_oss backend budgets must be positive")
         self.config = resolved_config
-        self.probe_id = str(probe_id)
+        self.scenario_id = str(scenario_id)
         self.workdir = Path(workdir)
         self.budget_tokens = int(budget_tokens)
         self.top_k = int(top_k)
@@ -1061,6 +1083,11 @@ class Mem0OssBackend:
         # registers the callback, so this stays inert there.
         self._extraction_usage = _ExtractionUsageSink()
         self._stats = _Counters()
+        # Planner round_ids already submitted by this family instance
+        # (including empty-render records). A repeat submission is a
+        # runner bug: mem0 has no server-side dedupe by round_id, so
+        # ``ingest_rounds`` rejects duplicates before any add.
+        self._submitted_round_ids: set[str] = set()
         # Guards every _Counters field mutated from segment threads in the
         # gated parallel path (add/extraction counters, durations, caps,
         # rendered tokens, retries) plus _error. Search-side counters are
@@ -1069,9 +1096,9 @@ class Mem0OssBackend:
         # holding _run_lock, never the reverse (no path acquires _run_lock
         # while holding _stats_lock).
         self._stats_lock = threading.Lock()
-        # In-flight per-probe add claims (gated parallel path only): a
-        # segment claims a probe slot before its first attempt so parallel
-        # segment threads cannot overshoot max_add_calls_per_probe while
+        # In-flight per-family add claims (gated parallel path only): a
+        # segment claims a family slot before its first attempt so parallel
+        # segment threads cannot overshoot max_add_calls_per_family while
         # add_calls (successful calls) has not moved yet. Success converts
         # the claim into an add_call atomically under _stats_lock; final
         # failure releases it. Stays 0 on the sequential path.
@@ -1091,17 +1118,17 @@ class Mem0OssBackend:
 
     @property
     def _store_dir(self) -> Path:
-        return self.workdir / f"{self.probe_id}-{self.run_token}"
+        return self.workdir / f"{self.scenario_id}-{self.run_token}"
 
     def _scope(self) -> dict[str, str]:
         return {
-            "user_id": f"memroi:{self.probe_id}",
+            "user_id": f"memroi:{self.scenario_id}",
             "agent_id": "mem0_oss",
-            "run_id": f"mem0_oss:{self.probe_id}:{self.run_token}",
+            "run_id": f"mem0_oss:{self.scenario_id}:{self.run_token}",
         }
 
     def reset(self) -> None:
-        """Create (or clean) this probe's private store directory."""
+        """Create (or clean) this family's private store directory."""
 
         store = self._store_dir
         if store.exists():
@@ -1157,6 +1184,8 @@ class Mem0OssBackend:
             "api_key": llm_key,
             "temperature": cfg.llm_temperature,
         }
+        if cfg.llm_max_tokens is not None:
+            llm_cfg["max_tokens"] = cfg.llm_max_tokens
         if self.generation_gate is not None:
             llm_cfg["response_callback"] = self._extraction_response_callback
         emb_cfg: dict[str, Any] = {
@@ -1204,7 +1233,7 @@ class Mem0OssBackend:
                 )
 
     def prepare(self) -> None:
-        """Construct the per-probe ``Memory`` (idempotent).
+        """Construct the per-family ``Memory`` (idempotent).
 
         Failures here are configuration errors, raised as
         ``SessionActionError`` so the runner can abort before the probe
@@ -1256,8 +1285,8 @@ class Mem0OssBackend:
             raise
         except Exception as exc:
             raise SessionActionError(
-                f"mem0_oss: failed to construct Memory for probe "
-                f"{self.probe_id}: {type(exc).__name__}: {exc}"
+                f"mem0_oss: failed to construct Memory for family "
+                f"{self.scenario_id}: {type(exc).__name__}: {exc}"
             ) from exc
         self._memory = memory
         self._reranker = reranker
@@ -1267,7 +1296,7 @@ class Mem0OssBackend:
 
     def _reserve_run_slot(self) -> None:
         # The per-run slot is consumed HERE, before the add() call, under the
-        # shared lock: parallel probe workers cannot overshoot the run cap.
+        # shared lock: parallel family workers cannot overshoot the run cap.
         cfg = self.config
         with self._run_lock:
             if self._run_counter.get("add_calls", 0) >= cfg.max_add_calls_per_run:
@@ -1275,34 +1304,37 @@ class Mem0OssBackend:
                     self._stats.cap_exceeded = True
                 raise MemoryBackendError(
                     f"mem0_oss: add cap per run reached "
-                    f"({cfg.max_add_calls_per_run}) at probe {self.probe_id}"
+                    f"({cfg.max_add_calls_per_run}) for family {self.scenario_id}"
                 )
             self._run_counter["add_calls"] = self._run_counter.get("add_calls", 0) + 1
 
     def _reserve_add_slot(self) -> None:
-        # Sequential (ungated) reservation, unchanged: per-probe check
-        # against successful calls only, then the shared per-run slot.
+        # Sequential (ungated) reservation, unchanged: per-family check
+        # against cumulative successful calls of this instance (all
+        # stages), then the shared per-run slot.
         cfg = self.config
         with self._stats_lock:
-            if self._stats.add_calls >= cfg.max_add_calls_per_probe:
+            if self._stats.add_calls >= cfg.max_add_calls_per_family:
                 self._stats.cap_exceeded = True
                 raise MemoryBackendError(
-                    f"mem0_oss: add cap per probe reached "
-                    f"({cfg.max_add_calls_per_probe}) for probe {self.probe_id}"
+                    f"mem0_oss: add cap per family reached "
+                    f"({cfg.max_add_calls_per_family}) for family "
+                    f"{self.scenario_id}"
                 )
         self._reserve_run_slot()
 
     def _claim_add_slot(self) -> None:
         # Gated parallel reservation: successful calls plus in-flight
-        # claims must stay within the per-probe cap, so segment threads
+        # claims must stay within the per-family cap, so segment threads
         # racing ahead of the first successes cannot overshoot it.
         cfg = self.config
         with self._stats_lock:
-            if self._stats.add_calls + self._add_claims >= cfg.max_add_calls_per_probe:
+            if self._stats.add_calls + self._add_claims >= cfg.max_add_calls_per_family:
                 self._stats.cap_exceeded = True
                 raise MemoryBackendError(
-                    f"mem0_oss: add cap per probe reached "
-                    f"({cfg.max_add_calls_per_probe}) for probe {self.probe_id}"
+                    f"mem0_oss: add cap per family reached "
+                    f"({cfg.max_add_calls_per_family}) for family "
+                    f"{self.scenario_id}"
                 )
             self._add_claims += 1
 
@@ -1333,82 +1365,208 @@ class Mem0OssBackend:
 
     # -- ingest -------------------------------------------------------------
 
-    def ingest(self, messages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        self.prepare()
-        cfg = self.config
-        segments, rounds, count = segment_messages(
-            messages,
-            rounds_per_add=cfg.rounds_per_add,
-            max_messages_per_add=cfg.max_messages_per_add,
-            max_rendered_tokens_per_add=(cfg.max_rendered_benchmark_tokens_per_add),
-        )
+    def stats_delta(self, before: dict[str, Any]) -> dict[str, Any]:
+        """Stage delta = cumulative snapshot now minus ``before``.
+
+        Additive counters are differenced; durations report the current
+        snapshot (they are max/last gauges, not sums). The runner merges
+        this delta into the per-probe stats row after recall, so the sum
+        of per-probe rows equals the family's cumulative totals.
+        """
+
+        after = self.stats()
+        delta: dict[str, Any] = {"scenario_id": self.scenario_id}
+        for key in (
+            "add_calls",
+            "extraction_calls",
+            "extraction_prompt_tokens",
+            "extraction_completion_tokens",
+            "search_calls",
+            "retried_search_calls",
+            "retried_add_calls",
+            "rendered_benchmark_tokens",
+            "segments",
+            "rounds",
+            "messages",
+            "planner_segments_submitted",
+            "empty_segments",
+        ):
+            delta[key] = after.get(key, 0) - before.get(key, 0)
+        delta["extraction_cost_usd"] = float(
+            after.get("extraction_cost_usd") or 0.0
+        ) - float(before.get("extraction_cost_usd") or 0.0)
+        delta["segments_submitted"] = delta["planner_segments_submitted"]
+        delta["add_duration_ms_max"] = after.get("add_duration_ms_max", 0.0)
+        delta["add_duration_ms_last"] = after.get("add_duration_ms_last", 0.0)
+        delta["search_duration_ms_max"] = after.get("search_duration_ms_max", 0.0)
+        delta["search_duration_ms_last"] = after.get("search_duration_ms_last", 0.0)
+        delta["cap_exceeded"] = bool(after.get("cap_exceeded"))
+        delta["error"] = after.get("error")
+        delta["provider_timeout_supported"] = False
+        delta["timeout_s"] = self.config.timeout_s
+        delta["reranker_mode"] = self.config.reranker_mode
+        return delta
+
+    def _mark_record_submitted(self, entry: dict[str, Any]) -> None:
         with self._stats_lock:
-            self._stats.rounds = rounds
-            self._stats.messages = count
-            self._stats.segments = len(segments)
+            s = self._stats
+            s.planner_segments_submitted += 1
+            s.rounds += int(entry["rounds"])
+            s.messages += int(entry["messages"])
+            s.segments += len(entry["sub_segments"])
+            if not entry["sub_segments"]:
+                s.empty_segments += 1
+            self._submitted_round_ids.add(str(entry["round_id"]))
+
+    def _plan_stage(
+        self, segments: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Validate a whole stage before any add; render+segment records.
+
+        Every ``round_id`` must be non-empty, unique within the stage and
+        not already submitted by this family. A duplicate is a runner bug
+        (``SessionActionError`` before the first ``memory.add``): mem0 has
+        no server-side dedupe by round_id. The ledgermind ``prompt`` hint
+        is ignored here — the transcript is ``messages`` verbatim and no
+        synthetic user turn is ever fabricated.
+        """
+
+        cfg = self.config
+        planned: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for record in segments:
+            if not isinstance(record, Mapping):
+                raise SessionActionError(
+                    f"mem0_oss ingest for family {self.scenario_id}: "
+                    f"segment record must be a mapping, got "
+                    f"{type(record).__name__}"
+                )
+            round_id = str(record.get("round_id") or "")
+            if not round_id.strip():
+                raise SessionActionError(
+                    f"mem0_oss ingest for family {self.scenario_id}: "
+                    f"segment record without a round_id"
+                )
+            if round_id in seen or round_id in self._submitted_round_ids:
+                raise SessionActionError(
+                    f"mem0_oss ingest for family {self.scenario_id}: "
+                    f"duplicate planner round_id {round_id!r} "
+                    f"(already submitted or repeated in this stage)"
+                )
+            seen.add(round_id)
+            messages = record.get("messages")
+            if messages is None:
+                raise SessionActionError(
+                    f"mem0_oss ingest for family {self.scenario_id}: "
+                    f"segment {round_id} has no messages"
+                )
+            sub_segments, rounds, count = segment_messages(
+                list(messages),
+                rounds_per_add=cfg.rounds_per_add,
+                max_messages_per_add=cfg.max_messages_per_add,
+                max_rendered_tokens_per_add=(cfg.max_rendered_benchmark_tokens_per_add),
+            )
+            planned.append(
+                {
+                    "round_id": round_id,
+                    "sub_segments": sub_segments,
+                    "rounds": rounds,
+                    "messages": count,
+                }
+            )
+        return planned
+
+    def ingest_rounds(self, segments: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Submit one stage of planner segments exactly once; return delta.
+
+        Terminality is by completion of the adds: ``memory.add`` is
+        synchronous in mem0, so returning from this method is the stage
+        barrier — a following ``recall`` sees every submitted fact. The
+        gated path parallelizes extraction over the stage's sub-segments
+        (store writes remain serialized by ``_WriteLockedStoreProxy``);
+        the ungated path is sequential and stops on the first error.
+        Records rendering to zero dialogue turns count as submitted
+        empty segments (0 adds, never re-submitted). Counters are
+        cumulative on the instance; the returned dict is this stage's
+        delta against the snapshot taken at entry.
+        """
+
+        self.prepare()
+        before = self.stats()
+        planned = self._plan_stage(list(segments))
         scope = self._scope()
-        if self.generation_gate is None or not segments:
-            # Legacy sequential path (ungated), byte-for-byte as before:
-            # segments in order, stop on first error.
-            for segment in segments:
-                self._add_segment(segment, scope, parallel=False)
-            return self.stats()
-        # Gated path: dispatch this probe's segments as a batch on ONE
-        # Memory instance / one store. Only the expensive LLM extraction
-        # stays parallel: concurrent inserts into the local embedded
-        # Qdrant store flakily lose writes (review spike reproduced
-        # VectorStoreError/SQLITE_MISUSE in 2/5 unproxied runs), so the
-        # store write phase is serialized by _WriteLockedStoreProxy
-        # (installed at prepare/factory time when the gate is on; spike
-        # with the proxy: 5/5 runs, errors=[], max_concurrent chat=16,
-        # 16/16 facts == sequential, history integrity ok). The
-        # generation ceiling is
-        # enforced globally by the GenerationGate semaphore inside
-        # _GatedMem0Llm.generate_response -- this pool is NOT a second
-        # semaphore; segment threads beyond the gate simply block there
-        # (accepted oversubscription cost). No deadlock: the probe worker
-        # blocks on futures while segment threads never submit new tasks.
-        # The reranker is not used during add and the gate objects are
-        # internally locked, so the remaining shared state is the
-        # write-serialized Memory instance, the thread-local usage sink,
-        # and the _stats_lock-guarded counters. Accepted semantic
-        # deviation (user-directed, replacing the sequential-only §8 of
-        # the generation-gate plan): parallel segments extract/dedup
-        # against the existing-memories snapshot taken at their start, so
-        # a later segment may not see an earlier segment's facts the way
-        # sequential ingest would -- duplicate or divergent memories
-        # versus the sequential path are possible and are measured by
-        # the live run, not prevented here.
+        if self.generation_gate is None:
+            for entry in planned:
+                for sub in entry["sub_segments"]:
+                    self._add_segment(
+                        sub, scope, parallel=False, round_id=entry["round_id"]
+                    )
+                self._mark_record_submitted(entry)
+            return self.stats_delta(before)
+        # Gated path: dispatch this stage's sub-segments as one batch on
+        # ONE Memory instance / one store (same semantics as the former
+        # per-probe gated ingest): only the expensive LLM extraction
+        # stays parallel, the generation ceiling is the shared
+        # GenerationGate semaphore, and every future runs to completion
+        # before the earliest-index error is re-raised.
         gate = self.generation_gate
-        concurrency = getattr(gate, "concurrency", None) or len(segments)
-        workers = min(int(concurrency), len(segments))
-        errors: dict[int, BaseException] = {}
-        with ThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix="mem0-segments"
-        ) as pool:
-            futures = [
-                pool.submit(self._add_segment, segment, scope, parallel=True)
-                for segment in segments
-            ]
-            # Awaited in segment order, but every future runs to
-            # completion regardless: semantic difference from the
-            # sequential stop-on-first-error path is that segments after
-            # a failing one may already have been written to the store
-            # when the error surfaces. The re-raised error is still
-            # deterministic: the lowest-index segment failure.
-            for index, future in enumerate(futures):
-                try:
-                    future.result()
-                except Exception as exc:
-                    errors[index] = exc
-        if errors:
-            first_error = errors[min(errors)]
-            cause = first_error.__cause__
-            if cause is not None:
-                with self._stats_lock:
-                    self._error = cause
-            raise first_error
-        return self.stats()
+        flat: list[tuple[int, list[dict[str, str]], str]] = []
+        flat_entry: list[int] = []
+        for entry_index, entry in enumerate(planned):
+            if not entry["sub_segments"]:
+                self._mark_record_submitted(entry)
+            for sub in entry["sub_segments"]:
+                flat.append((entry_index, sub, str(entry["round_id"])))
+                flat_entry.append(entry_index)
+        if flat:
+            concurrency = getattr(gate, "concurrency", None) or len(flat)
+            workers = min(int(concurrency), len(flat))
+            errors: dict[int, BaseException] = {}
+            succeeded: set[int] = set()
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="mem0-segments"
+            ) as pool:
+                futures = [
+                    pool.submit(
+                        self._add_segment,
+                        sub,
+                        scope,
+                        parallel=True,
+                        round_id=round_id,
+                    )
+                    for _entry_index, sub, round_id in flat
+                ]
+                for index, future in enumerate(futures):
+                    try:
+                        future.result()
+                        succeeded.add(index)
+                    except Exception as exc:
+                        errors[index] = exc
+            # Mark records whose sub-segments all completed (in stage
+            # order), including on the error path: those facts are in
+            # the store and must never be submitted again.
+            ok_entries = {flat_entry[i] for i in succeeded}
+            complete_entries = {
+                entry_index
+                for entry_index in ok_entries
+                if all(
+                    flat_entry[i] == entry_index and i in succeeded
+                    for i, _ in enumerate(flat)
+                    if flat_entry[i] == entry_index
+                )
+            }
+            for entry_index in sorted(complete_entries):
+                entry = planned[entry_index]
+                if str(entry["round_id"]) not in self._submitted_round_ids:
+                    self._mark_record_submitted(entry)
+            if errors:
+                first_error = errors[min(errors)]
+                cause = first_error.__cause__
+                if cause is not None:
+                    with self._stats_lock:
+                        self._error = cause
+                raise first_error
+        return self.stats_delta(before)
 
     def _add_segment(
         self,
@@ -1416,6 +1574,7 @@ class Mem0OssBackend:
         scope: dict[str, str],
         *,
         parallel: bool,
+        round_id: str | None = None,
     ) -> None:
         cfg = self.config
         rendered_tokens = token_count("\n".join(turn["content"] for turn in segment))
@@ -1450,7 +1609,8 @@ class Mem0OssBackend:
                     with self._stats_lock:
                         self._error = exc
                     raise MemoryBackendError(
-                        f"mem0_oss ingest failed for probe {self.probe_id}: "
+                        f"mem0_oss ingest failed for family "
+                        f"{self.scenario_id} segment {round_id}: "
                         f"{type(exc).__name__}: {exc}"
                     ) from exc
                 duration = (time.perf_counter() - started) * 1000.0
@@ -1500,7 +1660,7 @@ class Mem0OssBackend:
                     continue
                 self._error = exc
                 raise MemoryBackendError(
-                    f"mem0_oss search failed for probe {self.probe_id}: "
+                    f"mem0_oss search failed for family {self.scenario_id}: "
                     f"{type(exc).__name__}: {exc}"
                 ) from exc
             duration = (time.perf_counter() - started) * 1000.0
@@ -1514,7 +1674,7 @@ class Mem0OssBackend:
         if rerank_error is not None:
             self._error = rerank_error
             raise MemoryBackendError(
-                f"mem0_oss rerank failed for probe {self.probe_id}: "
+                f"mem0_oss rerank failed for family {self.scenario_id}: "
                 f"{type(rerank_error).__name__}: {rerank_error}"
             )
         rows = result.get("results") if isinstance(result, Mapping) else None
@@ -1537,6 +1697,7 @@ class Mem0OssBackend:
             omitted_count=omitted,
             diagnostics={
                 "backend": self.name,
+                "scenario_id": self.scenario_id,
                 "deviation": MEM0_RENDER_DEVIATION,
                 "reranker_mode": cfg.reranker_mode,
                 "scope_deviation": None,
@@ -1561,7 +1722,7 @@ class Mem0OssBackend:
     def _stats_dict(self) -> dict[str, Any]:
         s = self._stats
         return {
-            "probe_id": self.probe_id,
+            "scenario_id": self.scenario_id,
             "add_calls": s.add_calls,
             "extraction_calls": s.extraction_calls,
             "extraction_prompt_tokens": s.extraction_prompt_tokens,
@@ -1574,6 +1735,8 @@ class Mem0OssBackend:
             "segments": s.segments,
             "rounds": s.rounds,
             "messages": s.messages,
+            "planner_segments_submitted": s.planner_segments_submitted,
+            "empty_segments": s.empty_segments,
             "add_duration_ms_max": round(s.add_duration_ms_max, 3),
             "add_duration_ms_last": round(s.add_duration_ms_last, 3),
             "search_duration_ms_max": round(s.search_duration_ms_max, 3),

@@ -1866,6 +1866,11 @@ def build_manifest(
         manifest["ledgermind"] = (
             dict(ledgermind_block) if isinstance(ledgermind_block, Mapping) else {}
         )
+    if config.get("reme_file_sha256"):
+        manifest["reme_file_sha256"] = str(config["reme_file_sha256"])
+        manifest["reme_config_digest"] = str(config.get("reme_config_digest") or "")
+        reme_block = config.get("reme")
+        manifest["reme"] = dict(reme_block) if isinstance(reme_block, Mapping) else {}
     if config.get("generation_concurrency") is not None:
         manifest["generation_concurrency"] = int(config["generation_concurrency"])
     if config.get("judge_enabled"):
@@ -2031,6 +2036,17 @@ def aggregate_metrics(
     if memory_stats is not None:
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
+    if arm == "reme" and memory_stats is not None:
+        # Additive reme split (finding F4): the guard's spent USD
+        # already includes memory settled via record_cost from the
+        # metering proxy, so agent+judge is the remainder. Legacy
+        # arms keep cost_scope/memory_cost_status byte-identical.
+        memory_cost = float(memory_stats.get("extraction_cost_usd") or 0.0)
+        metrics["costs"]["memory_cost_usd"] = round(memory_cost, 8)
+        metrics["costs"]["agent_and_judge_cost_usd"] = round(
+            float(cost_usd) - memory_cost, 8
+        )
+        metrics["costs"]["memory_cost_status"] = "metered_proxy"
     return metrics
 
 
@@ -2220,6 +2236,25 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         mem0_block = manifest.get("mem0")
         if mem0_block is not None and not isinstance(mem0_block, Mapping):
             errors.append("manifest mem0 is not an object")
+    # Additive reme checks: only branch on reme keys, so bundles
+    # without the reme arm verify exactly as before.
+    if "reme_file_sha256" in manifest:
+        digest_value = manifest.get("reme_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest reme_file_sha256 is not a 64-hex digest")
+        config_digest = manifest.get("reme_config_digest")
+        if config_digest is not None:
+            core = (
+                config_digest[len("sha256:") :]
+                if isinstance(config_digest, str)
+                and config_digest.startswith("sha256:")
+                else config_digest
+            )
+            if not (isinstance(core, str) and hex_digest.match(core)):
+                errors.append("manifest reme_config_digest is not a sha256 digest")
+        reme_block = manifest.get("reme")
+        if reme_block is not None and not isinstance(reme_block, Mapping):
+            errors.append("manifest reme is not an object")
     # Additive semantic-judge checks (protocol stays v5, rubric stays v3):
     # only branch on the manifest judge block / per-probe judge keys, so
     # literal bundles verify exactly as before.

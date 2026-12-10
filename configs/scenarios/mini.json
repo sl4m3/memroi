@@ -3,6 +3,7 @@
   "provider_file": "../provider.json",
   "mem0_file": "../mem0_oss.json",
   "ledgermind_file": "../ledgermind.json",
+  "reme_file": "../reme.json",
   "name": "mini-live",
   "out_dir": "../memroi-runs/session-actions-mini-live",
   "corpus": "examples/mini-15-rounds/corpus.json",
@@ -17,19 +18,21 @@
     "raw_history",
     "sqlite_fts5",
     "mem0_oss",
-    "ledgermind"
+    "ledgermind",
+    "reme"
   ],
   "language": "en",
   "max_actions": 12,
   "context_budget_tokens": 1000000,
   "memory_injection_budget_tokens": 4096,
   "top_k": 8,
-  "budget_cap_usd": 0.5,
+  "budget_cap_usd": 3.0,
   "mock_reject_probe_ids": [],
   "scenarios": [
     "LF"
   ],
   "workers": 4,
   "ledgermind_shards": 4,
+  "reme_shards": 4,
   "generation_concurrency": 50
 }

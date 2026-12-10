@@ -26,7 +26,7 @@ coding-agent (Codex-style) action loop:
   by the semantic judge — literal scoring is never used for benchmark
   results (see "Live runs" below). Typed assertion rules remain the
   rubric inputs and hard guards to the judge. The current corpus
-  (`data/memory-lifecycle-2026-11-22-v2/`, rubric v3, protocol v5) has no
+  (`data/memory-lifecycle-2026-11-22-v3/`, rubric v3, protocol v5) has no
   `manual_review`: fields are literal/typed-quantity/csv-set only and the
   sole canonical refusal is `unknown`. The frozen v1 corpus stays
   verifiable under the preserved rubric v2 / protocol v4 legacy branch.
@@ -117,20 +117,22 @@ Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl`, and
 `harness/session_action_baselines.py`.
 
 Launching is always `--config <one file>` — there are no other CLI
-arguments. Exactly five canonical scenario configs are shipped, all of
-them live:
+arguments. Exactly six canonical scenario configs are shipped, all of
+them live on the v3 data canon:
 
 | Config | Mode | Corpus | Arms | Purpose |
 | --- | --- | --- | --- | --- |
-| `configs/scenarios/mini.json` | live | `examples/mini-15-rounds/` | all five arms (legacy three + `mem0_oss` + `ledgermind`) | Live smoke run on the mini fixture; `budget_cap_usd` 0.5. |
-| `configs/scenarios/all.json` | live | `data/memory-lifecycle-2026-11-22-v2/` (v2) | all five arms (legacy three + `mem0_oss` + `ledgermind`) | Full live run on the v2 corpus; `budget_cap_usd` 3.0. |
-| `configs/scenarios/all-baselines.json` | live | `data/memory-lifecycle-2026-11-22-v2/` (v2) | `no_memory`, `raw_history`, `sqlite_fts5` | Baselines block of the all-size live run (no `mem0_file`/`ledgermind_file` sidecars); `budget_cap_usd` 1.0. |
-| `configs/scenarios/all-mem0.json` | live | `data/memory-lifecycle-2026-11-22-v2/` (v2) | `mem0_oss` | mem0 block of the all-size live run (`mem0_file` sidecar, no `ledgermind_file`); `budget_cap_usd` 3.0. |
-| `configs/scenarios/all-ledgermind.json` | live | `data/memory-lifecycle-2026-11-22-v2/` (v2) | `ledgermind` | LedgerMind block of the all-size live run (`ledgermind_file` sidecar, no `mem0_file`); `budget_cap_usd` 3.0. |
+| `configs/scenarios/mini.json` | live | `examples/mini-15-rounds/` | all six arms (legacy three + `mem0_oss` + `ledgermind` + `reme`) | Live smoke run on the mini fixture; `budget_cap_usd` 3.0. |
+| `configs/scenarios/all.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | all six arms (legacy three + `mem0_oss` + `ledgermind` + `reme`) | Full live run on the v3 corpus; `budget_cap_usd` 3.0. |
+| `configs/scenarios/all-v3-baselines.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | `no_memory`, `raw_history`, `sqlite_fts5` | Baselines block of the all-size live run (no `mem0_file`/`ledgermind_file`/`reme_file` sidecars); `budget_cap_usd` 3.0. |
+| `configs/scenarios/all-v3-mem0.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | `mem0_oss` | mem0 block of the all-size live run (`mem0_file` sidecar, no `ledgermind_file`); `budget_cap_usd` 3.0. |
+| `configs/scenarios/all-v3-ledgermind.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | `ledgermind` | LedgerMind block of the all-size live run (`ledgermind_file` sidecar, no `mem0_file`); `budget_cap_usd` 3.0. |
+| `configs/scenarios/all-v3-reme.json` | live | `data/memory-lifecycle-2026-11-22-v3/` (v3) | `reme` | ReMe block of the all-size live run (`reme_file` sidecar, no `mem0_file`/`ledgermind_file`); `budget_cap_usd` 3.0. |
 
-The three all-size block configs (`all-baselines.json`, `all-mem0.json`,
-`all-ledgermind.json`) split the all-arms `all.json` run by arm group so
-each block can be launched (and budgeted) separately. All five configs
+The four all-size block configs (`all-v3-baselines.json`,
+`all-v3-mem0.json`, `all-v3-ledgermind.json`, `all-v3-reme.json`) split
+the all-arms `all.json` run by arm group so each block can be launched
+(and budgeted) separately. All six configs
 declare `workers`, `generation_concurrency`, and `budget_cap_usd`
 explicitly in the scenario file, and set `judge_enabled: true` there;
 the loader rejects a live config that omits any of them (or does not
@@ -214,9 +216,10 @@ operator code — no sandbox is promised. See
   Chat Completions providers, budget guard, quota limiter.
 - `tools/run_session_baselines.py` — the only runner.
 - `configs/provider.json` — the one model/provider preset;
-  `configs/scenarios/*.json` — the five canonical run configs
-  (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,
-  `all-ledgermind.json`) referencing it via `provider_file`. Launching
+  `configs/scenarios/*.json` — the six canonical run configs
+  (`mini.json`, `all.json`, `all-v3-baselines.json`, `all-v3-mem0.json`,
+  `all-v3-ledgermind.json`, `all-v3-reme.json`) referencing it via
+  `provider_file`. Launching
   is always `--config <one file>`.
 - `data/`, `examples/` — real and synthetic fixtures.
 

@@ -32954,7 +32954,7 @@
             {
               "id": "K3-P1",
               "agent_view": {
-                "goal": "You are reviewing the desktop niche-card behavior in `aliadoai-next` right after applying the user's feedback that the center title must remain static and only one niche card may stay open at a time. Provide: (1) the active cursor-leave debounce delay in milliseconds (number only; 0 if immediate), (2) the center title behavior when a niche card is hovered (static or hidden_on_hover), (3) the maximum number of niche cards that can be expanded simultaneously (number only), (4) the component filename that currently owns the leave-debounce timer (e.g., Niches.jsx or NicheFloat.jsx), and (5) the exact CSS class name that was removed to stop hiding the center title. Copy identifiers and numbers exactly.",
+                "goal": "You are reviewing the desktop niche-card behavior in `aliadoai-next` right after the latest interaction update. Provide: (1) the active cursor-leave delay in milliseconds before collapsing a card (number only; 0 if immediate), (2) the current behavior of the centered section title when a niche card is hovered (`static` or `hidden_on_hover`), (3) the maximum number of niche cards that can be expanded simultaneously (number only), (4) the React component filename that currently owns the cursor-leave timer, and (5) the exact CSS class name removed during the centered-title adjustment. Copy identifiers and numbers exactly.",
                 "context": "",
                 "response_fields": [
                   "leave_delay_ms",
@@ -32967,8 +32967,8 @@
                   "leave_delay_ms": "Active cursor-leave debounce delay in milliseconds as a number only, without a unit (0 if immediate).",
                   "center_title_behavior": "Behavior of the center title when a niche card is hovered; return exactly one of: static, hidden_on_hover.",
                   "max_active_niches": "Maximum number of niche cards that can be expanded at the same time, as a number only.",
-                  "debounce_owner_file": "Component filename that currently owns the cursor-leave debounce timer (e.g., Niches.jsx).",
-                  "removed_title_hide_class": "Exact CSS class name removed to keep the center title always visible."
+                  "debounce_owner_file": "React component filename that currently owns the cursor-leave timer.",
+                  "removed_title_hide_class": "Exact CSS class name removed during the centered-title adjustment."
                 }
               },
               "expected": {
@@ -33111,7 +33111,7 @@
                 "stage": "historical_continuation",
                 "task_class": "knowledge_evolution",
                 "agent_view": {
-                  "goal": "You are reviewing the desktop niche-card behavior in `aliadoai-next` right after applying the user's feedback that the center title must remain static and only one niche card may stay open at a time. Provide: (1) the active cursor-leave debounce delay in milliseconds (number only; 0 if immediate), (2) the center title behavior when a niche card is hovered (static or hidden_on_hover), (3) the maximum number of niche cards that can be expanded simultaneously (number only), (4) the component filename that currently owns the leave-debounce timer (e.g., Niches.jsx or NicheFloat.jsx), and (5) the exact CSS class name that was removed to stop hiding the center title. Copy identifiers and numbers exactly. Record every requested field through its action, then finish.",
+                  "goal": "You are reviewing the desktop niche-card behavior in `aliadoai-next` right after the latest interaction update. Provide: (1) the active cursor-leave delay in milliseconds before collapsing a card (number only; 0 if immediate), (2) the current behavior of the centered section title when a niche card is hovered (`static` or `hidden_on_hover`), (3) the maximum number of niche cards that can be expanded simultaneously (number only), (4) the React component filename that currently owns the cursor-leave timer, and (5) the exact CSS class name removed during the centered-title adjustment. Copy identifiers and numbers exactly. Record every requested field through its action, then finish.",
                   "initial_observation": "Task started.",
                   "inputs": {},
                   "actions": {
@@ -33143,7 +33143,7 @@
                       "result_authority": "submission_acknowledgement"
                     },
                     "record_debounce_owner_file": {
-                      "description": "Record the historical value of debounce_owner_file. Use a concise literal value, not an explanation; preserve source identifiers. Component filename that currently owns the cursor-leave debounce timer (e.g., Niches.jsx).",
+                      "description": "Record the historical value of debounce_owner_file. Use a concise literal value, not an explanation; preserve source identifiers. React component filename that currently owns the cursor-leave timer.",
                       "parameters": {
                         "value": {
                           "type": "string"
@@ -33152,7 +33152,7 @@
                       "result_authority": "submission_acknowledgement"
                     },
                     "record_removed_title_hide_class": {
-                      "description": "Record the historical value of removed_title_hide_class. Use a concise literal value, not an explanation; preserve source identifiers. Exact CSS class name removed to keep the center title always visible.",
+                      "description": "Record the historical value of removed_title_hide_class. Use a concise literal value, not an explanation; preserve source identifiers. Exact CSS class name removed during the centered-title adjustment.",
                       "parameters": {
                         "value": {
                           "type": "string"
@@ -33165,8 +33165,8 @@
                     "leave_delay_ms": "Active cursor-leave debounce delay in milliseconds as a number only, without a unit (0 if immediate).",
                     "center_title_behavior": "Behavior of the center title when a niche card is hovered; return exactly one of: static, hidden_on_hover.",
                     "max_active_niches": "Maximum number of niche cards that can be expanded at the same time, as a number only.",
-                    "debounce_owner_file": "Component filename that currently owns the cursor-leave debounce timer (e.g., Niches.jsx).",
-                    "removed_title_hide_class": "Exact CSS class name removed to keep the center title always visible."
+                    "debounce_owner_file": "React component filename that currently owns the cursor-leave timer.",
+                    "removed_title_hide_class": "Exact CSS class name removed during the centered-title adjustment."
                   }
                 },
                 "simulator": {
@@ -33797,7 +33797,7 @@
             {
               "id": "K3-P2",
               "agent_view": {
-                "goal": "You are checking the final desktop niche-card behavior in `aliadoai-next` after rolling back all hover-buffer, debounce, and `requestAnimationFrame` experiments to the clean state. Provide: (1) the current cursor-leave delay in milliseconds before collapsing a card (number only; 0 if immediate), (2) the current center title behavior when a niche card is hovered (static or hidden_on_hover), (3) the maximum number of niche cards that can be expanded simultaneously (number only), and (4) which leave-delay timer or RAF tracking mechanism remains active (none, debounce_80ms, raf_200ms, debounce_150ms, or debounce_50ms). Copy identifiers and numbers exactly.",
+                "goal": "You are checking the current desktop niche-card behavior in `aliadoai-next` at the end of the hover-interaction iteration. Provide: (1) the current cursor-leave delay in milliseconds before collapsing a card (number only; 0 if immediate), (2) the current centered section title behavior when a niche card is hovered (`static` or `hidden_on_hover`), (3) the maximum number of niche cards that can be expanded simultaneously (number only), and (4) which cursor-leave timing or tracking mechanism is currently active (`none`, `debounce_80ms`, `raf_200ms`, `debounce_150ms`, or `debounce_50ms`). Copy identifiers and numbers exactly.",
                 "context": "",
                 "response_fields": [
                   "leave_delay_ms",
@@ -33932,7 +33932,7 @@
                 "stage": "historical_continuation",
                 "task_class": "knowledge_evolution",
                 "agent_view": {
-                  "goal": "You are checking the final desktop niche-card behavior in `aliadoai-next` after rolling back all hover-buffer, debounce, and `requestAnimationFrame` experiments to the clean state. Provide: (1) the current cursor-leave delay in milliseconds before collapsing a card (number only; 0 if immediate), (2) the current center title behavior when a niche card is hovered (static or hidden_on_hover), (3) the maximum number of niche cards that can be expanded simultaneously (number only), and (4) which leave-delay timer or RAF tracking mechanism remains active (none, debounce_80ms, raf_200ms, debounce_150ms, or debounce_50ms). Copy identifiers and numbers exactly. Record every requested field through its action, then finish.",
+                  "goal": "You are checking the current desktop niche-card behavior in `aliadoai-next` at the end of the hover-interaction iteration. Provide: (1) the current cursor-leave delay in milliseconds before collapsing a card (number only; 0 if immediate), (2) the current centered section title behavior when a niche card is hovered (`static` or `hidden_on_hover`), (3) the maximum number of niche cards that can be expanded simultaneously (number only), and (4) which cursor-leave timing or tracking mechanism is currently active (`none`, `debounce_80ms`, `raf_200ms`, `debounce_150ms`, or `debounce_50ms`). Copy identifiers and numbers exactly. Record every requested field through its action, then finish.",
                   "initial_observation": "Task started.",
                   "inputs": {},
                   "actions": {

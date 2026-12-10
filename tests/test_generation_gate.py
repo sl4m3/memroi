@@ -41,16 +41,16 @@ MINI = ROOT / "configs" / "scenarios" / "mini.json"
 LIVE_FILES = (
     "mini.json",
     "all.json",
-    "all-baselines.json",
-    "all-mem0.json",
-    "all-ledgermind.json",
+    "all-v3-baselines.json",
+    "all-v3-mem0.json",
+    "all-v3-ledgermind.json",
 )
 LIVE_BUDGETS = {
-    "mini.json": 0.5,
+    "mini.json": 3.0,
     "all.json": 3.0,
-    "all-baselines.json": 1.0,
-    "all-mem0.json": 3.0,
-    "all-ledgermind.json": 3.0,
+    "all-v3-baselines.json": 3.0,
+    "all-v3-mem0.json": 3.0,
+    "all-v3-ledgermind.json": 3.0,
 }
 
 
@@ -83,6 +83,11 @@ def config_for(tmp_path: Path, **overrides: object) -> dict:
     config["ledgermind_hook_sha256"] = ""
     config["ledgermind_core_sha256"] = ""
     config["ledgermind"] = {}
+    config.pop("_reme_config", None)
+    config["reme_file"] = None
+    config["reme_file_sha256"] = ""
+    config["reme_config_digest"] = ""
+    config["reme"] = {}
     config["out_dir"] = str(tmp_path)
     config.update(overrides)
     runner.validate_config(config)
@@ -202,7 +207,7 @@ def _valid_raw() -> dict:
             "max_rendered_benchmark_tokens_per_add": 3500,
         },
         "limits": {
-            "max_add_calls_per_probe": 240,
+            "max_add_calls_per_family": 240,
             "max_add_calls_per_run": 2000,
             "timeout_s": 300,
             "add_max_retries": 0,
@@ -219,6 +224,20 @@ def _mini_messages(probe_id: str) -> list[dict]:
     sessions = sab.load_json(ROOT / "examples" / "mini-15-rounds" / "sessions.json")
     scenario = sab.session_scenario(sessions, "LF")
     return sab.probe_messages(scenario, probe_id)
+
+
+def _records(messages: list[dict]) -> list[dict]:
+    """Planner-shaped segment records (one record per round)."""
+
+    return [
+        {
+            "round_id": f"T-r{ordinal}",
+            "messages": round_messages,
+            "part": "full",
+            "ordinal": ordinal,
+        }
+        for ordinal, round_messages in enumerate(mob.split_rounds(messages), start=1)
+    ]
 
 
 def _drain(semaphore, limit: int = 10000) -> int:
@@ -625,10 +644,10 @@ class _FakeMemoryWithLlm:
         pass
 
 
-def _gated_backend(tmp_path, probe_id, gate, factory, run_token="tok-gate1"):
+def _gated_backend(tmp_path, scenario_id, gate, factory, run_token="tok-gate1"):
     return mob.Mem0OssBackend(
         _resolved(),
-        probe_id=probe_id,
+        scenario_id=scenario_id,
         workdir=tmp_path,
         budget_tokens=4096,
         top_k=8,
@@ -658,8 +677,8 @@ def test_extraction_backend_integration_stats_and_callback_only_gated(
         created.append(memory)
         return memory
 
-    backend = _gated_backend(tmp_path, "P1", gate, factory)
-    backend.ingest(_mini_messages("P1"))
+    backend = _gated_backend(tmp_path, "LF", gate, factory)
+    backend.ingest_rounds(_records(_mini_messages("P1")))
     stats = backend.stats()
     assert stats["add_calls"] >= 1
     assert stats["extraction_calls"] == stats["add_calls"]
@@ -677,7 +696,7 @@ def test_extraction_backend_integration_stats_and_callback_only_gated(
 
     ungated_backend = mob.Mem0OssBackend(
         _resolved(),
-        probe_id="P1",
+        scenario_id="LF",
         workdir=tmp_path,
         budget_tokens=4096,
         top_k=8,
@@ -711,7 +730,7 @@ def test_extraction_parallel_backends_share_gate_ceiling(tmp_path, monkeypatch):
     def worker(backend, probe_id):
         try:
             start.wait(timeout=10)
-            backend.ingest(_mini_messages(probe_id))
+            backend.ingest_rounds(_records(_mini_messages(probe_id)))
         except BaseException as exc:
             errors.append(exc)
 
@@ -845,7 +864,7 @@ def test_gated_segment_batch_runs_in_parallel_within_gate_ceiling(
     backend, created, _delegates, tracker = _indexed_backend(
         tmp_path, gate, run_token="tok-segpar1"
     )
-    stats = backend.ingest(_segment_messages(9))
+    stats = backend.ingest_rounds(_records(_segment_messages(9)))
     assert stats["segments"] == 9
     # Real parallelism happened and the combined ceiling held. Note pool
     # size and gate slots are both 3 here by construction, so this test
@@ -872,7 +891,7 @@ def test_gated_segment_batch_raises_lowest_index_error_after_all_futures(
         tmp_path, gate, fail_indices=(2, 5), run_token="tok-segpar2"
     )
     with pytest.raises(mob.MemoryBackendError) as excinfo:
-        backend.ingest(_segment_messages(9))
+        backend.ingest_rounds(_records(_segment_messages(9)))
     # Deterministic by segment index, not by completion order.
     assert "boom-2" in str(excinfo.value)
     assert "boom-5" not in str(excinfo.value)
@@ -896,7 +915,7 @@ def test_gated_segment_batch_usage_is_not_cross_attributed(tmp_path, monkeypatch
         tmp_path, gate, run_token="tok-segpar3"
     )
     count = 8
-    stats = backend.ingest(_segment_messages(count))
+    stats = backend.ingest_rounds(_records(_segment_messages(count)))
     assert stats["extraction_calls"] == count
     assert stats["add_calls"] == count
     # Per-segment usage (100+i / 10+i / cached=i) summed exactly: with a
@@ -1153,8 +1172,14 @@ def test_max_calls_derivation_gated_adds_extraction_allowance(tmp_path, monkeypa
     gated = _mem0_runner_config(gated_dir, gated=True)
     runner.run(gated)
     gated_bundle = read_bundle(gated_dir, gated["name"], "mem0_oss")
-    # 3 probes * 12 max_actions agent calls + 2000 per-run extraction cap.
-    assert gated_bundle["metrics"]["budget_guard"]["max_calls"] == 3 * 12 + 2000
+    # 3 probes * 12 max_actions agent calls + plan-derived extraction
+    # reserve (expected_adds * K). The plain fake adds exactly the
+    # expected segments, so the reserve equals the observed add_calls.
+    observed_adds = gated_bundle["metrics"]["memory_extraction"]["add_calls"]
+    assert (
+        gated_bundle["metrics"]["budget_guard"]["max_calls"] == 3 * 12 + observed_adds
+    )
+    assert observed_adds > 0
     extraction = gated_bundle["metrics"]["memory_extraction"]
     assert extraction["status"] == "metered_generation_gate"
     assert extraction["extraction_calls"] == 0  # plain fake never calls the llm
@@ -1185,9 +1210,9 @@ def test_parallel_wiring_shares_one_gate_instance(tmp_path, monkeypatch):
     original_make = runner._make_mem0_backend
     backend_gates: list[object] = []
 
-    def spy_make(config, job, **kwargs):
+    def spy_make(config, scenario_id, **kwargs):
         backend_gates.append(kwargs.get("generation_gate"))
-        return original_make(config, job, **kwargs)
+        return original_make(config, scenario_id, **kwargs)
 
     monkeypatch.setattr(runner, "_make_mem0_backend", spy_make)
 

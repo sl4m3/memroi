@@ -48,6 +48,7 @@ def _offline_scenario(scenario: dict) -> dict:
     )
     scenario.pop("mem0_file", None)
     scenario.pop("ledgermind_file", None)
+    scenario.pop("reme_file", None)
     scenario.pop("workers", None)
     scenario.pop("generation_concurrency", None)
     scenario.pop("judge_enabled", None)
@@ -79,6 +80,11 @@ def _offline_in_memory(config: dict) -> dict:
     config["ledgermind_hook_sha256"] = ""
     config["ledgermind_core_sha256"] = ""
     config["ledgermind"] = {}
+    config.pop("_reme_config", None)
+    config["reme_file"] = None
+    config["reme_file_sha256"] = ""
+    config["reme_config_digest"] = ""
+    config["reme"] = {}
     return config
 
 

@@ -16,6 +16,7 @@ import os
 import sys
 import threading
 import uuid
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Mapping
@@ -63,6 +64,7 @@ from harness.mem0_oss_backend import (  # noqa: E402
     Mem0OssBackend,
     MemoryBackendError,
     mem0ai_installed_version,
+    segment_messages,
     split_rounds,
     validate_mem0_config,
 )
@@ -73,6 +75,14 @@ from harness.ledgermind_backend import (  # noqa: E402
     validate_ledgermind_config,
 )
 from harness.ledgermind_server import LedgerMindLocalServer  # noqa: E402
+from harness.reme_backend import (  # noqa: E402
+    REME_INGEST_FORMAT,
+    REME_RENDER_DEVIATION,
+    RemeBackend,
+    build_codex_transcript,
+    validate_reme_config,
+)
+from harness.reme_server import RemeShardServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
     GenerationGate,
@@ -86,7 +96,14 @@ from harness.session_action_judge import (  # noqa: E402
     make_live_semantic_judge,
 )
 
-VALID_ARMS = ("no_memory", "raw_history", "sqlite_fts5", "mem0_oss", "ledgermind")
+VALID_ARMS = (
+    "no_memory",
+    "raw_history",
+    "sqlite_fts5",
+    "mem0_oss",
+    "ledgermind",
+    "reme",
+)
 LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
 
@@ -155,6 +172,14 @@ DEFAULTS: dict[str, Any] = {
     "ledgermind": {},
     "ledgermind_shards": None,
     "_ledgermind_config": None,
+    "reme_file": None,
+    "reme_file_sha256": "",
+    "reme_config_digest": "",
+    "reme_hook_sha256": "",
+    "reme_image_digest": "",
+    "reme": {},
+    "reme_shards": None,
+    "_reme_config": None,
 }
 
 
@@ -216,6 +241,11 @@ def load_config(path: str | Path) -> dict[str, Any]:
             raise SessionActionError(
                 "live config with ledgermind arm must explicitly set "
                 "ledgermind_shards in the scenario file"
+            )
+        if "reme" in (config.get("arms") or []) and overlay.get("reme_shards") is None:
+            raise SessionActionError(
+                "live config with reme arm must explicitly set "
+                "reme_shards in the scenario file"
             )
         if overlay.get("judge_enabled") is not True:
             raise SessionActionError(
@@ -350,6 +380,98 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "noted in metrics)"
             ),
         }
+    # The ReMe template is measured run configuration, read only from
+    # the scenario overlay (same pattern as ledgermind_file). Secret
+    # values are never stored here — only env names/token-file refs;
+    # the metering proxy resolves them in memory at shard start.
+    config["reme_file"] = overlay.get("reme_file")
+    config["reme_file_sha256"] = ""
+    config["reme_config_digest"] = ""
+    config["reme_hook_sha256"] = ""
+    config["reme_image_digest"] = ""
+    config["reme"] = {}
+    config.pop("_reme_config", None)
+    if config["reme_file"] is not None:
+        reme_ref = config["reme_file"]
+        if not isinstance(reme_ref, str) or not reme_ref.strip():
+            raise SessionActionError("reme_file must be a non-empty string")
+        reme_path = _resolve_sidecar_file(reme_ref, path, "reme_file")
+        resolved_reme = validate_reme_config(
+            load_json(reme_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+            run_model=str(config.get("model") or "") or None,
+            run_route=(
+                str(config["route"]) if isinstance(config.get("route"), str) else None
+            ),
+            run_reasoning_effort=(
+                str(config.get("agent_reasoning_effort"))
+                if config.get("agent_reasoning_effort") is not None
+                else (
+                    str(config["reasoning_effort"])
+                    if config.get("reasoning_effort") is not None
+                    else None
+                )
+            ),
+            run_language=str(config.get("language") or "") or None,
+        )
+        config["reme_file"] = reme_ref
+        config["_reme_config"] = resolved_reme
+        config["reme_file_sha256"] = digest_file(reme_path)
+        config["reme_config_digest"] = digest_json(resolved_reme.redacted_dict())
+        config["reme_image_digest"] = resolved_reme.image_digest
+        hook_path = resolved_reme.resolved_hook_script_path()
+        hook_sha = ""
+        try:
+            if hook_path.is_file():
+                hook_sha = digest_file(hook_path)
+        except OSError:
+            hook_sha = ""
+        config["reme_hook_sha256"] = hook_sha
+        config["reme"] = {
+            "render_deviation": REME_RENDER_DEVIATION,
+            "ingest_format": REME_INGEST_FORMAT,
+            "image": resolved_reme.image_ref,
+            "plugin_tag": f"v{resolved_reme.image_tag}",
+            "hook_script_sha256": resolved_reme.hook_script_sha256,
+            "hooks_json_sha256": resolved_reme.hooks_json_sha256,
+            "probe_read_path": "hook_fork_recall_only",
+            "part2_format": "full_round",
+            "part2_asymmetry": (
+                "reme part2 = full boundary round (hook contract needs "
+                "opening user prompt) vs mem0 clean split; source "
+                "messages identical"
+            ),
+            "metering": {
+                "status": "metered_proxy",
+                "llm_model": resolved_reme.llm_model,
+                "embedding_model": resolved_reme.embedding_model,
+                "rates_usd_per_million": {
+                    "input": float(config.get("input_rate_usd_per_million") or 0.0),
+                    "cached_input": float(
+                        config.get("cached_input_rate_usd_per_million") or 0.0
+                    ),
+                    "output": float(config.get("output_rate_usd_per_million") or 0.0),
+                },
+                "embedding_cost_usd_per_million": 0.0,
+            },
+            "deviations": [
+                "searchLimit=8 (plugin default 5), parity with top_k=8",
+                "autoMemoryInterval=5 (product default from config.example.json @v0.4.2.3); stage barrier force-flushes via native SessionStart and waits for queue receipts",
+                "timezone=UTC in plugin config and service TZ (plugin default Asia/Shanghai)",
+                "UserPromptSubmit fired during seeding replay; additionalContext discarded",
+                "probe-fork uses recall-only plugin config (autoMemoryEnabled=false, autoRecall=true) and no Stop",
+                "host transcript is Codex JSONL: first user text verbatim, intermediate assistant texts as phase=commentary (excluded by the product's own filter), final assistant text as phase=final_answer; system and tool content are never rendered",
+                "final text rule: the host declares the last assistant text final (phase=final_answer, verbatim, regardless of tool calls in that message or tool results after it in the segment — no fabricated text); a mid-turn checkpoint interrupts the turn manually (Stop with the last assistant message as-is, verbatim) and the session continues, and part2 re-seals the full boundary turn verbatim; intermediate assistant texts render as phase=commentary and are excluded by the product",
+                "extraction runs inside the ReMe service beyond memroi GenerationGate; counted via metering proxy, BudgetGuard.reserve per capture + record_cost settle",
+                "embedding: hybrid 2048d Nemotron via metering proxy (phase-0 G1 verified: proxy base_url accepted, vector+keyword scores in recall)",
+                "one fresh /data workspace per family via container recreation; service calls from harness are observational only (health_check/status/app_config)",
+                "barrier settle_s is sustained queue-empty + health-chunk-stable + proxy-quiet (phase-0 G2: index watcher debounce/poll ~5s each; job_status does not list auto_memory executions)",
+                "embedding token counts are estimated from request inputs when the upstream returns no usage object (Nemotron endpoint returns none; USD stays 0)",
+                "async Stop delivery is detached exactly as the host's async hook (no per-segment wait; tracked processes reaped at the stage barrier, whose SessionStart flush also covers deliveries that skipped on the script writer lock or held below the batch interval)",
+                "as_llm stream=false + parameters.max_tokens=16384 + temperature=0.0 (service defaults stream=true, max_tokens=65536): transport/accounting knobs so the metering proxy can count usage deterministically (phase-0 G3); same paid model/endpoint and tool-calling loop, no feature removed",
+                "no reranker stage: the v0.4.2.3 tag schema has no rerank component or search rerank parameters (reme/config/default.yaml search_step: vector_weight/candidate_multiplier/expand_links/max_links_per_direction only); hybrid vector+BM25 RRF is the product's full retrieval",
+            ],
+        }
     # Semantic-judge settings are measured run configuration, read only
     # from the scenario overlay (same pattern as hooks_file/mem0_file):
     # judge_* keys in the provider file are deliberately ignored, so
@@ -419,6 +541,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
     config["workers"] = _workers_of(config)
     config["generation_concurrency"] = _generation_concurrency_of(config)
     config["ledgermind_shards"] = _ledgermind_shards_of(config)
+    config["reme_shards"] = _reme_shards_of(config)
     config["max_output_tokens"] = int(config["max_output_tokens"])
     config["top_k"] = int(config["top_k"])
     config["context_budget_tokens"] = int(config["context_budget_tokens"])
@@ -492,6 +615,15 @@ def _ledgermind_shards_of(config: Mapping[str, Any]) -> int | None:
     return int(value)
 
 
+def _reme_shards_of(config: Mapping[str, Any]) -> int | None:
+    value = config.get("reme_shards")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SessionActionError("reme_shards must be a positive integer")
+    return int(value)
+
+
 def validate_config(config: Mapping[str, Any]) -> None:
     unknown = [arm for arm in config["arms"] if arm not in VALID_ARMS]
     if unknown:
@@ -527,6 +659,21 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "hook binary and inference services); offline is allowed "
                 "only with a test _ledgermind_server_factory or "
                 "_ledgermind_backend_factory/_ledgermind_hook_factory seam"
+            )
+    if "reme" in config["arms"]:
+        if config.get("reme_shards") is not None:
+            _reme_shards_of(config)
+        if not config.get("_reme_config"):
+            raise SessionActionError(
+                "reme arm requires reme_file with a resolvable reme config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_reme_server_factory") or config.get("_reme_backend_factory")
+        ):
+            raise SessionActionError(
+                "reme arm requires live mode (ReMe container, hook script "
+                "and inference services); offline is allowed only with a "
+                "test _reme_server_factory or _reme_backend_factory seam"
             )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
@@ -783,7 +930,7 @@ def mem0_work_root(config: Mapping[str, Any], arm: str) -> Path:
 
 def _make_mem0_backend(
     config: Mapping[str, Any],
-    job: Mapping[str, Any],
+    scenario_id: str,
     *,
     run_counter: dict[str, int],
     run_token: str,
@@ -792,7 +939,7 @@ def _make_mem0_backend(
 ) -> Mem0OssBackend:
     return Mem0OssBackend.from_config(
         config["_mem0_config"],
-        probe_id=str(job["probe_id"]),
+        scenario_id=str(scenario_id),
         workdir=mem0_work_root(config, "mem0_oss"),
         budget_tokens=config["memory_injection_budget_tokens"],
         top_k=config["top_k"],
@@ -802,6 +949,95 @@ def _make_mem0_backend(
         run_lock=run_lock,
         generation_gate=generation_gate,
     )
+
+
+# Reserve of gated generations per mem0 ``add`` for the derived guard
+# ``max_calls``. mem0ai 2.2.1 facts (step-0 source read): the sync
+# ``Memory.add`` v1.1 path (``_add_to_vector_store``) calls
+# ``llm.generate_response`` exactly once per add (extraction; there is
+# no separate update-decision generation in the phased batch pipeline),
+# and the backend never uses the procedural-memory path. K=1 is taken
+# from that proof, and the E2 smoke re-measures the live ratio before
+# the full run.
+_MEM0_CALLS_PER_ADD_RESERVE = 1
+
+
+def _mem0_expected_adds(
+    config: Mapping[str, Any], families: list[dict[str, Any]]
+) -> int:
+    """Offline expected add count for the continuous mem0 plan.
+
+    Deterministic and computed before any model call: every planner
+    segment record is rendered/segmented under the template ingest
+    caps (``segment_messages``); empty-render records contribute 0.
+    """
+
+    resolved = config.get("_mem0_config")
+    if resolved is None:
+        return 0
+    total = 0
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                segments, _rounds, _count = segment_messages(
+                    record["messages"],
+                    rounds_per_add=resolved.rounds_per_add,
+                    max_messages_per_add=resolved.max_messages_per_add,
+                    max_rendered_tokens_per_add=(
+                        resolved.max_rendered_benchmark_tokens_per_add
+                    ),
+                )
+                total += len(segments)
+    return total
+
+
+def _update_mem0_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_adds: int,
+) -> None:
+    """Record the continuous family plan in ``config["mem0"]["continuous"]``.
+
+    ``probe_read_path``/``part2_format`` state the asymmetry against
+    ledgermind explicitly: mem0 probes read via plain ``search`` and
+    its boundary part 2 is a clean-split continuation (deltas exactly
+    once), while ledgermind probes read via a hook fork and re-carry
+    the full boundary round in part 2. Source messages are identical;
+    only each arm's internal submission contract differs.
+    """
+
+    block = config.get("mem0") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "memroi:{scenario_id}",
+        "probe_read_path": "search_only",
+        "part2_format": "clean_split",
+        "part2_asymmetry": (
+            "mem0 part2 = continuation only (clean split, each delta "
+            "submitted once) vs ledgermind part2 = full boundary round "
+            "(its hook contract needs the opening user prompt); source "
+            "messages identical, submission contracts differ"
+        ),
+        "expected_add_calls": int(expected_adds),
+        "calls_per_add_reserve": _MEM0_CALLS_PER_ADD_RESERVE,
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
 
 
 def ledgermind_work_root(
@@ -829,46 +1065,218 @@ def _ledgermind_shard_resolved(base: Any, shards_eff: int) -> Any:
     return dataclasses.replace(base, generation_concurrency=per_shard)
 
 
-def _ledgermind_space_ids(jobs: list[dict[str, Any]]) -> list[str]:
-    return list(dict.fromkeys(f"memroi-{job['probe_id']}" for job in jobs))
+# Q1 part-2 format (plan continuous-session-probe-fork, step A3): the
+# preferred format is a clean message split — part 1 is the boundary
+# round prefix up to the checkpoint, part 2 is only the continuation
+# messages (no overlap, no full re-ingest). The backend carries the
+# boundary round's opening user text as the part-2 hook prompt hint so
+# the continuation is not skipped as ``skipped_no_user``.
+#
+# SMOKE RESULT (2026-12-09, probe-fork-smoke-e2, clean split): rounds
+# ingested cleanly (4 submitted/terminal, 0 skipped) but E2-P2 fields
+# collapsed to 0/5 correct (all "unknown") vs baseline 4/5, and E2-P1
+# dropped failing_expr. Per the plan's Q1 gate the format was flipped
+# to the fallback below and re-smoked: part 2 carries the full
+# boundary round under its ``-part2`` round_id (the old
+# boundary-repeat content, but with a stable distinct id and the
+# probe still between part 1 and part 2).
+_LEDGERMIND_PART2_FULL_ROUND = True
 
 
-def _ledgermind_family_mode(config: Mapping[str, Any]) -> bool:
-    """Single predicate for the family (scenario-sharded) ledgermind mode.
+def _segment_record(
+    scenario_id: str,
+    ordinal: int,
+    messages: list[dict[str, Any]],
+    *,
+    part: str = "full",
+    prompt: str | None = None,
+) -> dict[str, Any]:
+    round_id = f"{scenario_id}-r{ordinal}"
+    if part != "full":
+        round_id = f"{round_id}-part{part}"
+    record: dict[str, Any] = {
+        "round_id": round_id,
+        "messages": list(messages),
+        "part": str(part),
+        "ordinal": int(ordinal),
+    }
+    if prompt:
+        record["prompt"] = prompt
+    return record
 
-    Used by the parallel dispatch (S5) and the derived-calls formula (S6)
-    so the two conditions can never drift apart. Offline configs without
-    ``ledgermind_shards`` (and sequential ``workers=1``) keep the legacy
-    per-probe path.
-    """
 
-    return (
-        "ledgermind" in (config.get("arms") or ())
-        and _ledgermind_shards_of(config) is not None
-        and _workers_of(config) > 1
-    )
+def _first_user_prompt(messages: Sequence[Mapping[str, Any]]) -> str:
+    for message in messages:
+        if str(message.get("role") or "") == "user":
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+    return ""
 
 
 def _ledgermind_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group jobs into scenario families with per-probe round deltas.
+    """Ledgermind family plan (thin wrapper over ``_scenario_families``).
 
-    A family is one ``scenario_id`` whose probes (in checkpoint order:
-    ``(len(messages), original index)``) form a single cumulative
-    conversation in one ``memory_space``. Each entry carries only the
-    rounds to ingest for that probe: the round-level suffix against the
-    previous probe.
+    Ledgermind uses the full-round part-2 format
+    (``_LEDGERMIND_PART2_FULL_ROUND``): its hook contract needs the
+    boundary round's opening user prompt on every submission, so the
+    part-2 record re-carries the full boundary round under its own
+    ``-part2`` round_id. Behavior is unchanged from the pre-generalization
+    planner.
+    """
 
-    Continuity is validated before any server starts (fail-fast):
-    messages of each probe must be a message-prefix continuation of the
-    previous probe. Normally ``rounds_{k-1}`` is an exact round prefix
-    of ``rounds_k`` and the delta is the round suffix. The corpus also
-    contains mid-round checkpoints (probe k-1 ends inside a round that
-    probe k continues: e.g. family E2 on the real corpus) where the
-    previous probe's last round is a strict message prefix of the next
-    probe's corresponding round; there the full extended boundary round
-    is re-ingested as the delta head (``boundary_repeat``) so no
-    continuation content is lost — at the cost of one duplicate
-    submission for that family (counted in ``rounds_planned``).
+    return _scenario_families(jobs, part2_full_round=_LEDGERMIND_PART2_FULL_ROUND)
+
+
+# ReMe part-2 format: full boundary round, symmetric with
+# ``_LEDGERMIND_PART2_FULL_ROUND`` — the hook contract needs the
+# opening user prompt of the completed turn on every capture.
+_REME_PART2_FULL_ROUND = True
+
+
+def _reme_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """ReMe family plan (thin wrapper over ``_scenario_families``)."""
+
+    return _scenario_families(jobs, part2_full_round=_REME_PART2_FULL_ROUND)
+
+
+def _assign_reme_families(
+    families: list[dict[str, Any]], shards: int
+) -> list[list[dict[str, Any]]]:
+    """LPT assignment delegating to the shared ledgermind assigner."""
+
+    return _assign_ledgermind_families(families, shards)
+
+
+def _reme_expected_captures(
+    config: Mapping[str, Any], families: list[dict[str, Any]]
+) -> int:
+    """Offline expected capture count for the reme family plan.
+
+    Deterministic before any model call: a segment captures iff
+    its Codex rendering is complete (user + final pair, final =
+    last assistant text verbatim). Part1 fragments seal like full
+    segments (host manually interrupts the turn at the checkpoint);
+    only segments without a user+assistant pair do not capture.
+    """
+
+    if config.get("_reme_config") is None:
+        return 0
+    total = 0
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                _records, _user, _final, complete, _dropped = build_codex_transcript(
+                    record["messages"],
+                    turn_id=str(record["round_id"]),
+                    session_id="",
+                    base_ts=0.0,
+                )
+                if complete:
+                    total += 1
+    return total
+
+
+def _update_reme_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_captures: int,
+) -> None:
+    """Record the continuous family plan in ``config["reme"]["continuous"]``."""
+
+    block = config.get("reme") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "reme-workspace:{scenario_id}",
+        "probe_read_path": "hook_fork_recall_only",
+        "part2_format": "full_round",
+        "part2_asymmetry": (
+            "reme part2 = full boundary round (hook contract needs "
+            "opening user prompt) vs mem0 clean split; source "
+            "messages identical"
+        ),
+        "expected_captures": int(expected_captures),
+        "calls_per_capture_reserve": 1,
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def reme_work_root(
+    config: Mapping[str, Any], arm: str, shard_index: int | None = None
+) -> Path:
+    root = Path(config["out_dir"]) / str(config["name"]) / "reme_work"
+    if shard_index is None:
+        return root
+    return root / f"shard-{shard_index}"
+
+
+def _reme_rates(config: Mapping[str, Any]) -> dict[str, float]:
+    return {
+        "input": float(config.get("input_rate_usd_per_million") or 0.0),
+        "cached_input": float(config.get("cached_input_rate_usd_per_million") or 0.0),
+        "output": float(config.get("output_rate_usd_per_million") or 0.0),
+    }
+
+
+def _scenario_families(
+    jobs: list[dict[str, Any]], *, part2_full_round: bool
+) -> list[dict[str, Any]]:
+    """Group jobs into scenario families with per-probe ingest segments.
+
+    Shared planner for the continuous family paths (ledgermind and
+    mem0). A family is one ``scenario_id`` whose probes (in checkpoint
+    order: ``(len(messages), original index)``) form a single
+    cumulative conversation, submitted as one continuous session:
+    stage segment -> terminal barrier -> probe (read-only) -> next
+    stage segment. The plan is computed fully *before* any probe runs
+    (fail-fast on non-prefix continuations and duplicate round_ids),
+    so a mid-round split is already applied when part 1 is submitted.
+
+    Each entry carries ``segments``: the ingest records for that probe
+    since the previous checkpoint. Every record has a stable memroi
+    ``round_id`` (``{scenario}-r{ordinal}`` for whole rounds,
+    ``{scenario}-r{ordinal}-part{1|2|...}`` for boundary fragments),
+    the messages to submit and ``part`` (``"full"`` or the fragment
+    number). Continuity is validated fail-fast: probe messages must be
+    a message-prefix continuation of the previous probe.
+
+    Mid-round checkpoints (probe k-1 ends inside a round that probe k
+    continues; family E2 on the real corpus) split the boundary round
+    at the checkpoint message boundary: the fragment already submitted
+    with probe k-1 becomes ``-part1`` and the continuation is submitted
+    as the head of probe k's segment (``-part2``, or the next fragment
+    number if the same round is split again). ``part2_full_round``
+    selects the part-2 format:
+
+    - ``True`` (ledgermind): part 2 carries the *full* boundary round.
+      The ledgermind hook contract needs the opening user prompt on
+      every submission (clean split was smoke-tested on E2 and scored
+      0/5 on E2-P2 — see ``_LEDGERMIND_PART2_FULL_ROUND``).
+    - ``False`` (mem0, clean split): part 2 carries only the
+      continuation messages — deltas submitted exactly once, no
+      overlap, no doubled extraction cost. mem0 renders fragments as
+      they are and has no hook-prompt requirement (it ignores the
+      ``prompt`` hint this planner still attaches). Source messages are
+      identical either way (part1+part2 == the full boundary round,
+      modulo the ledgermind full-round re-carry); only each arm's
+      internal submission contract differs. This asymmetry is stated
+      in the run manifest (``probe_read_path`` / ``part2_format``).
     """
 
     grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
@@ -894,19 +1302,25 @@ def _ledgermind_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             probe_id = str(job["probe_id"])
             messages = job["messages"]
             rounds = split_rounds(messages)
-            boundary_repeat = False
+            segments: list[dict[str, Any]] = []
             if prev_messages is None:
-                delta = list(rounds)
+                segments = [
+                    _segment_record(scenario_id, ordinal, round_messages)
+                    for ordinal, round_messages in enumerate(rounds, start=1)
+                ]
             else:
                 assert prev_rounds is not None
                 if list(messages[: len(prev_messages)]) != list(prev_messages):
                     raise SessionActionError(
-                        f"ledgermind family {scenario_id}: probe {probe_id} "
+                        f"family {scenario_id}: probe {probe_id} "
                         f"messages are not a continuation of probe "
                         f"{prev_probe_id}"
                     )
                 if prev_rounds == rounds[: len(prev_rounds)]:
-                    delta = list(rounds[len(prev_rounds) :])
+                    segments = [
+                        _segment_record(scenario_id, ordinal, rounds[ordinal - 1])
+                        for ordinal in range(len(prev_rounds) + 1, len(rounds) + 1)
+                    ]
                 elif (
                     prev_rounds
                     and len(prev_rounds) <= len(rounds)
@@ -916,29 +1330,89 @@ def _ledgermind_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     and len(rounds[len(prev_rounds) - 1]) > len(prev_rounds[-1])
                 ):
                     # Mid-round checkpoint: probe k-1 stopped inside the
-                    # boundary round and probe k continues it. Re-ingest
-                    # the full extended boundary round (plus any later
-                    # rounds) so the continuation is not lost.
-                    delta = list(rounds[len(prev_rounds) - 1 :])
-                    boundary_repeat = True
+                    # boundary round (its last segment record) and probe
+                    # k continues it. Rename that record to its -partN
+                    # fragment id and submit the continuation as the
+                    # head of this segment.
+                    boundary_ordinal = len(prev_rounds)  # 1-based
+                    full_boundary = rounds[boundary_ordinal - 1]
+                    prev_entry = entries[-1]
+                    if not prev_entry["segments"]:
+                        raise SessionActionError(
+                            f"family {scenario_id}: probe {probe_id} "
+                            f"mid-round continuation has no boundary segment "
+                            f"from probe {prev_probe_id}"
+                        )
+                    prev_record = prev_entry["segments"][-1]
+                    if int(prev_record.get("ordinal") or 0) != boundary_ordinal:
+                        raise SessionActionError(
+                            f"family {scenario_id}: probe {probe_id} "
+                            f"boundary segment ordinal mismatch for probe "
+                            f"{prev_probe_id}"
+                        )
+                    if str(prev_record.get("part")) == "full":
+                        prev_record["part"] = "1"
+                        prev_record["round_id"] = (
+                            f"{scenario_id}-r{boundary_ordinal}-part1"
+                        )
+                        part_no = 2
+                    else:
+                        part_no = int(str(prev_record["part"])) + 1
+                        prev_record["round_id"] = (
+                            f"{scenario_id}-r{boundary_ordinal}"
+                            f"-part{prev_record['part']}"
+                        )
+                    if len(prev_rounds[-1]) >= len(full_boundary):
+                        raise SessionActionError(
+                            f"family {scenario_id}: probe {probe_id} "
+                            f"boundary part1 is not shorter than the full round"
+                        )
+                    continuation = list(full_boundary[len(prev_rounds[-1]) :])
+                    if part2_full_round:
+                        head_messages = list(full_boundary)
+                        head_prompt = None
+                    else:
+                        head_messages = continuation
+                        head_prompt = _first_user_prompt(full_boundary) or None
+                    segments.append(
+                        _segment_record(
+                            scenario_id,
+                            boundary_ordinal,
+                            head_messages,
+                            part=str(part_no),
+                            prompt=head_prompt,
+                        )
+                    )
+                    segments.extend(
+                        _segment_record(scenario_id, ordinal, rounds[ordinal - 1])
+                        for ordinal in range(boundary_ordinal + 1, len(rounds) + 1)
+                    )
                 else:
                     raise SessionActionError(
-                        f"ledgermind family {scenario_id}: probe {probe_id} "
+                        f"family {scenario_id}: probe {probe_id} "
                         f"rounds are not a continuation of probe {prev_probe_id}"
                     )
-            rounds_planned += len(delta)
+            rounds_planned += len(segments)
             total_rounds = len(rounds)
             entries.append(
                 {
                     "job_index": index,
                     "job": job,
-                    "delta_rounds": delta,
-                    "boundary_repeat": boundary_repeat,
+                    "segments": segments,
                 }
             )
             prev_messages = list(messages)
             prev_rounds = rounds
             prev_probe_id = probe_id
+        # Stable ids are unique within a family (fail-fast).
+        seen_ids: list[str] = []
+        for entry in entries:
+            for record in entry["segments"]:
+                seen_ids.append(str(record["round_id"]))
+        if len(seen_ids) != len(set(seen_ids)):
+            raise SessionActionError(
+                f"family {scenario_id}: duplicate segment round_id"
+            )
         families.append(
             {
                 "scenario_id": scenario_id,
@@ -946,7 +1420,8 @@ def _ledgermind_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "entries": entries,
                 # Semantic rounds of the family's last probe (unique
                 # rounds); rounds_planned counts actual submissions
-                # (== total_rounds + boundary repeats).
+                # (== total_rounds + one extra fragment per mid-round
+                # checkpoint).
                 "total_rounds": total_rounds,
                 "rounds_planned": rounds_planned,
             }
@@ -993,7 +1468,7 @@ def _make_ledgermind_server(
 ) -> Any:
     factory = config.get("_ledgermind_server_factory")
     if space_ids is None:
-        space_ids = _ledgermind_space_ids(jobs)
+        space_ids = [str(family["space_id"]) for family in _ledgermind_families(jobs)]
     if workdir is None:
         workdir = ledgermind_work_root(config, "ledgermind")
     if resolved_config is None:
@@ -1093,6 +1568,96 @@ def _make_ledgermind_backend(
     )
 
 
+def _make_reme_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    shard_index: int,
+    workdir: str | Path | None = None,
+) -> Any:
+    factory = config.get("_reme_server_factory")
+    if workdir is None:
+        workdir = reme_work_root(config, "reme", shard_index)
+    resolved = config["_reme_config"]
+    if factory is not None:
+        kwargs: dict[str, Any] = {
+            "shard_index": shard_index,
+            "workdir": workdir,
+            "run_token": run_token,
+        }
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(resolved, **accepted)
+        return factory(**accepted)
+    return RemeShardServer(
+        resolved,
+        shard_index=shard_index,
+        workdir=workdir,
+        run_token=run_token,
+        rates=_reme_rates(config),
+    )
+
+
+def _make_reme_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    server: Any,
+    run_counter: dict[str, Any],
+    run_lock: threading.Lock,
+    run_token: str,
+    guard: BudgetGuard,
+    workdir: str | Path | None = None,
+) -> Any:
+    factory = config.get("_reme_backend_factory")
+    kwargs: dict[str, Any] = {
+        "scenario_id": str(scenario_id),
+        "workdir": workdir if workdir is not None else reme_work_root(config, "reme"),
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "server": server,
+        "run_token": run_token,
+        "run_counter": run_counter,
+        "run_lock": run_lock,
+        "guard": guard,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(config["_reme_config"], **accepted)
+        return factory(**accepted)
+    return RemeBackend(
+        config["_reme_config"],
+        **kwargs,
+    )
+
+
 def _update_ledgermind_manifest_core(config: Any, server: Any) -> None:
     block = config.get("ledgermind") if isinstance(config, dict) else None
     if not isinstance(block, dict):
@@ -1140,9 +1705,11 @@ def _update_ledgermind_manifest_shards(
             config["ledgermind_core_sha256"] = core_sha
         if core_source:
             block["core_source"] = core_source
+    block["probe_read_path"] = "hook_fork"
     block["shards"] = [
         {
             "index": int(info["index"]),
+            "probe_read_path": "hook_fork",
             "generation_concurrency": int(info["generation_concurrency"]),
             "core_binary_sha256": str(info.get("core_binary_sha256") or ""),
             "core_source": str(info.get("core_source") or ""),
@@ -1208,6 +1775,82 @@ def _aggregate_ledgermind_stats(
     }
 
 
+def _update_reme_manifest_shards(
+    config: Any, shard_infos: list[dict[str, Any]]
+) -> None:
+    """Record shard topology; image digest must agree across shards."""
+
+    block = config.get("reme") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    identities = {str(info.get("image_digest") or "") for info in shard_infos}
+    if len(identities) > 1:
+        raise SessionActionError(
+            f"reme shard servers disagree on image digest: {sorted(identities)!r}"
+        )
+    block["probe_read_path"] = "hook_fork_recall_only"
+    block["shards"] = [
+        {
+            "index": int(info["index"]),
+            "probe_read_path": "hook_fork_recall_only",
+            "image_digest": str(info.get("image_digest") or ""),
+            "workdir": str(info["workdir"]),
+            "families": list(info["families"]),
+            "rounds_planned": int(info["rounds_planned"]),
+            "container_starts_ms": [
+                float(value) for value in info.get("container_starts_ms") or []
+            ],
+        }
+        for info in shard_infos
+    ]
+
+
+def _aggregate_reme_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_reme_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    metering_complete = all(
+        bool(row.get("metering_complete")) for row in arm_memory_stats
+    )
+    return {
+        "captures": total("captures"),
+        "capture_missing": total("capture_missing"),
+        "segments_incomplete": total("segments_incomplete"),
+        "seed_recall_calls": total("seed_recall_calls"),
+        "hook_calls": total("hook_calls"),
+        "hook_failures": total("hook_failures"),
+        "recall_calls": total("recall_calls"),
+        "search_calls": total("search_calls"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "embedding_cost_usd": 0.0,
+        "metering_complete": metering_complete,
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "max_rounds_per_run": resolved.limits.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
+
+
 def _aggregate_memory_stats(
     config: Mapping[str, Any],
     arm_memory_stats: list[dict[str, Any]],
@@ -1224,6 +1867,8 @@ def _aggregate_memory_stats(
         and any("rounds_submitted" in row for row in arm_memory_stats)
     ):
         return _aggregate_ledgermind_stats(config, arm_memory_stats)
+    if arm == "reme":
+        return _aggregate_reme_stats(config, arm_memory_stats)
     resolved_mem0 = config["_mem0_config"]
 
     def total(key: str) -> int:
@@ -1238,12 +1883,16 @@ def _aggregate_memory_stats(
         "retried_search_calls": total("retried_search_calls"),
         "retried_add_calls": total("retried_add_calls"),
         "rendered_benchmark_tokens": total("rendered_benchmark_tokens"),
+        "planner_segments_submitted": total("planner_segments_submitted"),
+        "empty_segments": total("empty_segments"),
         "caps": {
-            "max_add_calls_per_probe": resolved_mem0.max_add_calls_per_probe,
+            "max_add_calls_per_family": resolved_mem0.max_add_calls_per_family,
             "max_add_calls_per_run": resolved_mem0.max_add_calls_per_run,
         },
         "cap_exceeded_probes": [
-            str(row["probe_id"]) for row in arm_memory_stats if row.get("cap_exceeded")
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
         ],
         "status": "calls_counted_tokens_unmetered",
     }
@@ -1315,6 +1964,27 @@ def run_arm(
     guard: BudgetGuard,
     generation_gate: GenerationGate | None = None,
 ) -> dict[str, Any]:
+    if arm == "ledgermind":
+        # Ledgermind always runs the family path (one continuous
+        # session/space per scenario), regardless of workers/shards:
+        # workers=1 is the same path on a single pool thread and
+        # ledgermind_shards=None means one shard. The legacy
+        # per-probe re-seed path is gone.
+        return _run_ledgermind_family_parallel(
+            config, arm, jobs, hashes, derived, guard, generation_gate
+        )
+    if arm == "mem0_oss":
+        # Mem0 always runs the continuous family path (one memory per
+        # scenario; probes only read), regardless of workers: workers=1
+        # is the same path on a single pool thread. The legacy per-probe
+        # full-prefix re-ingest path is gone.
+        return _run_mem0_family_parallel(
+            config, arm, jobs, hashes, derived, guard, generation_gate
+        )
+    if arm == "reme":
+        return _run_reme_family_parallel(
+            config, arm, jobs, hashes, derived, guard, generation_gate
+        )
     if _workers_of(config) > 1:
         return _run_arm_parallel(
             config, arm, jobs, hashes, derived, guard, generation_gate=generation_gate
@@ -1337,58 +2007,8 @@ def run_arm(
     traces: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     hooks_registry = config.get("_hooks_registry")
-    # mem0_oss per-arm run state: one run token and one add-call counter for
-    # the whole arm. The first probe's backend is constructed (and prepared)
-    # before the loop so config/package failures abort the run with a clear
-    # error instead of one memory_error trace per probe (plan §5.2).
-    mem0_run_counter: dict[str, int] = {"add_calls": 0}
-    mem0_run_token = uuid.uuid4().hex[:8] if arm == "mem0_oss" else ""
     arm_memory_stats: list[dict[str, Any]] = []
-    prepared_backend: Mem0OssBackend | None = None
-    if arm == "mem0_oss" and jobs:
-        prepared_backend = _make_mem0_backend(
-            config,
-            jobs[0],
-            run_counter=mem0_run_counter,
-            run_token=mem0_run_token,
-            generation_gate=generation_gate,
-        )
-        prepared_backend.prepare()
-    # ledgermind per-arm state: one Local+Core server for the whole arm and
-    # one shared round counter. Server start + first backend prepare happen
-    # inside the try below (before the probe loop) so failures abort the
-    # run with cleanup instead of one memory_error trace per probe.
-    ledgermind_run_counter: dict[str, int] = {"rounds": 0}
-    ledgermind_run_lock = threading.Lock()
-    ledgermind_run_token = uuid.uuid4().hex[:8] if arm == "ledgermind" else ""
-    ledgermind_server: Any = None
-    ledgermind_prepared: Any = None
-    ledgermind_active: Any = None
-
-    def _close_ledgermind_active() -> None:
-        nonlocal ledgermind_active
-        if ledgermind_active is not None:
-            arm_memory_stats.append(ledgermind_active.stats())
-            ledgermind_active.close()
-            ledgermind_active = None
-
     try:
-        if arm == "ledgermind" and jobs:
-            ledgermind_server = _make_ledgermind_server(
-                config, jobs, run_token=ledgermind_run_token
-            )
-            ledgermind_server.start()
-            _update_ledgermind_manifest_core(config, ledgermind_server)
-            ledgermind_prepared = _make_ledgermind_backend(
-                config,
-                jobs[0],
-                server=ledgermind_server,
-                run_counter=ledgermind_run_counter,
-                run_lock=ledgermind_run_lock,
-                run_token=ledgermind_run_token,
-                guard=guard,
-            )
-            ledgermind_prepared.prepare()
         for job in jobs:
             query = retrieval_query(job["task"])
             dispatcher = None
@@ -1408,47 +2028,6 @@ def run_arm(
                         job["events"],
                         context_budget_tokens=config["context_budget_tokens"],
                     ).recall(query)
-                elif arm == "mem0_oss":
-                    if prepared_backend is not None:
-                        backend = prepared_backend
-                        prepared_backend = None
-                    else:
-                        backend = _make_mem0_backend(
-                            config,
-                            job,
-                            run_counter=mem0_run_counter,
-                            run_token=mem0_run_token,
-                            generation_gate=generation_gate,
-                        )
-                    try:
-                        backend.ingest(job["messages"])
-                        memory = backend.recall(query)
-                    finally:
-                        arm_memory_stats.append(backend.stats())
-                        backend.close()
-                elif arm == "ledgermind":
-                    if ledgermind_prepared is not None:
-                        backend = ledgermind_prepared
-                        ledgermind_prepared = None
-                    else:
-                        backend = _make_ledgermind_backend(
-                            config,
-                            job,
-                            server=ledgermind_server,
-                            run_counter=ledgermind_run_counter,
-                            run_lock=ledgermind_run_lock,
-                            run_token=ledgermind_run_token,
-                            guard=guard,
-                        )
-                    ledgermind_active = backend
-                    try:
-                        backend.ingest(job["messages"])
-                        memory = backend.recall(query)
-                    except MemoryBackendError:
-                        arm_memory_stats.append(backend.stats())
-                        backend.close()
-                        ledgermind_active = None
-                        raise
                 else:
                     backend = FTS5Backend(
                         job["messages"],
@@ -1465,7 +2044,6 @@ def run_arm(
                 )
                 continue
             except ContextOverflow as exc:
-                _close_ledgermind_active()
                 traces.append(
                     _attach_hook_events(
                         _empty_overflow_trace(job, arm, exc), dispatcher
@@ -1502,14 +2080,9 @@ def run_arm(
                     judge_config=judge_config_from_config(config)
                     if judge_client is not None
                     else None,
-                    live_capture=(
-                        ledgermind_active.live_capture()
-                        if ledgermind_active is not None
-                        else None
-                    ),
+                    live_capture=None,
                 )
             except ProviderError as exc:
-                _close_ledgermind_active()
                 traces.append(
                     _attach_hook_events(
                         _provider_error_trace(job, arm, exc), dispatcher
@@ -1519,22 +2092,9 @@ def run_arm(
                 continue
             traces.append(result["trace"])
             calls.extend(result["calls"])
-            _close_ledgermind_active()
             if result["trace"]["status"] == "budget_exceeded":
                 break
     finally:
-        _close_ledgermind_active()
-        if ledgermind_prepared is not None:
-            try:
-                ledgermind_prepared.close()
-            except Exception:
-                pass
-            ledgermind_prepared = None
-        if ledgermind_server is not None:
-            try:
-                ledgermind_server.close()
-            except Exception:
-                pass
         close = getattr(provider, "close", None)
         if callable(close):
             close()
@@ -1603,8 +2163,16 @@ def _run_arm_parallel(
     """
 
     workers = _workers_of(config)
-    if arm == "ledgermind" and _ledgermind_family_mode(config):
+    if arm == "ledgermind":
         return _run_ledgermind_family_parallel(
+            config, arm, jobs, hashes, derived, guard, generation_gate
+        )
+    if arm == "mem0_oss":
+        return _run_mem0_family_parallel(
+            config, arm, jobs, hashes, derived, guard, generation_gate
+        )
+    if arm == "reme":
+        return _run_reme_family_parallel(
             config, arm, jobs, hashes, derived, guard, generation_gate
         )
     limiter = (
@@ -1638,51 +2206,8 @@ def _run_arm_parallel(
     # One judge client shared by every worker thread (guard/gate are
     # thread-safe; LiveSemanticJudge records are lock-guarded).
     judge_client = _make_judge_client(config, guard, generation_gate)
-    mem0_run_counter: dict[str, int] = {"add_calls": 0}
-    mem0_run_lock = threading.Lock()
-    mem0_run_token = uuid.uuid4().hex[:8] if arm == "mem0_oss" else ""
-    prepared_backend: Mem0OssBackend | None = None
-    if arm == "mem0_oss" and jobs:
-        prepared_backend = _make_mem0_backend(
-            config,
-            jobs[0],
-            run_counter=mem0_run_counter,
-            run_token=mem0_run_token,
-            run_lock=mem0_run_lock,
-            generation_gate=generation_gate,
-        )
-        prepared_backend.prepare()
-    ledgermind_run_counter: dict[str, int] = {"rounds": 0}
-    ledgermind_run_lock = threading.Lock()
-    ledgermind_run_token = uuid.uuid4().hex[:8] if arm == "ledgermind" else ""
-    ledgermind_server: Any = None
-    ledgermind_prepared: Any = None
-    if arm == "ledgermind" and jobs:
-        ledgermind_server = _make_ledgermind_server(
-            config, jobs, run_token=ledgermind_run_token
-        )
-        try:
-            ledgermind_server.start()
-            _update_ledgermind_manifest_core(config, ledgermind_server)
-            ledgermind_prepared = _make_ledgermind_backend(
-                config,
-                jobs[0],
-                server=ledgermind_server,
-                run_counter=ledgermind_run_counter,
-                run_lock=ledgermind_run_lock,
-                run_token=ledgermind_run_token,
-                guard=guard,
-            )
-            ledgermind_prepared.prepare()
-        except BaseException:
-            try:
-                ledgermind_server.close()
-            except Exception:
-                pass
-            raise
 
     def process_one(index_job: tuple[int, dict[str, Any]]):
-        nonlocal prepared_backend, ledgermind_prepared
         index, job = index_job
         query = retrieval_query(job["task"])
         dispatcher = None
@@ -1694,9 +2219,8 @@ def _run_arm_parallel(
                 arm=arm,
                 scenario_id=str(job["scenario_id"]),
             )
-        # Generic per-probe memory stats slot (mem0 or ledgermind rows).
+        # Generic per-probe memory stats slot (mem0 rows).
         mem0_stats: dict[str, Any] | None = None
-        ledgermind_backend: Any = None
         try:
             if arm == "no_memory":
                 memory = NoMemoryBackend().recall(query)
@@ -1705,48 +2229,6 @@ def _run_arm_parallel(
                     job["events"],
                     context_budget_tokens=config["context_budget_tokens"],
                 ).recall(query)
-            elif arm == "mem0_oss":
-                if index == 0 and prepared_backend is not None:
-                    backend = prepared_backend
-                    prepared_backend = None
-                else:
-                    backend = _make_mem0_backend(
-                        config,
-                        job,
-                        run_counter=mem0_run_counter,
-                        run_token=mem0_run_token,
-                        run_lock=mem0_run_lock,
-                        generation_gate=generation_gate,
-                    )
-                try:
-                    backend.ingest(job["messages"])
-                    memory = backend.recall(query)
-                finally:
-                    mem0_stats = backend.stats()
-                    backend.close()
-            elif arm == "ledgermind":
-                if index == 0 and ledgermind_prepared is not None:
-                    backend = ledgermind_prepared
-                    ledgermind_prepared = None
-                else:
-                    backend = _make_ledgermind_backend(
-                        config,
-                        job,
-                        server=ledgermind_server,
-                        run_counter=ledgermind_run_counter,
-                        run_lock=ledgermind_run_lock,
-                        run_token=ledgermind_run_token,
-                        guard=guard,
-                    )
-                ledgermind_backend = backend
-                try:
-                    backend.ingest(job["messages"])
-                    memory = backend.recall(query)
-                except MemoryBackendError:
-                    mem0_stats = backend.stats()
-                    backend.close()
-                    ledgermind_backend = None
-                    raise
             else:
                 backend = FTS5Backend(
                     job["messages"],
@@ -1802,27 +2284,15 @@ def _run_arm_parallel(
                 judge_config=judge_config_from_config(config)
                 if judge_client is not None
                 else None,
-                live_capture=(
-                    ledgermind_backend.live_capture()
-                    if ledgermind_backend is not None
-                    else None
-                ),
+                live_capture=None,
             )
         except ProviderError as exc:
-            if ledgermind_backend is not None:
-                mem0_stats = ledgermind_backend.stats()
-                ledgermind_backend.close()
-                ledgermind_backend = None
             return (
                 index,
                 _attach_hook_events(_provider_error_trace(job, arm, exc), dispatcher),
                 list(provider.records[calls_start:]),
                 mem0_stats,
             )
-        if ledgermind_backend is not None:
-            mem0_stats = ledgermind_backend.stats()
-            ledgermind_backend.close()
-            ledgermind_backend = None
         return (index, result["trace"], list(result["calls"]), mem0_stats)
 
     results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
@@ -1843,17 +2313,6 @@ def _run_arm_parallel(
                     close()
                 except Exception:
                     pass
-        if ledgermind_prepared is not None:
-            try:
-                ledgermind_prepared.close()
-            except Exception:
-                pass
-            ledgermind_prepared = None
-        if ledgermind_server is not None:
-            try:
-                ledgermind_server.close()
-            except Exception:
-                pass
     return _assemble_and_write_arm_bundle(
         config,
         arm,
@@ -1950,19 +2409,20 @@ def _run_ledgermind_family_parallel(
     are LPT-assigned to a pool of shard servers that run concurrently;
     within a shard, families execute sequentially under a per-shard
     lock (v1: the whole family stays on its shard). Each probe facade
-    ingests only its round delta into the family space, waits for the
-    cumulative terminal, then recalls. Live capture runs only for the
-    last probe of a family — earlier probes' live rounds would
-    otherwise contaminate the shared family memory seen by later
-    probes. One ``BudgetGuard``/``GenerationGate``/judge client and
+    ingests only its segment records into the family space, waits for
+    the cumulative terminal (the stage barrier), then recalls through
+    a temporary hook fork; the probe writes nothing into the family
+    space for any probe (no live capture, no Stop seal). One
+    ``BudgetGuard``/``GenerationGate``/judge client and
     one round counter are shared by the whole arm; results are
     reassembled in job order by ``_assemble_and_write_arm_bundle``.
     """
 
     workers = _workers_of(config)
     families = _ledgermind_families(jobs)
-    declared_shards = _ledgermind_shards_of(config)
-    assert declared_shards is not None  # guaranteed by _ledgermind_family_mode
+    # Always the family path: ledgermind_shards=None (offline/test
+    # configs) means a single shard; workers only bounds the pool.
+    declared_shards = _ledgermind_shards_of(config) or 1
     assignment = _assign_ledgermind_families(families, declared_shards)
     shards_eff = len(assignment)
     shard_resolved = _ledgermind_shard_resolved(
@@ -2022,7 +2482,6 @@ def _run_ledgermind_family_parallel(
             for position, entry in enumerate(entries):
                 job = entry["job"]
                 index = entry["job_index"]
-                is_last = position == len(entries) - 1
                 query = retrieval_query(job["task"])
                 dispatcher = None
                 if hooks_registry is not None and hooks_registry.entries:
@@ -2063,16 +2522,12 @@ def _run_ledgermind_family_parallel(
                     )
                 try:
                     ingest_rounds = getattr(backend, "ingest_rounds", None)
-                    if callable(ingest_rounds):
-                        ingest_rounds(entry["delta_rounds"])
-                    else:
-                        backend.ingest(
-                            [
-                                message
-                                for round_messages in entry["delta_rounds"]
-                                for message in round_messages
-                            ]
+                    if not callable(ingest_rounds):
+                        raise SessionActionError(
+                            "ledgermind family facade must implement "
+                            "ingest_rounds(segments)"
                         )
+                    ingest_rounds(entry["segments"])
                     memory = backend.recall(query)
                 except MemoryBackendError as exc:
                     try:
@@ -2122,11 +2577,6 @@ def _run_ledgermind_family_parallel(
                     )
                 provider = thread_provider()
                 calls_start = len(provider.records)
-                live_capture_obj = None
-                if is_last:
-                    live_capture_method = getattr(backend, "live_capture", None)
-                    if callable(live_capture_method):
-                        live_capture_obj = live_capture_method()
                 try:
                     result = run_action_probe(
                         task=job["task"],
@@ -2142,7 +2592,7 @@ def _run_ledgermind_family_parallel(
                         judge_config=judge_config_from_config(config)
                         if judge_client is not None
                         else None,
-                        live_capture=live_capture_obj,
+                        live_capture=None,
                     )
                 except ProviderError as exc:
                     stats = backend.stats()
@@ -2199,6 +2649,7 @@ def _run_ledgermind_family_parallel(
                 "rounds_planned": sum(
                     int(family["rounds_planned"]) for family in fam_list
                 ),
+                "probe_read_path": "hook_fork",
             }
             for shard_index, (server, fam_list) in enumerate(
                 zip(shard_servers, assignment)
@@ -2259,39 +2710,659 @@ def _run_ledgermind_family_parallel(
     )
 
 
+def _run_mem0_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+) -> dict[str, Any]:
+    """Continuous family mem0 execution (one backend per scenario).
+
+    Each family (one ``scenario_id``) owns one ``Mem0OssBackend`` for
+    the whole arm run: stage segments are submitted exactly once via
+    ``ingest_rounds`` (clean-split part 2 — see ``_scenario_families``),
+    the method's return is the terminal barrier, and the probe only
+    reads via ``recall`` (search-only read path; nothing about the
+    probe is written to the store). Families run in parallel across
+    workers; within a family entries are strictly sequential in
+    checkpoint order. ``workers=1`` is the same path on one thread.
+
+    Failure semantics (owner decision, differs from ledgermind):
+    an *ingest* failure on a stage poisons the rest of the family
+    (cumulative state after a broken submission is unusable; later
+    probes of that family become ``memory_error`` without executing).
+    A *recall/search/rerank* failure on one probe does NOT poison the
+    family: the probe is recorded as ``memory_error``, but search is
+    read-only, the store state is untouched, and the next stage
+    proceeds normally. ``ProviderError`` from the agent (after a
+    successful recall) likewise never poisons. Other families are
+    never affected. Probe stats rows are stage deltas (snapshot diff
+    around ingest+recall), so their sums equal the family's
+    cumulative backend totals.
+    """
+
+    workers = _workers_of(config)
+    families = _scenario_families(jobs, part2_full_round=False)
+    expected_adds = _mem0_expected_adds(config, families)
+    run_counter: dict[str, int] = {"add_calls": 0}
+    run_lock = threading.Lock()
+    run_token = uuid.uuid4().hex[:8]
+
+    limiter = (
+        generation_gate.limiter
+        if generation_gate is not None
+        else make_provider_quota_limiter(dict(config))
+    )
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(config, guard, generation_gate)
+
+    def stage_row(
+        backend: Mem0OssBackend,
+        before: dict[str, Any],
+        job: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        row = backend.stats_delta(before)
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any], backend: Mem0OssBackend
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        scenario_id = str(family["scenario_id"])
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    # An earlier stage of this family failed its ingest:
+                    # the cumulative store state is unusable, so later
+                    # probes are not executed.
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = backend.recall(query)
+                except MemoryBackendError as exc:
+                    # Owner decision: a search/rerank failure marks only
+                    # this probe. Search is read-only and the family's
+                    # cumulative state is unchanged, so the next stage
+                    # proceeds normally (no poisoning).
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    # Agent failure after a successful recall: memory did
+                    # not change and nothing was written, so the family
+                    # is not poisoned.
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            backend.close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    prepared: dict[str, Mem0OssBackend] = {}
+    try:
+        # Fail-fast prepare: construct + prepare every family's backend
+        # before the pool starts, so config/package failures abort the
+        # run instead of producing per-probe memory_error traces.
+        for family in families:
+            backend = _make_mem0_backend(
+                config,
+                str(family["scenario_id"]),
+                run_counter=run_counter,
+                run_token=run_token,
+                run_lock=run_lock,
+                generation_gate=generation_gate,
+            )
+            backend.prepare()
+            prepared[str(family["scenario_id"])] = backend
+        _update_mem0_manifest_families(config, families, expected_adds=expected_adds)
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [
+                pool.submit(
+                    process_family,
+                    family,
+                    prepared.pop(str(family["scenario_id"])),
+                )
+                for family in families
+            ]
+            for future in as_completed(futures):
+                results.update(future.result())
+    finally:
+        for backend in prepared.values():
+            try:
+                backend.close()
+            except Exception:
+                pass
+        prepared.clear()
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
+def _reme_recall(backend: Any, query: str, probe_id: str) -> Any:
+    """Recall with explicit probe_id when the backend accepts it."""
+
+    recall = backend.recall
+    try:
+        parameters = list(inspect.signature(recall).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    names = {p.name for p in parameters}
+    has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+    if has_var_kw or "probe_id" in names:
+        return recall(query, probe_id=probe_id)
+    return recall(query)
+
+
+def _run_reme_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+) -> dict[str, Any]:
+    """Family-parallel reme execution (shard pool, container per family).
+
+    Families are LPT-assigned to shard servers; within a shard they
+    run sequentially under a per-shard lock, and the shard container
+    is recreated with a fresh workspace for every family. One backend
+    per family seeds cumulatively (stage barrier inside
+    ``ingest_rounds``); probes read through the recall-only hook
+    fork. Failure semantics follow mem0 (owner decision): ingest /
+    barrier / metering failures poison the rest of the family, a
+    recall failure marks only that probe ``memory_error`` (the fork
+    is read-only), and agent ``ProviderError`` never poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _reme_families(jobs)
+    expected_captures = _reme_expected_captures(config, families)
+    declared_shards = _reme_shards_of(config) or 1
+    assignment = _assign_reme_families(families, declared_shards)
+    shards_eff = len(assignment)
+    arm_token = uuid.uuid4().hex[:8]
+
+    limiter = (
+        generation_gate.limiter
+        if generation_gate is not None
+        else make_provider_quota_limiter(dict(config))
+    )
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(config, guard, generation_gate)
+    reme_run_counter: dict[str, Any] = {
+        "rounds": 0,
+        "reme_memory_settled_usd": 0.0,
+    }
+    reme_run_lock = threading.Lock()
+    shard_locks = [threading.Lock() for _ in range(shards_eff)]
+    shard_servers: list[Any] = []
+    shard_tokens: list[str] = []
+    shard_workdirs: list[Path] = []
+    prepared: dict[tuple[int, str], Any] = {}
+
+    def stage_row(
+        backend: Any, before: Mapping[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        stats_delta = getattr(backend, "stats_delta", None)
+        if callable(stats_delta):
+            row = dict(stats_delta(before))
+        else:
+            row = dict(backend.stats())
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        shard_index: int, family: dict[str, Any]
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        server = shard_servers[shard_index]
+        run_token = shard_tokens[shard_index]
+        workdir = shard_workdirs[shard_index]
+        scenario_id = str(family["scenario_id"])
+        with shard_locks[shard_index]:
+            # Fresh /data workspace per family (idempotent reuse for
+            # the shard's preflight-started first family).
+            start_family = getattr(server, "start_family", None)
+            if callable(start_family):
+                start_family(scenario_id)
+            prepared_key = (shard_index, scenario_id)
+            if prepared_key in prepared:
+                backend = prepared.pop(prepared_key)
+            else:
+                backend = _make_reme_backend(
+                    config,
+                    scenario_id,
+                    server=server,
+                    run_counter=reme_run_counter,
+                    run_lock=reme_run_lock,
+                    run_token=run_token,
+                    guard=guard,
+                    workdir=workdir,
+                )
+            poison_kind: str | None = None
+            poison_exc: BaseException | None = None
+            try:
+                prepare = getattr(backend, "prepare", None)
+                if callable(prepare):
+                    prepare()
+                for entry in family["entries"]:
+                    job = entry["job"]
+                    index = entry["job_index"]
+                    query = retrieval_query(job["task"])
+                    dispatcher = None
+                    if hooks_registry is not None and hooks_registry.entries:
+                        dispatcher = HookDispatcher(
+                            hooks_registry,
+                            probe_id=str(job["probe_id"]),
+                            task_id=str(job["task"].get("id") or job["probe_id"]),
+                            arm=arm,
+                            scenario_id=scenario_id,
+                        )
+                    if poison_exc is not None:
+                        if poison_kind == "overflow":
+                            assert isinstance(poison_exc, ContextOverflow)
+                            trace = _empty_overflow_trace(job, arm, poison_exc)
+                        else:
+                            assert isinstance(poison_exc, MemoryBackendError)
+                            trace = _memory_error_trace(job, arm, poison_exc)
+                        out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                        continue
+                    before = backend.stats()
+                    try:
+                        backend.ingest_rounds(entry["segments"])
+                    except MemoryBackendError as exc:
+                        out[index] = (
+                            _attach_hook_events(
+                                _memory_error_trace(job, arm, exc), dispatcher
+                            ),
+                            [],
+                            stage_row(backend, before, job),
+                        )
+                        poison_kind = "memory"
+                        poison_exc = exc
+                        continue
+                    except ContextOverflow as exc:
+                        out[index] = (
+                            _attach_hook_events(
+                                _empty_overflow_trace(job, arm, exc), dispatcher
+                            ),
+                            [],
+                            stage_row(backend, before, job),
+                        )
+                        poison_kind = "overflow"
+                        poison_exc = exc
+                        continue
+                    try:
+                        memory = _reme_recall(backend, query, str(job["probe_id"]))
+                    except MemoryBackendError as exc:
+                        # Owner decision (mem0 semantics): recall is a
+                        # read-only fork; only this probe is marked.
+                        out[index] = (
+                            _attach_hook_events(
+                                _memory_error_trace(job, arm, exc), dispatcher
+                            ),
+                            [],
+                            stage_row(backend, before, job),
+                        )
+                        continue
+                    except ContextOverflow as exc:
+                        out[index] = (
+                            _attach_hook_events(
+                                _empty_overflow_trace(job, arm, exc), dispatcher
+                            ),
+                            [],
+                            stage_row(backend, before, job),
+                        )
+                        continue
+                    row = stage_row(backend, before, job)
+                    if dispatcher is not None:
+                        dispatcher.emit(
+                            "memory_recalled",
+                            step=None,
+                            fields={
+                                "backend": str(
+                                    memory.diagnostics.get("backend") or arm
+                                ),
+                                "tokens": memory.tokens,
+                                "item_count": memory.item_count,
+                                "omitted_count": memory.omitted_count,
+                                "diagnostics_digest": digest_json(memory.diagnostics),
+                                "memory_text_digest": digest_text(memory.text),
+                                "query_digest": digest_text(query),
+                            },
+                        )
+                    provider = thread_provider()
+                    calls_start = len(provider.records)
+                    try:
+                        result = run_action_probe(
+                            task=job["task"],
+                            rubric=job["rubric"],
+                            memory=memory,
+                            provider=provider,
+                            arm=arm,
+                            language=config["language"],
+                            max_actions=config["max_actions"],
+                            hooks=dispatcher,
+                            judge_client=judge_client,
+                            forbidden_by_field=job.get("forbidden"),
+                            judge_config=judge_config_from_config(config)
+                            if judge_client is not None
+                            else None,
+                            live_capture=None,
+                        )
+                    except ProviderError as exc:
+                        out[index] = (
+                            _attach_hook_events(
+                                _provider_error_trace(job, arm, exc), dispatcher
+                            ),
+                            list(provider.records[calls_start:]),
+                            row,
+                        )
+                        continue
+                    out[index] = (result["trace"], list(result["calls"]), row)
+            finally:
+                close = getattr(backend, "close", None)
+                if callable(close):
+                    close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        for shard_index, fam_list in enumerate(assignment):
+            token = f"{arm_token}-s{shard_index}"
+            workdir = reme_work_root(config, arm, shard_index)
+            server = _make_reme_server(
+                config,
+                run_token=token,
+                shard_index=shard_index,
+                workdir=workdir,
+            )
+            shard_servers.append(server)
+            shard_tokens.append(token)
+            shard_workdirs.append(workdir)
+            server.start()
+            if fam_list:
+                start_family = getattr(server, "start_family", None)
+                if callable(start_family):
+                    start_family(str(fam_list[0]["scenario_id"]))
+        resolved_image_digest = str(
+            getattr(config.get("_reme_config"), "image_digest", "") or ""
+        )
+        shard_infos = [
+            {
+                "index": shard_index,
+                "image_digest": str(
+                    getattr(server, "image_digest", "") or resolved_image_digest
+                ),
+                "workdir": f"shard-{shard_index}",
+                "families": [str(family["scenario_id"]) for family in fam_list],
+                "rounds_planned": sum(
+                    int(family["rounds_planned"]) for family in fam_list
+                ),
+                "container_starts_ms": list(
+                    getattr(server, "container_starts_ms", []) or []
+                ),
+            }
+            for shard_index, (server, fam_list) in enumerate(
+                zip(shard_servers, assignment)
+            )
+        ]
+        _update_reme_manifest_shards(config, shard_infos)
+        _update_reme_manifest_families(
+            config, families, expected_captures=expected_captures
+        )
+        # Fail-fast prepare of each shard's first family backend
+        # (pin checks + hook SessionStart) before the pool starts.
+        for shard_index, fam_list in enumerate(assignment):
+            if not fam_list:
+                continue
+            first_family = fam_list[0]
+            backend = _make_reme_backend(
+                config,
+                str(first_family["scenario_id"]),
+                server=shard_servers[shard_index],
+                run_counter=reme_run_counter,
+                run_lock=reme_run_lock,
+                run_token=shard_tokens[shard_index],
+                guard=guard,
+                workdir=shard_workdirs[shard_index],
+            )
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            prepared[(shard_index, str(first_family["scenario_id"]))] = backend
+        pool_workers = max(1, min(workers, shards_eff or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = []
+            max_depth = max((len(fam_list) for fam_list in assignment), default=0)
+            for depth in range(max_depth):
+                for shard_index, fam_list in enumerate(assignment):
+                    if depth < len(fam_list):
+                        futures.append(
+                            pool.submit(process_family, shard_index, fam_list[depth])
+                        )
+            for future in as_completed(futures):
+                results.update(future.result())
+    finally:
+        for backend in prepared.values():
+            try:
+                close = getattr(backend, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in shard_servers:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
 def run(config: Mapping[str, Any]) -> dict[str, Any]:
     jobs, hashes, derived = build_jobs(config)
     config = dict(config)
     if config.get("max_calls") is None:
         derived_calls = len(jobs) * int(config["max_actions"])
         # With the generation gate on, extraction generations draw on the
-        # same guard: one segment == one extraction generation, bounded by
-        # the mem0 template's per-run add cap. Only mem0 arms add this.
+        # same guard. The continuous family plan submits each segment
+        # once, so the reserve is the offline expected add count of the
+        # plan times the proven generations-per-add bound (K=1, see
+        # _MEM0_CALLS_PER_ADD_RESERVE) — not the template's per-run cap.
+        # Only mem0 arms add this.
         if (
             _generation_concurrency_of(config) is not None
             and "mem0_oss" in config["arms"]
             and config.get("_mem0_config") is not None
         ):
-            derived_calls += int(config["_mem0_config"].max_add_calls_per_run)
-        # LedgerMind rounds reserve one guard call each at ingest (plus one
-        # live Stop per probe): count every round of every job. With an
-        # explicit max_calls in the scenario, guard exhaustion surfaces as
-        # per-probe memory_error traces instead of a crash. In family
-        # mode each family's rounds are submitted once (deltas) and only
-        # the last probe of a family reserves a live Stop.
+            mem0_families = _scenario_families(jobs, part2_full_round=False)
+            derived_calls += (
+                _mem0_expected_adds(config, mem0_families) * _MEM0_CALLS_PER_ADD_RESERVE
+            )
+        # LedgerMind rounds reserve one guard call each at ingest.
+        # Ledgermind always runs the family path: each family's
+        # segments are submitted once and probes reserve nothing (the
+        # hook fork seals nothing into the family space), so there is
+        # no per-family live-Stop reserve. With an explicit max_calls
+        # in the scenario, guard exhaustion surfaces as per-probe
+        # memory_error traces instead of a crash.
         if (
             "ledgermind" in config["arms"]
             and config.get("_ledgermind_config") is not None
         ):
-            if _ledgermind_family_mode(config):
-                family_rows = _ledgermind_families(jobs)
-                derived_calls += sum(
-                    int(row["rounds_planned"]) for row in family_rows
-                ) + len(family_rows)
-            else:
-                derived_calls += sum(
-                    len(split_rounds(job["messages"])) for job in jobs
-                ) + len(jobs)
+            family_rows = _ledgermind_families(jobs)
+            derived_calls += sum(int(row["rounds_planned"]) for row in family_rows)
+        # ReMe captures reserve one guard call per planned segment.
+        if "reme" in config["arms"] and config.get("_reme_config") is not None:
+            reme_family_rows = _reme_families(jobs)
+            derived_calls += sum(int(row["rounds_planned"]) for row in reme_family_rows)
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):
             derived_calls += len(jobs)

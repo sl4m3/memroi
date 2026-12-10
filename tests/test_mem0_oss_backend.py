@@ -10,7 +10,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -36,6 +39,7 @@ def valid_raw() -> dict:
             "model": "muse-ember-1.1",
             "base_url": None,
             "temperature": 0.0,
+            "max_tokens": 16384,
             "api_key_env": "TEST_LLM_KEY",
             "api_key_token_file": None,
         },
@@ -60,7 +64,7 @@ def valid_raw() -> dict:
             "max_rendered_benchmark_tokens_per_add": 3500,
         },
         "limits": {
-            "max_add_calls_per_probe": 240,
+            "max_add_calls_per_family": 240,
             "max_add_calls_per_run": 2000,
             "timeout_s": 300,
             "add_max_retries": 0,
@@ -76,27 +80,49 @@ def resolved(raw: dict | None = None) -> mob.ResolvedMem0Config:
 
 
 class FakeMemory:
-    """Recording stand-in for mem0.Memory (add/search/close only)."""
+    """Recording stand-in for mem0.Memory (add/search/close only).
+
+    ``add_errors``/``search_errors`` scripts may contain ``None`` entries
+    meaning "this call succeeds" (used to fail a precise later stage).
+    ``events`` records the cross-method call order. With
+    ``accumulate=True`` search returns every turn added so far, emulating
+    a store that keeps earlier stages' facts.
+    """
 
     def __init__(self, script: dict | None = None) -> None:
         script = script or {}
         self.add_calls: list[dict] = []
         self.search_calls: list[dict] = []
+        self.events: list[tuple[str, Any]] = []
         self.closed = False
         self._add_errors = list(script.get("add_errors") or ())
         self._search_errors = list(script.get("search_errors") or ())
         self._search_results = list(script.get("search_results") or ())
+        self._accumulate = bool(script.get("accumulate"))
 
     def add(self, messages, **kwargs):
         self.add_calls.append({"messages": messages, "kwargs": dict(kwargs)})
+        self.events.append(("add", messages))
         if self._add_errors:
-            raise self._add_errors.pop(0)
+            error = self._add_errors.pop(0)
+            if error is not None:
+                raise error
         return {"results": []}
 
     def search(self, query, **kwargs):
         self.search_calls.append({"query": query, "kwargs": dict(kwargs)})
+        self.events.append(("search", query))
         if self._search_errors:
-            raise self._search_errors.pop(0)
+            error = self._search_errors.pop(0)
+            if error is not None:
+                raise error
+        if self._accumulate:
+            results = [
+                {"memory": turn["content"]}
+                for call in self.add_calls
+                for turn in call["messages"]
+            ]
+            return {"results": results}
         results = list(self._search_results)
         # Emulate mem0 2.2.1: search(rerank=True) calls memory.reranker.rerank
         # internally and swallows its exceptions (spike 0.5).
@@ -114,13 +140,16 @@ class FakeMemory:
 
 def make_backend(
     tmp_path,
-    probe_id="P1",
+    scenario_id="LF",
     *,
     script=None,
     raw=None,
     run_token="tok12345",
     factory_log=None,
     sleep_fn=None,
+    gate=None,
+    run_counter=None,
+    run_lock=None,
 ):
     fake = FakeMemory(script)
     factory_calls: list[dict] = []
@@ -133,13 +162,16 @@ def make_backend(
 
     backend = mob.Mem0OssBackend(
         resolved(raw),
-        probe_id=probe_id,
+        scenario_id=scenario_id,
         workdir=tmp_path,
         budget_tokens=4096,
         top_k=8,
         memory_factory=factory,
         run_token=run_token,
+        run_counter=run_counter,
+        run_lock=run_lock,
         sleep_fn=sleep_fn or (lambda _s: None),
+        generation_gate=gate,
     )
     return backend, fake, factory_calls
 
@@ -148,6 +180,32 @@ def mini_messages(probe_id: str) -> list[dict]:
     sessions = sab.load_json(MINI / "sessions.json")
     scenario = sab.session_scenario(sessions, "LF")
     return sab.probe_messages(scenario, probe_id)
+
+
+def records_for(messages: list[dict], scenario_id: str = "LF") -> list[dict]:
+    """Planner-shaped segment records (one record per round)."""
+
+    return [
+        {
+            "round_id": f"{scenario_id}-r{ordinal}",
+            "messages": round_messages,
+            "part": "full",
+            "ordinal": ordinal,
+        }
+        for ordinal, round_messages in enumerate(mob.split_rounds(messages), start=1)
+    ]
+
+
+def synthetic_record(round_id: str, user: str, assistant: str) -> dict:
+    return {
+        "round_id": round_id,
+        "messages": [
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": assistant},
+        ],
+        "part": "full",
+        "ordinal": 0,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -500,56 +558,69 @@ def test_segmentation_token_cap_cuts_between_text_turns_preserving_order():
 # ---------------------------------------------------------------------------
 
 
-def test_probe_isolation_scopes_and_stores(tmp_path, monkeypatch):
+def test_family_scope_and_store(tmp_path, monkeypatch):
+    # Inversion of the old per-probe isolation test: one family = one
+    # user_id scope, one store, one Memory instance; stages accumulate
+    # (recall after stage 2 sees stage-1 and stage-2 facts at the fake).
+    # Different families = different user_ids and different stores.
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     log: list[FakeMemory] = []
-    b1, f1, _ = make_backend(tmp_path, "P1", factory_log=log)
-    b2, f2, _ = make_backend(tmp_path, "P2", factory_log=log)
-    msgs = mini_messages("P1")
-    b1.ingest(msgs)
-    b2.ingest(msgs)
+    b1, f1, _ = make_backend(
+        tmp_path, "LF", script={"accumulate": True}, factory_log=log
+    )
+    b2, f2, _ = make_backend(tmp_path, "XX", factory_log=log)
+    stage1 = [synthetic_record("LF-r1", "stage one user fact", "stage one reply")]
+    stage2 = [synthetic_record("LF-r2", "stage two user fact", "stage two reply")]
+    b1.ingest_rounds(stage1)
+    ctx1 = b1.recall("q")
+    assert "stage one user fact" in ctx1.text
+    assert "stage two not yet" not in ctx1.text
+    b1.ingest_rounds(stage2)
+    ctx2 = b1.recall("q")
+    assert "stage one user fact" in ctx2.text
+    assert "stage two user fact" in ctx2.text
+    b2.ingest_rounds([synthetic_record("XX-r1", "other family", "reply")])
     assert f1 is log[0] and f2 is log[1] and f1 is not f2
     kw1 = f1.add_calls[0]["kwargs"]
+    kw1_stage2 = f1.add_calls[1]["kwargs"]
     kw2 = f2.add_calls[0]["kwargs"]
-    assert kw1["user_id"] == "memroi:P1"
-    assert kw2["user_id"] == "memroi:P2"
+    assert kw1["user_id"] == kw1_stage2["user_id"] == "memroi:LF"
+    assert kw2["user_id"] == "memroi:XX"
     assert kw1["agent_id"] == kw2["agent_id"] == "mem0_oss"
-    assert kw1["run_id"] != kw2["run_id"]
-    assert (tmp_path / "P1-tok12345").is_dir()
-    assert (tmp_path / "P2-tok12345").is_dir()
+    assert kw1["run_id"] == kw1_stage2["run_id"] != kw2["run_id"]
+    assert f1.search_calls[0]["kwargs"]["filters"]["user_id"] == "memroi:LF"
+    assert (tmp_path / "LF-tok12345").is_dir()
+    assert (tmp_path / "XX-tok12345").is_dir()
     b1.close()
-    # Global retention (KEEP_STORE_DEFAULT): the default close keeps
-    # the probe store — traces are benchmark evidence, never deleted
-    # on success. (Previously this asserted the old on_error default
-    # removed P1's store; the policy knob was removed by user decision
-    # in favour of the single global constant.)
-    assert (tmp_path / "P1-tok12345").exists()
-    assert (tmp_path / "P2-tok12345").exists()
+    # Global retention (KEEP_STORE_DEFAULT): the default close keeps the
+    # family store — traces are benchmark evidence, never deleted on
+    # success.
+    assert (tmp_path / "LF-tok12345").exists()
+    assert (tmp_path / "XX-tok12345").exists()
     b2.close()
-    assert (tmp_path / "P2-tok12345").exists()
+    assert (tmp_path / "XX-tok12345").exists()
 
 
 def test_close_retains_store_on_error(tmp_path, monkeypatch):
-    # Renamed from test_close_keeps_store_on_error: retention is no
-    # longer an on_error policy — the global KEEP_STORE_DEFAULT
-    # ("always") retains the store on the error path too.
+    # Retention is no longer an on_error policy — the global
+    # KEEP_STORE_DEFAULT ("always") retains the store on error too.
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     backend, fake, _ = make_backend(
-        tmp_path, "P1", script={"add_errors": [RuntimeError("boom")]}
+        tmp_path, "LF", script={"add_errors": [RuntimeError("boom")]}
     )
     with pytest.raises(mob.MemoryBackendError):
-        backend.ingest(mini_messages("P1"))
+        backend.ingest_rounds(records_for(mini_messages("P1")))
     backend.close()
-    assert (tmp_path / "P1-tok12345").is_dir()
+    assert (tmp_path / "LF-tok12345").is_dir()
 
 
-def test_default_close_retains_probe_traces(tmp_path, monkeypatch):
+def test_default_close_retains_family_traces(tmp_path, monkeypatch):
     # Analogue of the ledgermind retention test: default (global)
-    # retention — a successful close keeps the probe store untouched.
+    # retention — a successful close keeps the family store untouched.
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
-    backend, fake, _ = make_backend(tmp_path, "P1")
-    backend.ingest(mini_messages("P1"))
-    store = tmp_path / "P1-tok12345"
+    backend, fake, _ = make_backend(tmp_path, "LF")
+    backend.ingest_rounds(records_for(mini_messages("P1")))
+    store = tmp_path / "LF-tok12345"
     assert store.is_dir()
     assert run_retention.KEEP_STORE_DEFAULT == "always"
     assert not hasattr(backend, "keep_store")  # no per-instance knob
@@ -575,14 +646,21 @@ def test_default_close_retains_probe_traces(tmp_path, monkeypatch):
 
 def test_reset_cleans_only_own_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
-    b1, _, _ = make_backend(tmp_path, "P1")
-    b2, _, _ = make_backend(tmp_path, "P2")
+    b1, _, _ = make_backend(tmp_path, "LF")
+    b2, _, _ = make_backend(tmp_path, "XX")
     b1.reset()
     b2.reset()
-    marker = tmp_path / "P2-tok12345" / "keep.txt"
+    marker = tmp_path / "XX-tok12345" / "keep.txt"
     marker.write_text("x", encoding="utf-8")
     b1.reset()
     assert marker.exists()
+    # prepare()/reset() run once per family: a later stage must not
+    # re-seed the store (marker written after stage 1 survives stage 2).
+    b1.ingest_rounds([synthetic_record("LF-r1", "u1", "a1")])
+    own_marker = tmp_path / "LF-tok12345" / "stage1.txt"
+    own_marker.write_text("x", encoding="utf-8")
+    b1.ingest_rounds([synthetic_record("LF-r2", "u2", "a2")])
+    assert own_marker.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -602,11 +680,12 @@ def test_recall_packs_whole_records_and_forwards_query(tmp_path, monkeypatch):
             {"memory": "gamma fact"},
         ]
     }
-    backend, fake, _ = make_backend(tmp_path, "P1", script=script)
-    backend.ingest(mini_messages("P1"))
+    backend, fake, _ = make_backend(tmp_path, "LF", script=script)
+    backend.ingest_rounds(records_for(mini_messages("P1")))
     ctx = backend.recall("the exact retrieval query")
     assert fake.search_calls[0]["query"] == "the exact retrieval query"
-    assert fake.search_calls[0]["kwargs"]["filters"]["user_id"] == "memroi:P1"
+    assert fake.search_calls[0]["kwargs"]["filters"]["user_id"] == "memroi:LF"
+    assert ctx.diagnostics["scenario_id"] == "LF"
     assert "alpha fact" in ctx.text
     assert "beta fact" in ctx.text
     assert big not in ctx.text  # whole-record packing: oversized record omitted
@@ -624,14 +703,42 @@ def test_recall_packs_whole_records_and_forwards_query(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_probe_add_cap_stops_before_call(tmp_path, monkeypatch):
+def test_family_add_cap_is_cumulative(tmp_path, monkeypatch):
+    # Inversion of the per-probe cap test: the cap counts successful
+    # adds across ALL stages of the family instance.
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     raw = valid_raw()
-    raw["limits"]["max_add_calls_per_probe"] = 2
-    backend, fake, _ = make_backend(tmp_path, "P1", raw=raw)
-    with pytest.raises(mob.MemoryBackendError):
-        backend.ingest(mini_messages("P2"))  # 6 rounds -> 6 segments > cap 2
-    assert len(fake.add_calls) == 2
+    raw["limits"]["max_add_calls_per_family"] = 2
+    backend, fake, _ = make_backend(tmp_path, "LF", raw=raw)
+    delta1 = backend.ingest_rounds(
+        [synthetic_record("LF-r1", "u1", "a1"), synthetic_record("LF-r2", "u2", "a2")]
+    )
+    assert delta1["add_calls"] == 2
+    assert delta1["cap_exceeded"] is False
+    with pytest.raises(mob.MemoryBackendError, match="per family"):
+        backend.ingest_rounds([synthetic_record("LF-r3", "u3", "a3")])
+    assert len(fake.add_calls) == 2  # cap stopped the call before add()
+    assert backend.stats()["cap_exceeded"] is True
+
+
+def test_run_add_cap_shared_across_families(tmp_path, monkeypatch):
+    # The per-run cap (template) is shared by family backends of one arm
+    # through the run counter/lock the runner passes in.
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    raw = valid_raw()
+    raw["limits"]["max_add_calls_per_run"] = 1
+    counter = {"add_calls": 0}
+    lock = threading.Lock()
+    b1, _f1, _ = make_backend(
+        tmp_path, "LF", raw=raw, run_counter=counter, run_lock=lock
+    )
+    b1.ingest_rounds([synthetic_record("LF-r1", "u1", "a1")])
+    b2, f2, _ = make_backend(
+        tmp_path, "XX", raw=raw, run_counter=counter, run_lock=lock
+    )
+    with pytest.raises(mob.MemoryBackendError, match="per run"):
+        b2.ingest_rounds([synthetic_record("XX-r1", "u1", "a1")])
+    assert f2.add_calls == []
 
 
 class _HttpError(Exception):
@@ -646,8 +753,8 @@ def test_search_retries_transient_then_succeeds(tmp_path, monkeypatch):
         "search_errors": [_HttpError(503), _HttpError(503)],
         "search_results": [{"memory": "recovered fact"}],
     }
-    backend, fake, _ = make_backend(tmp_path, "P1", script=script)
-    backend.ingest(mini_messages("P1"))
+    backend, fake, _ = make_backend(tmp_path, "LF", script=script)
+    backend.ingest_rounds(records_for(mini_messages("P1")))
     ctx = backend.recall("q")
     assert "recovered fact" in ctx.text
     assert backend.stats()["retried_search_calls"] == 2
@@ -657,8 +764,8 @@ def test_search_retries_transient_then_succeeds(tmp_path, monkeypatch):
 def test_search_non_transient_fails_immediately(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     script = {"search_errors": [_HttpError(400)]}
-    backend, fake, _ = make_backend(tmp_path, "P1", script=script)
-    backend.ingest(mini_messages("P1"))
+    backend, fake, _ = make_backend(tmp_path, "LF", script=script)
+    backend.ingest_rounds(records_for(mini_messages("P1")))
     with pytest.raises(mob.MemoryBackendError):
         backend.recall("q")
     assert len(fake.search_calls) == 1
@@ -668,10 +775,10 @@ def test_search_non_transient_fails_immediately(tmp_path, monkeypatch):
 def test_add_not_retried_by_default(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     backend, fake, _ = make_backend(
-        tmp_path, "P1", script={"add_errors": [_HttpError(503)]}
+        tmp_path, "LF", script={"add_errors": [_HttpError(503)]}
     )
     with pytest.raises(mob.MemoryBackendError):
-        backend.ingest(mini_messages("P1"))
+        backend.ingest_rounds(records_for(mini_messages("P1")))
     assert len(fake.add_calls) == 1
 
 
@@ -698,7 +805,7 @@ def test_reranker_error_becomes_memory_error(tmp_path, monkeypatch):
 
     backend = mob.Mem0OssBackend(
         resolved(raw),
-        probe_id="P1",
+        scenario_id="LF",
         workdir=tmp_path,
         budget_tokens=4096,
         top_k=8,
@@ -706,7 +813,7 @@ def test_reranker_error_becomes_memory_error(tmp_path, monkeypatch):
         run_token="tok12345",
         sleep_fn=lambda _s: None,
     )
-    backend.ingest(mini_messages("P1"))
+    backend.ingest_rounds(records_for(mini_messages("P1")))
     with pytest.raises(mob.MemoryBackendError):
         backend.recall("q")
 
@@ -782,6 +889,45 @@ def test_config_temperature_above_02_rejected():
         mob.validate_mem0_config(raw, run_base_url="https://api.meta.ai/v1")
 
 
+def test_config_max_tokens_forwarded_to_mem0_config(tmp_path, monkeypatch):
+    # llm.max_tokens must reach the dict handed to Memory.from_config
+    # (mem0ai OpenAIConfig.max_tokens -> chat completions ceiling).
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    cfg = resolved()
+    assert cfg.llm_max_tokens == 16384
+    backend, _fake, factory_calls = make_backend(tmp_path, "LF")
+    backend.prepare()
+    assert factory_calls[0]["llm"]["config"]["max_tokens"] == 16384
+    assert factory_calls[0]["llm"]["config"]["temperature"] == 0.0
+    backend.close()
+
+
+def test_config_without_max_tokens_omits_key(tmp_path, monkeypatch):
+    # Backward compatibility: no max_tokens in the template -> the key
+    # is absent from the mem0 config (library default applies).
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    raw = valid_raw()
+    del raw["llm"]["max_tokens"]
+    cfg = resolved(raw)
+    assert cfg.llm_max_tokens is None
+    backend, _fake, factory_calls = make_backend(tmp_path, "LF", raw=raw)
+    backend.prepare()
+    assert "max_tokens" not in factory_calls[0]["llm"]["config"]
+    backend.close()
+    # Explicit null behaves the same as absent.
+    raw_null = valid_raw()
+    raw_null["llm"]["max_tokens"] = None
+    assert resolved(raw_null).llm_max_tokens is None
+
+
+@pytest.mark.parametrize("bad", [0, -1, "16384", True, 1.5, 1_000_001])
+def test_config_max_tokens_invalid_rejected(bad):
+    raw = valid_raw()
+    raw["llm"]["max_tokens"] = bad
+    with pytest.raises(sab.SessionActionError, match="llm.max_tokens"):
+        mob.validate_mem0_config(raw, run_base_url="https://api.meta.ai/v1")
+
+
 def test_config_placeholder_rejected():
     raw = valid_raw()
     raw["embedder"]["base_url"] = "<LOCAL_EMBEDDER_BASE_URL>"
@@ -811,6 +957,7 @@ def test_battle_template_config_validates():
     assert cfg.reranker_mode == "vllm_http"
     assert cfg.max_rendered_benchmark_tokens_per_add == 3500
     assert cfg.llm_temperature == 0.0
+    assert cfg.llm_max_tokens == 16384
 
 
 # ---------------------------------------------------------------------------
@@ -829,7 +976,7 @@ def test_digest_never_contains_secret_value(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-other-value")
     assert sab.digest_json(resolved().redacted_dict()) == digest1
     # The live mem0-config dict does carry the key in memory only.
-    backend, _, factory_calls = make_backend(tmp_path, "P1")
+    backend, _, factory_calls = make_backend(tmp_path, "LF")
     backend.prepare()
     assert factory_calls[0]["llm"]["config"]["api_key"] == "sk-other-value"
     assert secret not in json.dumps(factory_calls[0]["embedder"])
@@ -867,6 +1014,169 @@ def test_production_factory_missing_package_hint(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Continuous family ingest: dialogue-only delta path, duplicates, empty
+# records, barrier, stage-delta accounting
+# ---------------------------------------------------------------------------
+
+
+def test_ingest_rounds_dialogue_only_on_delta_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    backend, fake, _ = make_backend(tmp_path, "LF")
+    record = {
+        "round_id": "LF-r1",
+        "messages": [
+            {"role": "system", "content": "internal system text"},
+            {"role": "user", "content": "real user ask"},
+            {
+                "role": "assistant",
+                "content": "assistant text reply",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "record_x", "arguments": '{"k": 1}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "tool payload secret"},
+        ],
+        "part": "full",
+        "ordinal": 1,
+        "prompt": "must be ignored by mem0",
+    }
+    delta = backend.ingest_rounds([record])
+    assert delta["add_calls"] == 1
+    added = fake.add_calls[0]["messages"]
+    assert added == [
+        {"role": "user", "content": "real user ask"},
+        {"role": "assistant", "content": "assistant text reply"},
+    ]
+    joined = "\n".join(turn["content"] for turn in added)
+    assert "must be ignored" not in joined
+    assert "tool payload secret" not in joined
+    assert "internal system text" not in joined
+
+
+def test_ingest_rounds_empty_render_record_counts_submitted(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    backend, fake, _ = make_backend(tmp_path, "LF")
+    record = {
+        "round_id": "LF-r1",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "record_x", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "tool output"},
+        ],
+        "part": "full",
+        "ordinal": 1,
+    }
+    delta = backend.ingest_rounds([record])
+    assert delta["add_calls"] == 0
+    assert delta["empty_segments"] == 1
+    assert delta["planner_segments_submitted"] == 1
+    assert delta["segments_submitted"] == 1
+    assert fake.add_calls == []
+    # The empty record is marked submitted: re-submission is a duplicate.
+    with pytest.raises(sab.SessionActionError, match="duplicate"):
+        backend.ingest_rounds([record])
+    assert fake.add_calls == []
+
+
+def test_ingest_rounds_duplicate_round_id_rejected_before_add(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    backend, fake, _ = make_backend(tmp_path, "LF")
+    record = synthetic_record("LF-r1", "u1", "a1")
+    backend.ingest_rounds([record])
+    assert len(fake.add_calls) == 1
+    with pytest.raises(sab.SessionActionError, match="duplicate"):
+        backend.ingest_rounds([record])
+    assert len(fake.add_calls) == 1  # no add happened for the duplicate
+    # Duplicate within one stage is rejected before the first add too.
+    backend2, fake2, _ = make_backend(tmp_path, "XX", run_token="tok-dup2")
+    with pytest.raises(sab.SessionActionError, match="duplicate"):
+        backend2.ingest_rounds([record, record])
+    assert fake2.add_calls == []
+    # Missing round_id is rejected as well.
+    with pytest.raises(sab.SessionActionError, match="round_id"):
+        backend2.ingest_rounds([{"messages": [], "part": "full", "ordinal": 9}])
+    assert fake2.add_calls == []
+
+
+def test_ingest_rounds_stage_deltas_sum_to_cumulative(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    backend, fake, _ = make_backend(tmp_path, "LF")
+    d1 = backend.ingest_rounds(
+        [synthetic_record("LF-r1", "u1", "a1"), synthetic_record("LF-r2", "u2", "a2")]
+    )
+    backend.recall("q1")
+    d2 = backend.ingest_rounds([synthetic_record("LF-r3", "u3", "a3")])
+    backend.recall("q2")
+    total = backend.stats()
+    for key in (
+        "add_calls",
+        "planner_segments_submitted",
+        "segments",
+        "rounds",
+        "messages",
+        "rendered_benchmark_tokens",
+        "empty_segments",
+    ):
+        assert d1[key] + d2[key] == total[key], key
+    assert d1["segments_submitted"] == 2 and d2["segments_submitted"] == 1
+    assert d1["cap_exceeded"] is False and d2["cap_exceeded"] is False
+    # Probe read-only ordering at the fake: add(s) -> search -> add -> search,
+    # search always family-scoped, and recall itself never adds.
+    kinds = [kind for kind, _payload in fake.events]
+    assert kinds == ["add", "add", "search", "add", "search"]
+    for call in fake.search_calls:
+        assert call["kwargs"]["filters"]["user_id"] == "memroi:LF"
+    assert len(fake.add_calls) == 3
+
+
+def test_ingest_rounds_barrier_is_completion_of_adds(tmp_path, monkeypatch):
+    # Gated path with slow adds: ingest_rounds must not return (and recall
+    # must not be callable before it) until every segment add completed.
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    gate = SimpleNamespace(concurrency=2)
+    backend, fake, _ = make_backend(tmp_path, "LF", gate=gate)
+    import time as _time
+
+    real_add = fake.add
+
+    def slow_add(messages, **kwargs):
+        _time.sleep(0.3)
+        return real_add(messages, **kwargs)
+
+    fake.add = slow_add  # type: ignore[method-assign]
+    records = [synthetic_record(f"LF-r{i}", f"u{i}", f"a{i}") for i in (1, 2, 3)]
+    done: list[str] = []
+
+    def run_ingest():
+        backend.ingest_rounds(records)
+        done.append("ingest_returned")
+
+    thread = threading.Thread(target=run_ingest)
+    thread.start()
+    _time.sleep(0.1)
+    assert done == []  # barrier: still inside ingest while adds are slow
+    assert fake.search_calls == []
+    thread.join(timeout=10)
+    assert done == ["ingest_returned"]
+    assert len(fake.add_calls) == 3
+    backend.recall("after barrier")
+    assert [kind for kind, _p in fake.events][-1] == "search"
+
+
+# ---------------------------------------------------------------------------
 # §7.1.5 runner-level memory_error isolation
 # ---------------------------------------------------------------------------
 
@@ -893,6 +1203,11 @@ def _mem0_runner_config(tmp_path: Path, factory) -> dict:
     config["ledgermind_hook_sha256"] = ""
     config["ledgermind_core_sha256"] = ""
     config["ledgermind"] = {}
+    config.pop("_reme_config", None)
+    config["reme_file"] = None
+    config["reme_file_sha256"] = ""
+    config["reme_config_digest"] = ""
+    config["reme"] = {}
     config["mem0_file"] = None
     config["mem0_file_sha256"] = ""
     config["mem0_config_digest"] = ""
@@ -929,49 +1244,246 @@ def _read_runner_bundle(out_dir: Path, name: str, arm: str) -> dict:
     }
 
 
-def test_runner_memory_error_isolated_per_probe(tmp_path, monkeypatch):
-    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+def _expected_stage_batches(jobs: list[dict]) -> list[list[dict[str, str]]]:
+    """Rendered add batches of the continuous plan, in submission order."""
 
-    def factory(_cfg):
-        return FakeMemory({"add_errors": [RuntimeError("HTTP 503")]})
-
-    config = _mem0_runner_config(tmp_path, factory)
-    runner.run(config)
-    bundle = _read_runner_bundle(tmp_path, config["name"], "mem0_oss")
-    assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
-    assert len(bundle["probes"]) == 3
-    for row in bundle["probes"]:
-        assert row["status"] == "memory_error"
-        assert row["evaluation"]["success"] is False
-    assert bundle["calls"] == []
-    extraction = bundle["metrics"]["memory_extraction"]
-    assert extraction["add_calls"] == 0
-    assert extraction["status"] == "calls_counted_tokens_unmetered"
-    assert bundle["metrics"]["costs"]["memory_cost_status"] == (
-        "unmetered_calls_capped"
-    )
+    families = runner._scenario_families(jobs, part2_full_round=False)
+    batches: list[list[dict[str, str]]] = []
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                segments, _r, _c = mob.segment_messages(
+                    record["messages"],
+                    rounds_per_add=1,
+                    max_messages_per_add=None,
+                    max_rendered_tokens_per_add=3500,
+                )
+                batches.extend(segments)
+    return batches
 
 
-def test_runner_memory_error_only_on_failing_probe(tmp_path, monkeypatch):
+def _stage_add_count(jobs: list[dict], scenario_id: str, entry_index: int) -> int:
+    families = runner._scenario_families(jobs, part2_full_round=False)
+    family = next(f for f in families if f["scenario_id"] == scenario_id)
+    count = 0
+    for record in family["entries"][entry_index]["segments"]:
+        segments, _r, _c = mob.segment_messages(
+            record["messages"],
+            rounds_per_add=1,
+            max_messages_per_add=None,
+            max_rendered_tokens_per_add=3500,
+        )
+        count += len(segments)
+    return count
+
+
+def test_runner_ingest_error_poisons_only_its_family(tmp_path, monkeypatch):
+    # Inversion of the old per-probe isolation tests: an ingest failure
+    # on stage P2 poisons the rest of that family (P3 not executed),
+    # while a second family runs completely unaffected.
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     created: list[FakeMemory] = []
 
     def factory(_cfg):
         fake = FakeMemory()
-        if len(created) == 1:  # second probe (P2) fails at ingest
-            fake._add_errors = [RuntimeError("HTTP 503")]
         created.append(fake)
         return fake
+
+    config = _mem0_runner_config(tmp_path, factory)
+    jobs, hashes, derived = runner.build_jobs(config)
+    lf_stage1_adds = _stage_add_count(jobs, "LF", 0)
+    # Second synthetic family cloned from the LF jobs (same shapes).
+    xx_jobs = [
+        dict(
+            job,
+            scenario_id="XX",
+            probe_id=f"XX-{job['probe_id']}",
+            task={**job["task"], "id": f"XX-{job['probe_id']}"},
+        )
+        for job in jobs
+    ]
+    all_jobs = list(jobs) + xx_jobs
+    lf_fake = created  # populated at prepare time below
+
+    def failing_factory(_cfg):
+        fake = FakeMemory()
+        if not lf_fake:
+            # First prepared backend is LF (family order): fail its first
+            # add of stage 2 (after all stage-1 adds succeeded).
+            fake._add_errors = [None] * lf_stage1_adds + [RuntimeError("HTTP 503")]
+        lf_fake.append(fake)
+        return fake
+
+    config["_mem0_memory_factory"] = failing_factory
+    config["max_calls"] = 10**6
+    guard = runner.BudgetGuard(max_calls=10**6, budget_cap_usd=0.0)
+    runner.run_arm(config, "mem0_oss", all_jobs, hashes, derived, guard)
+    bundle = _read_runner_bundle(tmp_path, config["name"], "mem0_oss")
+    assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
+    by_id = {row["probe_id"]: row for row in bundle["probes"]}
+    assert by_id["P1"]["status"] != "memory_error"
+    assert by_id["P2"]["status"] == "memory_error"
+    assert by_id["P3"]["status"] == "memory_error"  # poisoned, not executed
+    for probe_id in ("XX-P1", "XX-P2", "XX-P3"):
+        assert by_id[probe_id]["status"] != "memory_error"
+    extraction = bundle["metrics"]["memory_extraction"]
+    expected_xx_adds = len(_expected_stage_batches(xx_jobs))
+    assert extraction["add_calls"] == lf_stage1_adds + expected_xx_adds
+    assert extraction["planner_segments_submitted"] == (
+        lf_stage1_adds + expected_xx_adds
+    )
+
+
+def test_runner_search_error_does_not_poison_family(tmp_path, monkeypatch):
+    # Owner decision: a recall/search failure marks only that probe;
+    # the family's next stage still ingests and searches normally.
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+
+    def factory(_cfg):
+        return FakeMemory({"search_errors": [None, RuntimeError("search down"), None]})
 
     config = _mem0_runner_config(tmp_path, factory)
     runner.run(config)
     bundle = _read_runner_bundle(tmp_path, config["name"], "mem0_oss")
     assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
     by_id = {row["probe_id"]: row for row in bundle["probes"]}
-    assert by_id["P2"]["status"] == "memory_error"
     assert by_id["P1"]["status"] != "memory_error"
+    assert by_id["P2"]["status"] == "memory_error"
     assert by_id["P3"]["status"] != "memory_error"
-    assert bundle["metrics"]["memory_extraction"]["add_calls"] >= 3
+    extraction = bundle["metrics"]["memory_extraction"]
+    jobs, _h, _d = runner.build_jobs(config)
+    assert extraction["add_calls"] == len(_expected_stage_batches(jobs))
+    assert extraction["search_calls"] == 3
+
+
+def test_runner_family_deltas_probe_readonly_and_manifest(tmp_path, monkeypatch):
+    # Core continuous-semantics regression: every planned segment is
+    # submitted exactly once in stage order (no prefix re-ingest), the
+    # probe writes nothing (add -> search per stage), stats deltas sum
+    # to the family totals, and the manifest records the family plan.
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    created: list[FakeMemory] = []
+
+    def factory(_cfg):
+        fake = FakeMemory()
+        created.append(fake)
+        return fake
+
+    config = _mem0_runner_config(tmp_path, factory)
+    # Mirror production load_config (mem0_file present): a sha256-format
+    # file digest makes build_manifest include the mem0 block.
+    config["mem0_file_sha256"] = "0" * 64
+    config["mem0_config_digest"] = "sha256:" + "0" * 64
+    runner.run(config)
+    bundle = _read_runner_bundle(tmp_path, config["name"], "mem0_oss")
+    assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
+    assert len(created) == 1  # one Memory per family, not per probe
+    fake = created[0]
+    jobs, _h, _d = runner.build_jobs(config)
+    expected_batches = _expected_stage_batches(jobs)
+    assert [call["messages"] for call in fake.add_calls] == expected_batches
+    # Event order per entry: its adds, then exactly one search.
+    families = runner._scenario_families(jobs, part2_full_round=False)
+    expected_kinds: list[str] = []
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                segments, _r, _c = mob.segment_messages(
+                    record["messages"],
+                    rounds_per_add=1,
+                    max_messages_per_add=None,
+                    max_rendered_tokens_per_add=3500,
+                )
+                expected_kinds.extend(["add"] * len(segments))
+            expected_kinds.append("search")
+    assert [kind for kind, _p in fake.events] == expected_kinds
+    for call in fake.search_calls:
+        assert call["kwargs"]["filters"]["user_id"] == "memroi:LF"
+    # Probe texts never enter the store.
+    added_text = "\n".join(
+        turn["content"] for call in fake.add_calls for turn in call["messages"]
+    )
+    for job in jobs:
+        goal = (
+            job["task"].get("agent_view", {}).get("goal")
+            if isinstance(job["task"], dict)
+            else None
+        )
+        if goal:
+            assert goal not in added_text
+    extraction = bundle["metrics"]["memory_extraction"]
+    assert extraction["add_calls"] == len(expected_batches)
+    assert extraction["planner_segments_submitted"] == sum(
+        int(f["rounds_planned"]) for f in families
+    )
+    assert extraction["search_calls"] == len(jobs)
+    assert extraction["cap_exceeded_probes"] == []
+    continuous = bundle["manifest"]["mem0"]["continuous"]
+    assert continuous["mode"] == "family"
+    assert continuous["scope"] == "memroi:{scenario_id}"
+    assert continuous["probe_read_path"] == "search_only"
+    assert continuous["part2_format"] == "clean_split"
+    assert continuous["expected_add_calls"] == len(expected_batches)
+    assert continuous["calls_per_add_reserve"] == 1
+    assert continuous["families"] == [
+        {
+            "scenario_id": "LF",
+            "rounds_planned": sum(int(f["rounds_planned"]) for f in families),
+            "probes": [
+                {
+                    "probe_id": str(entry["job"]["probe_id"]),
+                    "segments": len(entry["segments"]),
+                }
+                for entry in families[0]["entries"]
+            ],
+        }
+    ]
+
+
+def test_clean_split_part2_is_continuation_only():
+    # Plan §12.7: for mem0 (part2_full_round=False) part2 carries only
+    # the continuation; part1+part2 renders equal the full boundary
+    # round render. The ledgermind wrapper keeps the full round.
+    full_boundary = [
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": "partial"},
+        {"role": "assistant", "content": "continued"},
+    ]
+    round1 = [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "reply one"},
+    ]
+    round3 = [
+        {"role": "user", "content": "three"},
+        {"role": "assistant", "content": "reply three"},
+    ]
+
+    def job(probe_id, messages):
+        return {
+            "probe_id": probe_id,
+            "scenario_id": "S2",
+            "messages": messages,
+        }
+
+    jobs = [
+        job("S2-P1", round1 + full_boundary[:2]),
+        job("S2-P2", round1 + full_boundary + round3),
+    ]
+    families = runner._scenario_families(jobs, part2_full_round=False)
+    entries = families[0]["entries"]
+    part1 = entries[0]["segments"][-1]
+    part2 = entries[1]["segments"][0]
+    assert (part1["round_id"], part1["part"]) == ("S2-r2-part1", "1")
+    assert (part2["round_id"], part2["part"]) == ("S2-r2-part2", "2")
+    assert part2["messages"] == [{"role": "assistant", "content": "continued"}]
+    assert part1["messages"] + part2["messages"] == full_boundary
+    assert mob.render_round(part1["messages"]) + mob.render_round(
+        part2["messages"]
+    ) == mob.render_round(full_boundary)
+    # Ledgermind wrapper unchanged: full boundary round as part2.
+    led_families = runner._ledgermind_families(jobs)
+    led_part2 = led_families[0]["entries"][1]["segments"][0]
+    assert led_part2["messages"] == full_boundary
 
 
 # ---------------------------------------------------------------------------
@@ -1032,9 +1544,11 @@ def test_offline_mem0_without_factory_rejected(tmp_path):
 
 
 def test_load_config_baselines_has_no_mem0_config():
-    # The shipped mini.json now carries mem0_file; all-baselines.json is
+    # The shipped mini.json now carries mem0_file; all-v3-baselines.json is
     # the canonical shipped config without one.
-    config = runner.load_config(ROOT / "configs" / "scenarios" / "all-baselines.json")
+    config = runner.load_config(
+        ROOT / "configs" / "scenarios" / "all-v3-baselines.json"
+    )
     assert "_mem0_config" not in config
     assert config["mem0_file"] is None
     assert config["mem0_file_sha256"] == ""
@@ -1057,9 +1571,12 @@ def test_defaults_keep_legacy_arms():
     or not os.environ.get("MEMROI_MEM0_CONFIG"),
     reason="live mem0 checks require MEMROI_MEM0_LIVE=1 and MEMROI_MEM0_CONFIG",
 )
-def test_live_mini_mem0_recall_nonempty(tmp_path):
+def test_live_mini_mem0_two_stage_recall_nonempty(tmp_path):
     # Go through the runner config path so ensure_api_key resolves the LLM
     # credential exactly as in live runs (env or provider token file).
+    # Two continuous stages on ONE family backend: stage 1 facts are
+    # recallable after stage 1 and remain recallable (with stage 2)
+    # after the stage-2 delta, without any re-ingest.
     raw = sab.load_json(Path(os.environ["MEMROI_MEM0_CONFIG"]))
     assert raw.get("schema_version") == 1
     live_config = runner.load_config(ROOT / "configs" / "scenarios" / "mini.json")
@@ -1069,13 +1586,22 @@ def test_live_mini_mem0_recall_nonempty(tmp_path):
     entry = next(iter(sab.iter_corpus_probes(corpus)))
     task = sab.frozen_task(entry["probe"], group=entry["group"])
     backend = mob.Mem0OssBackend(
-        cfg, probe_id="P1", workdir=tmp_path, budget_tokens=4096, top_k=8
+        cfg, scenario_id="LF", workdir=tmp_path, budget_tokens=4096, top_k=8
     )
     try:
-        backend.ingest(mini_messages("P1"))
-        ctx = backend.recall(sab.retrieval_query(task))
-        assert ctx.item_count > 0
-        assert ctx.tokens <= 4096
-        assert backend.stats()["add_calls"] >= 1
+        all_records = records_for(mini_messages("P1"), "LF")
+        stage1, stage2 = all_records[:1], all_records[1:]
+        backend.ingest_rounds(stage1)
+        ctx1 = backend.recall(sab.retrieval_query(task))
+        assert ctx1.item_count > 0
+        assert ctx1.tokens <= 4096
+        backend.ingest_rounds(stage2)
+        ctx2 = backend.recall(sab.retrieval_query(task))
+        assert ctx2.item_count > 0
+        assert ctx2.tokens <= 4096
+        stats = backend.stats()
+        assert stats["scenario_id"] == "LF"
+        assert stats["planner_segments_submitted"] == len(all_records)
+        assert stats["add_calls"] >= 1
     finally:
         backend.close()

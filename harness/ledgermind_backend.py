@@ -877,39 +877,6 @@ class _Counters:
     cap_exceeded: bool = False
 
 
-class _LiveCapturer:
-    """Duck-typed live-phase emitter consumed by ``run_action_probe``."""
-
-    def __init__(self, backend: "LedgerMindBackend") -> None:
-        self._backend = backend
-
-    def on_pre_tool(self, step, action, parameters, tool_call_id, summary="") -> None:
-        self._backend._live_pre_tool(step, action, parameters, tool_call_id, summary)
-
-    def on_post_tool(
-        self,
-        step,
-        action,
-        parameters,
-        tool_call_id,
-        observation,
-        accepted=True,
-        diagnostic_code=None,
-    ) -> None:
-        self._backend._live_post_tool(
-            step,
-            action,
-            parameters,
-            tool_call_id,
-            observation,
-            accepted,
-            diagnostic_code,
-        )
-
-    def on_stop(self, last_assistant_message="") -> None:
-        self._backend._live_stop(last_assistant_message)
-
-
 class LedgerMindBackend:
     """Per-probe LedgerMind backend over the Codex hook subprocess.
 
@@ -946,6 +913,14 @@ class LedgerMindBackend:
     ) -> None:
         if budget_tokens <= 0 or top_k <= 0:
             raise SessionActionError("ledgermind backend budgets must be positive")
+        if memory_space_id is None or not str(memory_space_id).strip():
+            # No silent per-probe legacy default (``memroi-{probe_id}``):
+            # the runner always passes the shared family space explicitly;
+            # a facade without it would silently re-seed per probe.
+            raise SessionActionError(
+                "ledgermind backend requires an explicit memory_space_id "
+                "(the shared family space); got none"
+            )
         if (
             isinstance(prior_rounds_submitted, bool)
             or not isinstance(prior_rounds_submitted, int)
@@ -995,9 +970,9 @@ class LedgerMindBackend:
 
     @property
     def memory_space_id(self) -> str:
-        if self._memory_space_override is not None:
-            return self._memory_space_override
-        return f"memroi-{self.probe_id}"
+        # Guaranteed non-None by __init__ (loud error instead of the
+        # old per-probe ``memroi-{probe_id}`` legacy default).
+        return str(self._memory_space_override)
 
     @property
     def prior_rounds_submitted(self) -> int:
@@ -1007,11 +982,30 @@ class LedgerMindBackend:
     def _probe_dir(self) -> Path:
         return self.workdir / f"{self.probe_id}-{self.run_token}"
 
-    def _session_id(self, kind: str) -> str:
-        return f"{self.probe_id}-{self.run_token}-{kind}"
+    def _seed_session_id(self) -> str:
+        """Stable seed session of the family space across its facades.
 
-    def _live_turn_id(self) -> str:
-        return f"{self.probe_id}-live"
+        Derived from the shared family ``memory_space_id`` (not the
+        per-probe id), so every facade of one family in one run seeds
+        the same session and stable round ids dedupe server-side.
+        """
+
+        return f"{self.memory_space_id}-{self.run_token}-seed"
+
+    def _fork_session_id(self) -> str:
+        """Temporary probe-fork session (never the family seed session)."""
+
+        return f"{self.probe_id}-{self.run_token}-fork"
+
+    def _fork_turn_id(self) -> str:
+        return f"{self.probe_id}-fork"
+
+    def _session_id(self, kind: str) -> str:
+        if kind == "seed":
+            return self._seed_session_id()
+        if kind in ("fork", "live"):
+            return self._fork_session_id()
+        return f"{self.probe_id}-{self.run_token}-{kind}"
 
     # -- prepare ------------------------------------------------------------
 
@@ -1080,10 +1074,26 @@ class LedgerMindBackend:
         _telemetry_cursor_for(
             Path(self.server.home) / "provider-telemetry.jsonl"
         ).initialize(Path(self.server.home) / "provider-telemetry.jsonl")
+        self._seed_session_start_once()
+
+    def _seed_session_start_once(self) -> None:
+        """Send the seed ``SessionStart(startup)`` once per family space.
+
+        Repeated facades of one family share the stable seed session;
+        re-sending ``SessionStart`` for it could reset the visibility
+        epoch of already-submitted segments, so the shared run counter
+        (keyed by space + run token) records that it already happened.
+        """
+
+        key = f"seed_started:{self.memory_space_id}:{self.run_token}"
+        with self._run_lock:
+            if self._run_counter.get(key):
+                return
+            self._run_counter[key] = True
         self._call_hook(
             "SessionStart",
             {
-                "session_id": self._session_id("seed"),
+                "session_id": self._seed_session_id(),
                 "source": "startup",
                 "cwd": str(ROOT),
             },
@@ -1165,10 +1175,17 @@ class LedgerMindBackend:
     def _verify_hook_bridge_marker(self, hook_binary: Path) -> None:
         """Abort early when the configured binary's bridge cannot rebuild
         rounds from transcripts (review HIGH-1: the cloud-venv bridge lacks
-        ``_round_from_transcript`` and silently drops intermediate/tool
+        the transcript round builder and silently drops intermediate/tool
         events). Checked through the binary's own interpreter (shebang);
         skipped for test fakes (custom ``hook_runner`` or non-standard
         binary name) so offline seams stay usable.
+
+        Either bridge generation is accepted: the legacy
+        ``_round_from_transcript`` (K-src editable venv) or the native
+        dispatcher ``round_from_native_transcript`` (installed venv,
+        owner-verified transport change). The check's meaning is
+        unchanged: the bridge must be able to rebuild a round from a
+        transcript under one of the two names.
         """
 
         if self._hook_runner is not None:
@@ -1178,7 +1195,8 @@ class LedgerMindBackend:
         interpreter = self._hook_interpreter(hook_binary)
         probe_code = (
             "import ledgermind_integrations.adapters.lifecycle.bridge as b;"
-            "print(hasattr(b, '_round_from_transcript'))"
+            "print(hasattr(b, '_round_from_transcript') "
+            "or hasattr(b, 'round_from_native_transcript'))"
         )
         try:
             completed = subprocess.run(
@@ -1198,9 +1216,10 @@ class LedgerMindBackend:
         if completed.returncode != 0 or completed.stdout.strip() != "True":
             raise SessionActionError(
                 "ledgermind: hook binary bridge does not provide "
-                "_round_from_transcript (transcript-based seeding is "
-                f"unsupported by: {hook_binary}); point hook_binary at the "
-                "K-src editable integrations venv"
+                "_round_from_transcript/round_from_native_transcript "
+                "(transcript-based seeding is unsupported by: "
+                f"{hook_binary}); point hook_binary at the K-src "
+                "editable integrations venv"
             )
 
     # -- hook subprocess ----------------------------------------------------
@@ -1387,31 +1406,64 @@ class LedgerMindBackend:
     def ingest(self, messages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         return self._ingest_rounds(split_rounds(messages))
 
-    def ingest_rounds(
-        self, rounds: Sequence[Sequence[Mapping[str, Any]]]
-    ) -> dict[str, Any]:
-        """Ingest already-split rounds without re-splitting.
+    def ingest_rounds(self, rounds: Sequence[Any]) -> dict[str, Any]:
+        """Ingest planner segments (or bare rounds) without re-splitting.
 
-        Family facades submit round suffixes (deltas) computed from the
-        full probe messages; splitting the bare suffix again as
-        messages would glue a continuation onto the wrong round
-        boundary, so deltas enter here as rounds directly.
+        Family facades submit segment records built by the runner
+        planner: ``{"round_id", "messages", "part", "ordinal"}`` (plus
+        a ``prompt`` hint on a user-less continuation fragment). The
+        stable ``round_id`` is used verbatim as the hook ``turn_id`` so
+        a repeated submission of the same segment dedupes server-side
+        by ``source_round_key``. Bare round lists (legacy direct
+        callers/tests) keep the old ``{probe}-r{index}`` ids.
         """
 
-        return self._ingest_rounds([list(round_messages) for round_messages in rounds])
+        return self._ingest_rounds(list(rounds))
 
-    def _ingest_rounds(self, rounds: list[list[Mapping[str, Any]]]) -> dict[str, Any]:
+    def _normalize_ingest_records(self, items: list[Any]) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for index, item in enumerate(items):
+            if isinstance(item, Mapping):
+                messages = list(item.get("messages") or [])
+                round_id = str(item.get("round_id") or f"{self.probe_id}-r{index}")
+                prompt = item.get("prompt")
+                records.append(
+                    {
+                        "round_id": round_id,
+                        "messages": messages,
+                        "prompt": str(prompt).strip() if prompt else "",
+                    }
+                )
+            else:
+                records.append(
+                    {
+                        "round_id": f"{self.probe_id}-r{index}",
+                        "messages": list(item),
+                        "prompt": "",
+                    }
+                )
+        return records
+
+    def _ingest_rounds(self, items: list[Any]) -> dict[str, Any]:
         self.prepare()
-        self._stats.rounds = len(rounds)
+        records = self._normalize_ingest_records(items)
+        self._stats.rounds = len(records)
         telemetry_path = Path(self.server.home) / "provider-telemetry.jsonl"
-        seed_session = self._session_id("seed")
+        seed_session = self._seed_session_id()
         attempted = 0
-        for index, round_messages in enumerate(rounds):
-            first_user = _first_user_text(round_messages)
+        for record in records:
+            round_messages = record["messages"]
+            turn_id = str(record["round_id"])
+            # A clean-split continuation fragment (part 2) has no
+            # opening user message of its own; the planner carries the
+            # boundary round's user text as the hook prompt hint so
+            # the fragment is submitted instead of skipped. The
+            # transcript itself stays the pure continuation messages.
+            first_user = _first_user_text(round_messages) or record["prompt"]
             if not first_user:
                 self._stats.skipped_no_user += 1
                 continue
-            records, orphans, last_text, has_text = build_round_transcript(
+            transcript_records, orphans, last_text, has_text = build_round_transcript(
                 round_messages
             )
             self._stats.skipped_orphan_tool_results += orphans
@@ -1419,7 +1471,6 @@ class LedgerMindBackend:
                 self._stats.rounds_fabricated_final += 1
             self._claim_round_slot()
             attempted += 1
-            turn_id = f"{self.probe_id}-r{index}"
             self._call_hook(
                 "UserPromptSubmit",
                 {
@@ -1430,12 +1481,12 @@ class LedgerMindBackend:
                 },
             )
             assert self._spool_dir is not None
-            transcript_path = (
-                self._spool_dir / "transcripts" / f"{self.probe_id}-r{index}.jsonl"
-            )
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", turn_id)
+            transcript_path = self._spool_dir / "transcripts" / f"{safe_name}.jsonl"
             transcript_path.write_text(
                 "".join(
-                    json.dumps(record, ensure_ascii=False) + "\n" for record in records
+                    json.dumps(rec, ensure_ascii=False) + "\n"
+                    for rec in transcript_records
                 ),
                 encoding="utf-8",
             )
@@ -1457,10 +1508,10 @@ class LedgerMindBackend:
                 self._stats.rounds_hook_failed += 1
                 continue
             self._stats.rounds_submitted += 1
-        if rounds and self._stats.rounds_submitted == 0:
+        if records and self._stats.rounds_submitted == 0:
             self._fail(
                 f"ledgermind: no rounds submitted for probe {self.probe_id} "
-                f"(rounds={len(rounds)}, hook_failures={self._stats.hook_failures})"
+                f"(rounds={len(records)}, hook_failures={self._stats.hook_failures})"
             )
         if self._stats.rounds_submitted > 0:
             self._drain_until_empty()
@@ -1642,22 +1693,44 @@ class LedgerMindBackend:
         return None
 
     def recall(self, query: str) -> MemoryContext:
+        """Probe read through a temporary hook fork session.
+
+        The probe question goes through ``SessionStart(clear)`` +
+        ``UserPromptSubmit`` in a dedicated fork session (never the
+        family seed session), so the hook injects family memory from
+        the shared space exactly like an ordinary question — but the
+        fork is discarded afterwards: no live capture of the probe's
+        steps and no ``Stop`` seal write anything into the family
+        space for any probe. The probe answer lives only in the run
+        artifacts. Hook failures raise ``MemoryBackendError`` so the
+        runner marks the probe ``memory_error`` and poisons the rest
+        of the family instead of silently injecting nothing.
+        """
+
         self.prepare()
         self._stats.recall_calls += 1
-        live_session = self._session_id("live")
-        self._call_hook(
+        fork_session = self._fork_session_id()
+        _start_result, start_ok = self._call_hook_result(
             "SessionStart",
-            {"session_id": live_session, "source": "clear", "cwd": str(ROOT)},
+            {"session_id": fork_session, "source": "clear", "cwd": str(ROOT)},
         )
-        result = self._call_hook(
+        if not start_ok:
+            self._fail(
+                f"ledgermind: fork SessionStart failed for probe {self.probe_id}"
+            )
+        result, prompt_ok = self._call_hook_result(
             "UserPromptSubmit",
             {
-                "session_id": live_session,
-                "turn_id": self._live_turn_id(),
+                "session_id": fork_session,
+                "turn_id": self._fork_turn_id(),
                 "cwd": str(ROOT),
                 "prompt": query,
             },
         )
+        if not prompt_ok:
+            self._fail(
+                f"ledgermind: fork UserPromptSubmit failed for probe {self.probe_id}"
+            )
         text = _extract_additional_context(result)
         chunks = _chunk_context(text) if text else []
         returned_count = len(chunks)
@@ -1679,6 +1752,7 @@ class LedgerMindBackend:
             "omitted_count": omitted_total,
             "truncated": bool(truncated or truncated_by_top_k),
             "hook_failures": self._stats.hook_failures,
+            "probe_read_path": "hook_fork",
         }
         trace_diagnostics = self._retrieval_trace_diagnostics()
         if trace_diagnostics is not None:
@@ -1691,77 +1765,6 @@ class LedgerMindBackend:
             omitted_count=omitted_total,
             diagnostics=diagnostics,
         )
-
-    # -- live capture ---------------------------------------------------------
-
-    def live_capture(self) -> _LiveCapturer:
-        return _LiveCapturer(self)
-
-    def _live_pre_tool(
-        self, step, action, parameters, tool_call_id, summary=""
-    ) -> None:
-        try:
-            self._call_hook(
-                "PreToolUse",
-                {
-                    "session_id": self._session_id("live"),
-                    "turn_id": self._live_turn_id(),
-                    "cwd": str(ROOT),
-                    "tool_name": str(action),
-                    "tool_input": dict(parameters or {}),
-                    "tool_use_id": str(tool_call_id),
-                },
-            )
-        except Exception:
-            pass
-
-    def _live_post_tool(
-        self,
-        step,
-        action,
-        parameters,
-        tool_call_id,
-        observation,
-        accepted=True,
-        diagnostic_code=None,
-    ) -> None:
-        try:
-            self._call_hook(
-                "PostToolUse",
-                {
-                    "session_id": self._session_id("live"),
-                    "turn_id": self._live_turn_id(),
-                    "cwd": str(ROOT),
-                    "tool_name": str(action),
-                    "tool_input": dict(parameters or {}),
-                    "tool_use_id": str(tool_call_id),
-                    "result": str(observation or ""),
-                },
-            )
-        except Exception:
-            pass
-
-    def _live_stop(self, last_assistant_message="") -> None:
-        try:
-            if self.guard is not None:
-                try:
-                    self.guard.reserve()
-                except Exception:
-                    self._stats.live_skipped_budget += 1
-                    return
-            _result, ok = self._call_hook_result(
-                "Stop",
-                {
-                    "session_id": self._session_id("live"),
-                    "turn_id": self._live_turn_id(),
-                    "cwd": str(ROOT),
-                    "last_assistant_message": str(last_assistant_message or ""),
-                },
-            )
-            if ok:
-                self._stats.live_rounds_submitted += 1
-        except Exception:
-            pass
 
     # -- stats / close --------------------------------------------------------
 

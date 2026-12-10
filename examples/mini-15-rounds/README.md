@@ -25,8 +25,8 @@ calls, so those five results point at explicitly marked placeholder calls
 ## Run
 
 The shipped `configs/scenarios/mini.json` is a **live** smoke config
-for this fixture — all five arms (`no_memory`, `raw_history`,
-`sqlite_fts5`, `mem0_oss`, `ledgermind`), requiring a provider key
+for this fixture — all six arms (`no_memory`, `raw_history`,
+`sqlite_fts5`, `mem0_oss`, `ledgermind`, `reme`), requiring a provider key
 and the live gates. See "Live runs" in the root `README.md`:
 
 ```bash
