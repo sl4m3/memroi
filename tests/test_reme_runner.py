@@ -305,3 +305,59 @@ def test_runner_offline_full_run_with_fake_reme_server_and_backend(tmp_path):
     assert costs["cost_usd"] == pytest.approx(
         costs["agent_and_judge_cost_usd"] + costs["memory_cost_usd"]
     )
+
+
+def test_run_shares_one_limiter_between_agent_and_reme_shards(tmp_path, monkeypatch):
+    """One run-wide bucket object: agent provider + ReMe shard proxy.
+
+    Offline run() must not start egress proxies (no live routing), but
+    the single limiter created in run() is passed to both the chat
+    provider factory (agent path) and every ReMe shard server.
+    """
+
+    config = _trim_offline(runner.load_config(MINI_CONFIG))
+    config["out_dir"] = str(tmp_path)
+    config["arms"] = ["reme"]
+    config["reme_shards"] = 1
+    config["provider_rpm"] = 60
+    config["provider_tpm"] = 1_000_000
+    config["_reme_config"] = _resolved_reme()
+    config["_reme_server_factory"] = lambda resolved, **kw: FakeRemeServer(
+        resolved, **kw
+    )
+    config["_reme_backend_factory"] = lambda resolved, **kw: FakeRemeBackend(
+        resolved, **kw
+    )
+    config["reme_file_sha256"] = "a" * 64
+    config["reme_config_digest"] = "sha256:" + "b" * 64
+    shipped = runner.load_config(ROOT / "configs" / "scenarios" / "all-reme.json")
+    config["reme"] = dict(shipped["reme"])
+    runner.validate_config(config)
+
+    captured: dict[str, list] = {"agent": [], "server": [], "gateway": []}
+    real_create = runner.create_chat_provider
+    real_make_server = runner._make_reme_server
+
+    def capturing_create(*args, **kwargs):
+        captured["agent"].append(kwargs.get("quota_limiter"))
+        return real_create(*args, **kwargs)
+
+    def capturing_make_server(*args, **kwargs):
+        captured["server"].append(kwargs.get("limiter"))
+        captured["gateway"].append(kwargs.get("gateway"))
+        return real_make_server(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "create_chat_provider", capturing_create)
+    monkeypatch.setattr(runner, "_make_reme_server", capturing_make_server)
+
+    runner.run(config)
+
+    assert captured["agent"], "agent provider factory was never called"
+    assert captured["server"], "reme shard server factory was never called"
+    shared = captured["agent"][0]
+    assert shared is not None and shared.enabled is True
+    assert all(item is shared for item in captured["agent"])
+    assert all(item is shared for item in captured["server"])
+    # Offline: no gateway is started or passed to shard servers.
+    assert captured["gateway"] and all(item is None for item in captured["gateway"])
+    assert not (tmp_path / config["name"] / "provider_proxy").exists()

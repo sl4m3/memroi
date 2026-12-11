@@ -49,10 +49,10 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from harness.codex_transcript import render_codex_rollout, session_meta_record
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds
 from harness.run_retention import KEEP_STORE_DEFAULT
 from harness.session_action_baselines import (
@@ -74,12 +74,22 @@ REME_RENDER_DEVIATION = (
     "turn manually (Stop with the last assistant message as-is, "
     "verbatim) and the session continues, and part2 re-seals the "
     "full boundary turn verbatim; intermediate assistant texts are "
-    "rendered phase=commentary and excluded by the product; "
-    "system/tool messages and tool calls are never rendered; "
+    "rendered phase=commentary and excluded by the pinned product "
+    "capture (it takes exactly the user + final_answer pair); tool "
+    "calls/results ARE rendered into the transcript file as native "
+    "Codex rollout twins (event_msg FunctionCall/FunctionCallOutput "
+    "+ response_item function_call/function_call_output, paired by "
+    "call_id; orphan tool results are not rendered), but the pinned "
+    "ReMe hook capture ignores those items product-side, so ReMe "
+    "extraction never sees tool content by product design, not by a "
+    "harness filter; system messages are never rendered; "
     "segments without a user+assistant pair are not captured; "
-    "delivery uses the product default autoMemoryInterval=5 with "
-    "detached async Stop (as the host's async hook) and a stage "
-    "barrier that force-flushes via native SessionStart and waits "
+    "delivery submits rounds one by one through the hook without "
+    "waiting for agent processing (autoMemoryInterval=1, detached "
+    "async Stop as the host's async hook; the host neither "
+    "serializes nor glues rounds into batches — processing inside "
+    "the service runs as the product does it, asynchronously); the "
+    "stage barrier force-flushes via native SessionStart and waits "
     "for queue receipts; extraction runs inside the ReMe service beyond memroi "
     "GenerationGate (counted via metering proxy, "
     "BudgetGuard.reserve per capture + record_cost settle)"
@@ -90,6 +100,16 @@ REME_INGEST_FORMAT = (
     "probe-fork recall-only UserPromptSubmit (autoMemoryEnabled=false, "
     "autoRecall=true, no Stop)"
 )
+
+# Stage-barrier budget: the hook writer drains the detached queue
+# sequentially at ~28-36 s/round (observed in perround1/2/3 evidence:
+# big families stall-misdiagnosed at ~20 rounds when the static 600 s
+# budget expired). The effective deadline scales from the stage size
+# with generous headroom; receipts normally complete far sooner.
+_BARRIER_TURN_ALLOWANCE_S = 90.0
+# Detached-handle reap is sliced so a live writer never eats the whole
+# barrier budget in one wait: receipts are re-polled between slices.
+_BARRIER_REAP_SLICE_S = 2.0
 
 _PLACEHOLDER_RE = re.compile(r"<[^>]+>")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -528,7 +548,7 @@ def validate_reme_config(
 
 
 # ---------------------------------------------------------------------------
-# Codex transcript rendering (dialogue-only)
+# Codex transcript rendering (shared native rollout renderer)
 # ---------------------------------------------------------------------------
 
 
@@ -546,14 +566,6 @@ def _as_text(value: Any) -> str:
                 parts.append(item)
         return "\n".join(part for part in parts if part)
     return ""
-
-
-def _iso_ts(epoch_seconds: float) -> str:
-    return (
-        datetime.fromtimestamp(float(epoch_seconds), tz=timezone.utc)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
 
 
 def segment_is_in_progress_fragment(record: Mapping[str, Any]) -> bool:
@@ -585,105 +597,48 @@ def build_codex_transcript(
     session_id: str,
     base_ts: float,
 ) -> tuple[list[dict[str, Any]], str, str, bool, dict[str, int]]:
-    """Render one segment as Codex ``event_msg/item_completed`` records.
+    """Render one segment via the ONE shared Codex rollout renderer.
 
-    Returns ``(records, user_text, final_text, complete, dropped)``.
+    ``harness/codex_transcript.render_codex_rollout`` is the single
+    format implementation for both arms (session_meta + event_msg
+    twins read by the ReMe hook + response_item twins read by the
+    LedgerMind Codex parser). This wrapper only adapts its result to
+    the historical ``(records, user, final, complete, dropped)``
+    shape; segment semantics (final = last assistant text verbatim,
+    intermediates commentary) live in the shared renderer.
 
-    Единое правило финального текста (решение владельца):
-    checkpoint внутри хода = хост вручную прерывает ход и стреляет
-    Stop «как есть» (последнее assistant-сообщение дословно), затем
-    сессия продолжается; в конце полного хода хост объявляет
-    финальным последний assistant-текст сегмента дословно, без
-    фабрикации, независимо от tool_calls в том же сообщении и
-    tool-результатов после него. Единообразно для полных сегментов
-    и для part1-фрагментов: final_text = последний непустой
-    assistant-текст сегмента, промежуточные тексты рендерятся как
-    AgentMessage ``phase="commentary"`` (как в настоящей
-    Codex-сессии) и продукт сам исключает их из source-сообщений.
-    Сегмент без user-текста или без единого assistant-текста
-    остаётся incomplete (запечатывать нечем). System/tool-сообщения
-    и tool_calls в транскрипт не рендерятся никогда (counted in
-    ``dropped``).
+    Counter names are historical, relative to what the pinned ReMe
+    capture takes product-side — not to what this renderer writes:
+    ``dropped_tool_messages`` counts source tool-bearing messages
+    (assistant messages carrying ``tool_calls`` plus ``tool`` role
+    messages, paired or orphan) and
+    ``dropped_intermediate_assistant`` counts assistant texts beyond
+    the final one. Both are rendered into the file (native tool
+    twins / ``phase="commentary"``) and then excluded by the pinned
+    hook, which captures only the user + ``final_answer`` pair. The
+    only tool content the renderer itself withholds is orphan tool
+    results (no preceding call with that ``call_id``); system /
+    unknown messages are likewise not rendered.
     """
 
-    del session_id  # records are session-agnostic; the file carries meta
-    user_text = ""
-    assistant_texts: list[str] = []
+    rendered = render_codex_rollout(
+        messages,
+        turn_id=str(turn_id),
+        session_id=str(session_id),
+        base_ts=float(base_ts),
+    )
     dropped = {
-        "dropped_tool_messages": 0,
-        "dropped_intermediate_assistant": 0,
-        "dropped_system_messages": 0,
+        "dropped_tool_messages": rendered.dropped_tool_messages,
+        "dropped_intermediate_assistant": rendered.dropped_intermediate_assistant,
+        "dropped_system_messages": rendered.dropped_system_messages,
     }
-    for message in messages:
-        if not isinstance(message, Mapping):
-            continue
-        role = str(message.get("role") or "")
-        text = _as_text(message.get("content"))
-        if role == "user":
-            if text.strip() and not user_text:
-                user_text = text
-        elif role == "assistant":
-            if text.strip():
-                assistant_texts.append(text)
-            tool_calls = message.get("tool_calls")
-            if (
-                isinstance(tool_calls, Sequence)
-                and not isinstance(tool_calls, (str, bytes))
-                and len(tool_calls) > 0
-            ):
-                dropped["dropped_tool_messages"] += 1
-        elif role == "tool":
-            dropped["dropped_tool_messages"] += 1
-        elif role == "system":
-            dropped["dropped_system_messages"] += 1
-        else:
-            dropped["dropped_system_messages"] += 1
-    final_text = assistant_texts[-1] if assistant_texts else ""
-    intermediate_count = len(assistant_texts) - (1 if final_text else 0)
-    if intermediate_count > 0:
-        dropped["dropped_intermediate_assistant"] += intermediate_count
-
-    def _record(item: dict[str, Any], tick: float) -> dict[str, Any]:
-        return {
-            "type": "event_msg",
-            "timestamp": _iso_ts(tick),
-            "payload": {
-                "type": "item_completed",
-                "turn_id": str(turn_id),
-                "item": item,
-            },
-        }
-
-    records: list[dict[str, Any]] = []
-    tick = float(base_ts)
-    if user_text:
-        records.append(
-            _record(
-                {
-                    "type": "UserMessage",
-                    "content": [{"type": "text", "text": user_text}],
-                },
-                tick,
-            )
-        )
-        tick += 1.0
-    for index, text in enumerate(assistant_texts):
-        # Only the last assistant text can be final; an equal earlier
-        # text stays commentary.
-        is_final = bool(final_text) and index == len(assistant_texts) - 1
-        records.append(
-            _record(
-                {
-                    "type": "AgentMessage",
-                    "phase": "final_answer" if is_final else "commentary",
-                    "content": [{"type": "Text", "text": text}],
-                },
-                tick,
-            )
-        )
-        tick += 1.0
-    complete = bool(user_text and final_text)
-    return records, user_text, final_text, complete, dropped
+    return (
+        rendered.records,
+        rendered.first_user_text,
+        rendered.final_text,
+        rendered.complete,
+        dropped,
+    )
 
 
 def _extract_reme_context(additional_context: str) -> str:
@@ -973,7 +928,7 @@ class RemeBackend:
             "recallMinScore": 0.0,
             "requestTimeoutMs": 20000,
             "backgroundTimeoutMs": 3600000,
-            "autoMemoryInterval": 5,
+            "autoMemoryInterval": 1,
             "shutdownTimeoutMs": 5000,
             "timezone": "UTC",
             "language": "en",
@@ -1028,15 +983,11 @@ class RemeBackend:
         self._write_plugin_config(self._seed_home, memory_enabled=True)
         transcript = self._transcript_path
         if not transcript.exists():
-            meta = {
-                "type": "session_meta",
-                "timestamp": _iso_ts(self._next_ts()),
-                "payload": {
-                    "id": self._seed_session_id(),
-                    "source": "cli",
-                    "cwd": str(self.family_dir),
-                },
-            }
+            meta = session_meta_record(
+                self._seed_session_id(),
+                timestamp=self._next_ts(),
+                cwd=str(self.family_dir),
+            )
             transcript.write_text(
                 json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8"
             )
@@ -1183,8 +1134,21 @@ class RemeBackend:
         self._pending_async.append(result)
         return True
 
-    def _reap_async(self, deadline: float | None = None) -> int:
-        """Wait tracked detached handles; return still-running count."""
+    def _reap_async(
+        self, deadline: float | None = None, *, slice_s: float = _BARRIER_REAP_SLICE_S
+    ) -> int:
+        """One bounded reap slice over tracked detached handles.
+
+        Polls every handle, drops the completed ones, then waits at
+        most ``slice_s`` (and never past ``deadline``) on the first
+        still-live handle — the others keep running concurrently in
+        their own processes meanwhile. The barrier loop re-polls
+        receipts between slices, so a live writer draining the queue
+        is normal progress, not a reason to burn the whole deadline
+        in a single wait (the pre-fix behavior that let the first
+        live handle consume the entire barrier budget before any
+        SessionStart flush could run).
+        """
 
         remaining: list[Any] = []
         for handle in list(self._pending_async):
@@ -1195,18 +1159,32 @@ class RemeBackend:
                 done_code = 0
             if done_code is not None:
                 continue
-            wait = getattr(handle, "wait", None)
-            if not callable(wait):
-                continue
-            timeout: float | None = None
-            if deadline is not None:
-                timeout = max(0.0, deadline - self._clock())
-            try:
-                wait(timeout=timeout)
-            except Exception:
-                remaining.append(handle)
+            remaining.append(handle)
         self._pending_async = remaining
-        return len(remaining)
+        if not remaining:
+            return 0
+        wait = getattr(remaining[0], "wait", None)
+        if not callable(wait):
+            return len(remaining)
+        now = float(self._clock())
+        budget_end = float(deadline) if deadline is not None else now + float(slice_s)
+        timeout = min(float(slice_s), max(0.0, budget_end - now))
+        try:
+            wait(timeout=timeout)
+        except Exception:
+            pass  # still running (subprocess timeout) — kept for next slice
+        # Re-poll after the wait so completed handles drop out now.
+        still: list[Any] = []
+        for handle in list(self._pending_async):
+            poll = getattr(handle, "poll", None)
+            try:
+                done_code = poll() if callable(poll) else None
+            except Exception:
+                done_code = 0
+            if done_code is None:
+                still.append(handle)
+        self._pending_async = still
+        return len(still)
 
     def _call_hook_result(
         self,
@@ -1284,12 +1262,6 @@ class RemeBackend:
 
     def _hooks_log_path(self, codex_home: Path) -> Path:
         return codex_home / "reme" / "hooks.log"
-
-    def _log_size(self, codex_home: Path) -> int:
-        try:
-            return self._hooks_log_path(codex_home).stat().st_size
-        except OSError:
-            return 0
 
     def _new_log_events(self, codex_home: Path, *, consume: bool = True) -> list[str]:
         key = str(codex_home)
@@ -1494,8 +1466,17 @@ class RemeBackend:
                 codex_home=self._seed_home,
                 timeout=self.config.limits.hook_timeout_s,
             )
+            # prepare() already wrote the single file-level
+            # session_meta; segment renders carry their own first-row
+            # meta for standalone files — don't duplicate it mid-file.
+            skip_meta = (
+                bool(built)
+                and built[0].get("type") == "session_meta"
+                and self._transcript_path.exists()
+                and self._transcript_path.stat().st_size > 0
+            )
             with self._transcript_path.open("a", encoding="utf-8") as handle:
-                for row in built:
+                for row in built[1:] if skip_meta else built:
                     handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             if not complete:
                 self._stats.segments_incomplete += 1
@@ -1656,39 +1637,62 @@ class RemeBackend:
     ) -> None:
         """Receipts + health-stable + proxy-quiet + settle barrier.
 
-        Order: reap detached async deliveries (bounded by the
-        barrier deadline), trigger the native SessionStart flush,
-        then poll receipts per stage turn_id — re-triggering the
-        flush while receipts are incomplete — until every stage turn
-        has a ``.done`` receipt, the queue is empty, health chunks
-        are stable, the proxy is quiet, and that state held for
-        ``settle_s``. Receipts alone are not sufficient (phase-0 G2:
-        ``.done`` is written even when the service job failed
-        internally), so the health/proxy/settle checks and the
-        metered-zero settle remain. No product search is ever issued
-        for polling (canary-search is forbidden by owner decision).
+        Owner flow: the stage batch was submitted detached and the
+        service drains it sequentially; the barrier waits for FULL
+        drain (every stage turn has a ``.done`` receipt, queue empty)
+        before the probe. Detached handles are reaped in short slices
+        interleaved with receipt polls — a live writer is normal
+        progress, never a reason to burn the budget in one wait. The
+        effective deadline scales with the stage size
+        (``max(barrier_timeout_s, turns * allowance)``; the static
+        config value is the floor). The native SessionStart flush is
+        triggered only when receipts are incomplete and either no
+        writer handle is live or the pending count stopped changing
+        (at most once per distinct pending value — under a live
+        writer the flush is a lock no-op in the product, so it must
+        not spam). After receipts complete, the G2 checks remain:
+        health chunks stable, proxy quiet, held for ``settle_s``.
+        Receipts alone are not sufficient (phase-0 G2: ``.done`` is
+        written even when the service job failed internally), so the
+        health/proxy/settle checks and the metered-zero settle
+        remain. No product search is ever issued for polling
+        (canary-search is forbidden by owner decision).
         """
 
         limits = self.config.limits
-        deadline = self._clock() + float(limits.barrier_timeout_s)
+        stage_turns = len(stage_turn_ids) or int(stage_captures or 0)
+        budget_s = max(
+            float(limits.barrier_timeout_s),
+            stage_turns * _BARRIER_TURN_ALLOWANCE_S,
+        )
+        deadline = self._clock() + budget_s
         settle_s = float(limits.settle_s)
         zero_grace_s = max(30.0, settle_s * 3.0)
-        self._reap_async(deadline=deadline)
         last_signature: Any = None
         stable_since = self._clock()
         queue_empty_since: float | None = None
         last_pending = -1
+        last_pending_seen: int | None = None
+        flushed_pending_values: set[int] = set()
         last_chunks: tuple[int | None, int | None] = (None, None)
         last_missing: list[str] = []
         while True:
+            self._reap_async(deadline=deadline)
             now = self._clock()
             missing = [
                 turn_id
                 for turn_id in stage_turn_ids
                 if not self._queue_turn_delivered(turn_id)
             ]
-            last_missing = missing
-            if missing and now < deadline:
+            pending_now = self._queue_pending_count()
+            live_handles = len(self._pending_async)
+            if (
+                missing
+                and now < deadline
+                and pending_now not in flushed_pending_values
+                and (live_handles == 0 or pending_now == last_pending_seen)
+            ):
+                flushed_pending_values.add(pending_now)
                 remaining = max(1.0, deadline - now)
                 self._flush_via_session_start(
                     timeout=min(float(limits.async_timeout_s), remaining)
@@ -1698,8 +1702,9 @@ class RemeBackend:
                     for turn_id in stage_turn_ids
                     if not self._queue_turn_delivered(turn_id)
                 ]
-                last_missing = missing
                 now = self._clock()
+            last_missing = missing
+            last_pending_seen = pending_now
             pending = self._queue_pending_count()
             last_pending = pending
             if pending == 0 and queue_empty_since is None:
@@ -1746,7 +1751,8 @@ class RemeBackend:
                     f"(pending={last_pending}, chunks={last_chunks}, "
                     f"missing_receipts={last_missing[:5]}"
                     f"({len(last_missing)}), "
-                    f"proxy_calls={proxy_calls}, captures={self._stats.captures})"
+                    f"proxy_calls={proxy_calls}, captures={self._stats.captures}, "
+                    f"budget_s={budget_s:.0f})"
                 )
             self._sleep(float(limits.poll_interval_s))
         self._settle_proxy(
@@ -1936,14 +1942,23 @@ class RemeBackend:
         if self._closed:
             return
         self._closed = True
+        # A successfully drained stage leaves the queue empty: the
+        # detached writer is done or finishing its last delivery and
+        # must not be killed. Only a non-empty queue at close (e.g.
+        # barrier deadline failure) keeps the historical kill so
+        # family teardown never leaves zombie hook processes behind.
+        try:
+            pending_at_close = self._queue_pending_count() if self._prepared else 0
+        except Exception:
+            pending_at_close = 0
         for handle in list(self._pending_async):
             try:
                 handle.wait(timeout=5)
                 continue
             except Exception:
                 pass
-            # Still running after the grace wait: terminate so family
-            # teardown never leaves zombie hook processes behind.
+            if pending_at_close == 0:
+                continue
             try:
                 kill = getattr(handle, "kill", None)
                 if callable(kill):

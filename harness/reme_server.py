@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from harness.metering_proxy import MeteringProxy
+from harness.metering_proxy import GatewayProxy, MeteringProxy
 from harness.reme_backend import ResolvedRemeConfig, resolve_secret
 from harness.session_action_baselines import SessionActionError
 
@@ -39,6 +39,19 @@ _DEFAULT_RATES: dict[str, float] = {
     "cached_input": 0.002,
     "output": 0.35,
 }
+
+# Finite upstream timeout for per-shard ReMe metering proxies.
+# Justification (perround1+2 ledgers, 2554 completed LLM calls):
+# p50=2.6s, p95=9.8s, p99=18.1s, max=36.1s, zero calls over 60s.
+# The slowest observed completion streamed ~190 tok/s, so even a
+# legitimate max_tokens=16384 reply extrapolates to ~87s; 180s is
+# ~5x the observed max and ~2x that worst legitimate case, while
+# bounding a hung upstream call (which otherwise writes no ledger
+# row for up to the 900s proxy default and stalls the service job
+# past the stage barrier deadline). Runner/core egress proxies keep
+# the 900s default: their clients apply their own timeouts and no
+# hangs were observed there.
+REME_PROXY_REQUEST_TIMEOUT_S = 180.0
 
 
 def _subprocess_docker_runner(argv: Sequence[str]) -> tuple[int, str, str]:
@@ -78,6 +91,8 @@ class RemeShardServer:
         sleep_fn: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         http_timeout_s: float = 30.0,
+        limiter: Any | None = None,
+        gateway: GatewayProxy | None = None,
     ) -> None:
         self.config = resolved
         self.shard_index = int(shard_index)
@@ -88,6 +103,15 @@ class RemeShardServer:
         self._sleep = sleep_fn
         self._clock = clock
         self._http_timeout_s = float(http_timeout_s)
+        # Shared run-wide provider token bucket (created once by the
+        # runner and passed to every shard); forwarded to this shard's
+        # metering proxy in start(). None = unlimited (prior behavior).
+        self._limiter = limiter
+        # Shared single-door gateway for the whole run: when set, this
+        # shard's proxy is embedded behind it as route reme-s<i> and
+        # binds no own listener; when None (tests/autonomous use) the
+        # shard proxy keeps its historical own listener.
+        self._gateway = gateway
         self.proxy: MeteringProxy | None = None
         self._container_name: str | None = None
         self._published_port: int | None = None
@@ -152,6 +176,7 @@ class RemeShardServer:
         )
         self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         ledger_path = self.workdir / f"proxy-ledger-{self.run_token}.jsonl"
+        embedded = self._gateway is not None
         self.proxy = MeteringProxy(
             upstream_llm_base_url=self.config.llm_base_url,
             upstream_embedding_base_url=self.config.embedding_upstream_base_url,
@@ -159,8 +184,15 @@ class RemeShardServer:
             embedding_api_key=embedding_key,
             rates=self._rates,
             ledger_path=ledger_path,
+            limiter=self._limiter,
+            request_timeout_s=REME_PROXY_REQUEST_TIMEOUT_S,
+            embedded=embedded,
         )
-        self.proxy.start()
+        if embedded:
+            assert self._gateway is not None
+            self._gateway.register_route(f"reme-s{self.shard_index}", self.proxy)
+        else:
+            self.proxy.start()
 
     def start_family(self, scenario_id: str) -> Path:
         """(Re)create the shard container with a fresh family workspace."""

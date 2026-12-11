@@ -575,23 +575,42 @@ def test_build_codex_transcript_dialogue_only():
     assert dropped["dropped_tool_messages"] == 2
     assert dropped["dropped_intermediate_assistant"] == 1
     assert dropped["dropped_system_messages"] == 1
-    assert [r["payload"]["item"]["type"] for r in records] == [
+    # Unified rollout: session_meta + event_msg/response_item twins.
+    # The ReMe hook reads only the event_msg User/AgentMessage items
+    # (commentary excluded by the product); tool events now ride
+    # along in function_call/output twins the hook ignores entirely,
+    # so capture semantics are unchanged while the file is the one
+    # shared Codex format also consumed by the LedgerMind parser.
+    assert records[0]["type"] == "session_meta"
+    event_items = [
+        r["payload"]["item"] for r in records if r["type"] == "event_msg"
+    ]
+    assert [it["type"] for it in event_items] == [
         "UserMessage",
         "AgentMessage",
+        "FunctionCall",
+        "FunctionCallOutput",
         "AgentMessage",
     ]
-    assert records[0]["payload"]["turn_id"] == "E2-r1-part2"
-    assert records[0]["payload"]["item"]["content"][0]["type"] == "text"
-    assert records[1]["payload"]["item"]["content"][0]["type"] == "Text"
+    assert records[1]["payload"]["turn_id"] == "E2-r1-part2"
+    assert event_items[0]["content"][0]["type"] == "text"
+    assert event_items[1]["content"][0]["type"] == "Text"
     # Intermediate assistant text renders as commentary (the product
     # excludes it); only the last text is final_answer.
-    assert records[1]["payload"]["item"]["phase"] == "commentary"
-    assert records[1]["payload"]["item"]["content"][0]["text"] == (
+    assert event_items[1]["phase"] == "commentary"
+    assert event_items[1]["content"][0]["text"] == (
         "Checking the calendar first."
     )
-    assert records[2]["payload"]["item"]["phase"] == "final_answer"
-    blob = json.dumps(records)
-    assert "TOOL-SECRET-MARKER" not in blob
+    assert event_items[-1]["phase"] == "final_answer"
+    # Tool content now present only inside function_call/output twins,
+    # never in hook-visible User/AgentMessage texts.
+    visible_texts = [
+        block["text"]
+        for it in event_items
+        if it["type"] in ("UserMessage", "AgentMessage")
+        for block in it.get("content", [])
+    ]
+    assert all("TOOL-SECRET-MARKER" not in t for t in visible_texts)
 
 
 def test_build_codex_transcript_full_segment_ending_in_tool_is_complete():
@@ -628,10 +647,15 @@ def test_build_codex_transcript_full_segment_ending_in_tool_is_complete():
     phases = [
         r["payload"]["item"].get("phase")
         for r in records
-        if r["payload"]["item"]["type"] == "AgentMessage"
+        if r["type"] == "event_msg" and r["payload"]["item"]["type"] == "AgentMessage"
     ]
     assert phases == ["commentary", "final_answer"]
-    assert records[-1]["payload"]["item"]["content"][0]["text"] == "Now the final test:"
+    agent_texts = [
+        r["payload"]["item"]["content"][0]["text"]
+        for r in records
+        if r["type"] == "event_msg" and r["payload"]["item"]["type"] == "AgentMessage"
+    ]
+    assert agent_texts[-1] == "Now the final test:"
 
 
 def test_build_codex_transcript_part1_fragment_seals_with_last_text():
@@ -683,7 +707,7 @@ def test_build_codex_transcript_part1_fragment_seals_with_last_text():
     phases = [
         r["payload"]["item"].get("phase")
         for r in records
-        if r["payload"]["item"]["type"] == "AgentMessage"
+        if r["type"] == "event_msg" and r["payload"]["item"]["type"] == "AgentMessage"
     ]
     assert phases == ["commentary", "final_answer"]
 
@@ -710,7 +734,17 @@ def test_build_codex_transcript_part1_without_assistant_text_is_incomplete():
     )
     assert final == ""
     assert complete is False
-    assert len(records) == 1  # user record only
+    # session_meta + user twins + tool call/output twins; no
+    # assistant text exists to seal as final.
+    assert [r["type"] for r in records] == [
+        "session_meta",
+        "event_msg",
+        "response_item",
+        "event_msg",
+        "response_item",
+        "event_msg",
+        "response_item",
+    ]
 
 
 def test_build_codex_transcript_incomplete():
@@ -723,7 +757,8 @@ def test_build_codex_transcript_incomplete():
     assert user.startswith("only a user prompt")
     assert final == ""
     assert complete is False
-    assert len(records) == 1
+    # session_meta + user twins only (no assistant text to seal).
+    assert [r["type"] for r in records] == ["session_meta", "event_msg", "response_item"]
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +776,7 @@ def test_prepare_seed_plugin_config(tmp_path, monkeypatch):
         (backend._seed_home / "reme" / "config.json").read_text(encoding="utf-8")
     )
     assert seed_cfg["searchLimit"] == 8
-    assert seed_cfg["autoMemoryInterval"] == 5
+    assert seed_cfg["autoMemoryInterval"] == 1
     assert seed_cfg["timezone"] == "UTC"
     assert seed_cfg["autoMemoryEnabled"] is True
     assert seed_cfg["autoRecall"] is True
@@ -818,9 +853,21 @@ def test_ingest_sequence_and_barrier_settles_via_proxy(tmp_path, monkeypatch):
     ]
     tx_ts = [row["timestamp"] for row in tx_rows]
     assert tx_ts == sorted(tx_ts) and len(set(tx_ts)) == len(tx_ts)
-    # transcript contains no tool/system text
+    # Tool/system text is present only inside function_call/output
+    # twins, which the ReMe hook ignores; hook-visible
+    # UserMessage/AgentMessage texts never contain it.
     transcript_text = backend._transcript_path.read_text(encoding="utf-8")
-    assert "TOOL-SECRET-MARKER" not in transcript_text
+    visible_texts = [
+        block["text"]
+        for line in transcript_text.splitlines()
+        if line.strip()
+        for block in (
+            json.loads(line).get("payload", {}).get("item", {}).get("content") or []
+        )
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    ]
+    assert all("TOOL-SECRET-MARKER" not in t for t in visible_texts)
+    assert "TOOL-SECRET-MARKER" in transcript_text  # in tool-output twins only
     # Intermediate text is present in the host transcript as
     # commentary (the product excludes it from captured sources).
     assert '"phase": "commentary"' in transcript_text
@@ -1019,3 +1066,198 @@ def test_barrier_flushes_via_session_start_when_detached_skipped(tmp_path, monke
         if e[0] == "sync" and e[1] == "SessionStart"
     ]
     assert barrier_starts, "barrier must trigger a SessionStart flush"
+
+
+# ---------------------------------------------------------------------------
+# Barrier drain semantics (owner flow: batch -> full drain -> probe)
+# ---------------------------------------------------------------------------
+
+
+class _SlowDrainHandle:
+    """Fake detached writer handle draining one turn after ``needed_s``
+    of accumulated ``wait()`` time on the backend's (fake) clock."""
+
+    def __init__(self, backend, turn_id: str, needed_s: float) -> None:
+        self._backend = backend
+        self.turn_id = turn_id
+        self._needed = float(needed_s)
+        self._waited = 0.0
+        self.completed = False
+        self.killed = False
+
+    def poll(self):
+        return 0 if self.completed else None
+
+    def wait(self, timeout=None):
+        waited = float(timeout or 0.0)
+        self._backend._sleep(waited)
+        self._waited += waited
+        if self._waited >= self._needed:
+            self._finish()
+            return 0
+        raise TimeoutError("still draining")
+
+    def _finish(self) -> None:
+        self.completed = True
+        qd = self._backend._session_queue_dir()
+        (qd / f"{self.turn_id}.done").write_text(
+            json.dumps({"turn_id": self.turn_id}), encoding="utf-8"
+        )
+        (qd / f"{self.turn_id}.json").unlink(missing_ok=True)
+        path = Path(os.environ["FAKE_REME_COUNTERS"])
+        cur = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        cur["llm_calls"] = int(cur.get("llm_calls", 0)) + 1
+        cur["llm_prompt_tokens"] = int(cur.get("llm_prompt_tokens", 0)) + 100
+        cur["llm_completion_tokens"] = int(cur.get("llm_completion_tokens", 0)) + 50
+        cur["llm_cost_usd"] = float(cur.get("llm_cost_usd", 0.0)) + 0.001
+        cur["embedding_calls"] = int(cur.get("embedding_calls", 0)) + 1
+        cur["embedding_tokens"] = int(cur.get("embedding_tokens", 0)) + 20
+        path.write_text(json.dumps(cur), encoding="utf-8")
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _seed_pending_turns(backend, turn_ids: list[str]) -> None:
+    backend.prepare()
+    qd = backend._session_queue_dir()
+    qd.mkdir(parents=True, exist_ok=True)
+    for tid in turn_ids:
+        (qd / f"{tid}.json").write_text(
+            json.dumps(
+                {
+                    "turn_id": tid,
+                    "session_id": backend._seed_session_id(),
+                    "messages": [],
+                    "date": "2026-12-10",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+def test_barrier_slow_live_writer_drains_beyond_static_floor(tmp_path, monkeypatch):
+    # Live writer draining sequentially far past the static
+    # barrier_timeout_s floor (patched to 5): scaled deadline
+    # (8 turns * 90s allowance) lets the drain finish; reaping in
+    # slices keeps polling receipts; nobody is killed.
+    hook = write_fake_hook(tmp_path)
+    clock = FakeClock()
+    runner = FakeHookRunner(apply_on_wait=False)
+    backend, _s, _r, _c = make_backend(
+        tmp_path,
+        monkeypatch,
+        hook,
+        hook_runner=runner,
+        clock=clock,
+        limits_patch={
+            "barrier_timeout_s": 5.0,
+            "settle_s": 0.05,
+            "poll_interval_s": 1.0,
+        },
+    )
+    turns = [f"E2-r{i}" for i in range(1, 9)]
+    _seed_pending_turns(backend, turns)
+    flush_calls: list[float] = []
+    # Product SessionStart flush under a live writer lock is a no-op;
+    # simulate that here (the fake runner would drain instantly).
+    monkeypatch.setattr(
+        backend,
+        "_flush_via_session_start",
+        lambda timeout=None, **_kw: flush_calls.append(1),
+    )
+    handles = [_SlowDrainHandle(backend, tid, needed_s=60.0) for tid in turns]
+    backend._pending_async = list(handles)
+    start = clock.t
+    backend._wait_barrier({}, stage_captures=len(turns), stage_turn_ids=turns)
+    assert clock.t - start > 100.0  # far beyond the static 5s floor
+    assert backend._queue_pending_count() == 0
+    assert all(h.completed for h in handles)
+    assert not any(h.killed for h in handles)
+    assert backend._pending_async == []
+    # Flush attempted (pending unchanged between polls) but bounded:
+    # at most once per distinct pending value, never per iteration.
+    assert 0 < len(flush_calls) <= len(turns)
+    backend.close()
+    assert not any(h.killed for h in handles)
+
+
+def test_barrier_dead_writer_triggers_session_start_flush(tmp_path, monkeypatch):
+    hook = write_fake_hook(tmp_path)
+    clock = FakeClock()
+    runner = FakeHookRunner(apply_on_wait=False)
+    backend, _s, _r, _c = make_backend(
+        tmp_path,
+        monkeypatch,
+        hook,
+        hook_runner=runner,
+        clock=clock,
+        limits_patch={
+            "barrier_timeout_s": 5.0,
+            "settle_s": 0.05,
+            "poll_interval_s": 1.0,
+        },
+    )
+    turns = [f"E2-r{i}" for i in range(1, 4)]
+    _seed_pending_turns(backend, turns)
+    backend._pending_async = []  # writer dead: nothing will drain it
+    backend._wait_barrier({}, stage_captures=len(turns), stage_turn_ids=turns)
+    assert backend._queue_pending_count() == 0
+    assert all(backend._queue_turn_delivered(t) for t in turns)
+    starts = [e for e in runner.log if e[0] == "sync" and e[1] == "SessionStart"]
+    assert starts, "dead writer must trigger a SessionStart flush"
+
+
+def test_barrier_deadline_still_fires_when_flush_cannot_help(tmp_path, monkeypatch):
+    hook = write_fake_hook(tmp_path)
+    clock = FakeClock()
+    runner = FakeHookRunner(apply_on_wait=False)
+    backend, _s, _r, _c = make_backend(
+        tmp_path,
+        monkeypatch,
+        hook,
+        hook_runner=runner,
+        clock=clock,
+        limits_patch={
+            "barrier_timeout_s": 3.0,
+            "settle_s": 0.05,
+            "poll_interval_s": 1.0,
+        },
+    )
+    turns = ["E2-r1"]
+    _seed_pending_turns(backend, turns)
+    backend._pending_async = []
+    flush_calls: list[float] = []
+    monkeypatch.setattr(
+        backend,
+        "_flush_via_session_start",
+        lambda timeout=None, **_kw: flush_calls.append(1),
+    )
+    with pytest.raises(MemoryBackendError, match="barrier timeout"):
+        backend._wait_barrier({}, stage_captures=1, stage_turn_ids=turns)
+    assert flush_calls, "flush must be attempted before giving up"
+    assert len(flush_calls) <= 2  # once per pending value, not per poll
+
+
+def test_close_kills_writer_only_when_queue_not_drained(tmp_path, monkeypatch):
+    hook = write_fake_hook(tmp_path)
+    backend, _s, _r, _c = make_backend(tmp_path, monkeypatch, hook)
+    _seed_pending_turns(backend, ["E2-r1"])
+
+    class _NeverHandle:
+        def __init__(self) -> None:
+            self.killed = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            raise TimeoutError("never finishes")
+
+        def kill(self) -> None:
+            self.killed = True
+
+    handle = _NeverHandle()
+    backend._pending_async = [handle]
+    backend.close()
+    assert handle.killed is True
