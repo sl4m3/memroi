@@ -228,7 +228,7 @@ operator code — no sandbox is promised. See
 - `harness/session_action_baselines.py` — protocol, backends,
   simulator, scoring, metrics, bundles, verifier.
 - `harness/{mem0_oss,ledgermind,reme,hindsight,cognee}_backend.py` —
-  the external memory arms (plus their `*_server.py` helpers).
+  the external memory arms (plus `*_server.py` helpers for the out-of-process arms).
 - `harness/session_action_judge.py` — the semantic judge overlay.
 - `harness/session_action_providers.py` — recording mock and live
   Chat Completions providers, budget guard, quota limiter.
