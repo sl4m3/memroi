@@ -26,6 +26,7 @@ SUMMARY_VERSION = 1
 COMPLETE_COST_STATUSES = frozenset(
     {"not_applicable", "metered_proxy", "metered_gateway_jev_telemetry"}
 )
+METERED_COST_STATUSES = frozenset({"metered_proxy", "metered_gateway_jev_telemetry"})
 
 
 def _ratio(value: float | None, base: float | None) -> float | None:
@@ -48,10 +49,10 @@ def arm_row(metrics: Mapping[str, Any]) -> dict[str, Any]:
     cost = float(costs.get("cost_usd") or 0.0)
     status = str(costs.get("memory_cost_status") or "")
     memory_extraction = metrics.get("memory_extraction") or {}
-    if status == "metered_gateway_jev_telemetry" and not memory_extraction.get(
-        "metering_complete", True
+    if status in METERED_COST_STATUSES and not memory_extraction.get(
+        "metering_complete", False
     ):
-        status = "metered_gateway_jev_telemetry_incomplete"
+        status = f"{status}_incomplete"
     row = {
         "arm": metrics.get("arm"),
         "probes_total": probes_total,

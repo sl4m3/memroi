@@ -90,6 +90,40 @@ def test_incomplete_ledgermind_metering_is_flagged(tmp_path):
     assert summarize_run(run_dir)["arms"][0]["cost_complete"] is False
 
 
+def test_incomplete_metered_proxy_metering_is_flagged(tmp_path):
+    run_dir = _write(
+        tmp_path / "run",
+        _metrics("raw_history", 2, 3, 2.0),
+        _metrics(
+            "reme",
+            1,
+            1,
+            1.0,
+            status="metered_proxy",
+            memory_extraction={"metering_complete": False},
+        ),
+    )
+    summary = summarize_run(run_dir)
+    rows = {row["arm"]: row for row in summary["arms"]}
+    reme = rows["reme"]
+    assert reme["memory_cost_status"] == "metered_proxy_incomplete"
+    assert reme["cost_complete"] is False
+    assert reme["vs_raw_history"]["comparable"] is False
+    table = render_table(summary)
+    assert "0.50*" in table and "lower bound" in table
+
+
+def test_missing_metering_complete_is_flagged_fail_closed(tmp_path):
+    for index, status in enumerate(("metered_proxy", "metered_gateway_jev_telemetry")):
+        run_dir = _write(
+            tmp_path / f"run{index}",
+            _metrics("ledgermind", 1, 1, 1.0, status=status),
+        )
+        row = summarize_run(run_dir)["arms"][0]
+        assert row["memory_cost_status"] == f"{status}_incomplete"
+        assert row["cost_complete"] is False
+
+
 def test_cli_writes_summary_json(tmp_path, capsys):
     run_dir = _write(tmp_path / "run", _metrics("raw_history", 1, 1, 1.0))
     assert cli.main([str(run_dir)]) == 0
