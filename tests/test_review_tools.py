@@ -12,9 +12,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-import gold_review  # noqa: E402
-import heldout_commit  # noqa: E402
-import judge_audit  # noqa: E402
+import gold_review
+import heldout_commit
+import judge_audit
 
 REAL = ROOT / "data" / "memory-lifecycle-2026-11-22"
 

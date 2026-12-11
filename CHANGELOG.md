@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Real message times for every arm:** history messages carry the
+  recorded source time from the corpus. `raw_history` shows a `time`
+  field, `sqlite_fts5` shows the time on each recalled row (not indexed),
+  and the Codex rollouts fed to LedgerMind, ReMe, Hindsight and Cognee use
+  the real times (monotonic, millisecond steps) instead of the run clock.
+  mem0 OSS cannot take a timestamp and is unchanged.
+- **Deterministic answer matching first (`canonical-v1`):** rubric-v3
+  literal matching ignores Unicode forms, quotes or backticks at either
+  end, trailing punctuation and quantity unit spellings (`pixels`,
+  `milliseconds`, `secs`), so format variants are decided by code before
+  the judge sees anything.
+- **Judge disclosure:** judged evaluations keep `literal` (the
+  literal-only success and statuses); metrics add `literal_probes_passed`,
+  `judged_probes_passed` and `literal_fields_correct`; the manifest judge
+  block adds `agent_model`, `same_model_as_agent`,
+  `literal_canonicalizer` and `literal_score_preserved`. Live configs
+  whose judge is the agent model must set `judge_allow_same_model: true`
+  (all shipped configs do).
+- **Repeats and pass^k:** `repeats: <n>` runs a configuration n times and
+  writes `<name>-repeats.json` with pass^k, pass@k, the per-run pass rate
+  spread and flaky probes (`harness/repeat_metrics.py`).
+- **Human-check tooling:** `tools/judge_audit.py` (blind judge-verdict
+  sheet, agreement, Cohen's kappa, upgrade precision),
+  `tools/gold_review.py` (blind second review of gold labels scored with
+  the benchmark matcher) and `tools/heldout_commit.py` (salted commitment
+  to a private held-out set). See `docs/EVALUATION_INTEGRITY.md`.
+
 - **Dead-code removal:** deleted the one-off corpus tooling
   (`tools/convert_corpus_to_sessions.py`, `tools/redact_corpus.py`,
   `tools/memory_necessity_gate.py`), the legacy corpus/session schema

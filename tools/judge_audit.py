@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from harness.session_action_baselines import (  # noqa: E402
+from harness.session_action_baselines import (
     iter_corpus_probes,
     load_json,
 )

@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
-import run_session_baselines as runner  # noqa: E402
+import run_session_baselines as runner
 
-from harness import session_action_baselines as sab  # noqa: E402
-from harness.session_action_judge import (  # noqa: E402
+from harness import session_action_baselines as sab
+from harness.session_action_judge import (
     judge_manifest_block,
     judge_uses_agent_model,
 )

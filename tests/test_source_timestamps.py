@@ -11,10 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
-import run_session_baselines as runner  # noqa: E402
+import run_session_baselines as runner
 
-from harness import session_action_baselines as sab  # noqa: E402
-from harness.codex_transcript import (  # noqa: E402
+from harness import session_action_baselines as sab
+from harness.codex_transcript import (
     REAL_TIME_STEP,
     first_segment_timestamp,
     render_codex_rollout,

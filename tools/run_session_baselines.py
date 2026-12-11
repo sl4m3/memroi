@@ -180,6 +180,7 @@ DEFAULTS: dict[str, Any] = {
     "judge_temperature": 0.0,
     "judge_max_output_tokens": 1024,
     "judge_allow_same_model": False,
+    "repeats": 1,
     "mem0_file": None,
     "mem0_file_sha256": "",
     "mem0_config_digest": "",
@@ -754,6 +755,10 @@ def load_config(path: str | Path) -> dict[str, Any]:
     if not isinstance(allow_same, bool):
         raise SessionActionError("judge_allow_same_model must be a boolean")
     config["judge_allow_same_model"] = allow_same
+    repeats = overlay.get("repeats", 1)
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        raise SessionActionError("repeats must be a positive integer")
+    config["repeats"] = repeats
     # Memory backends in this contour are local and make no model calls:
     # reasoning effort belongs to the agent alone. Accept the explicit
     # agent_* name from provider/scenario configs.
@@ -5681,10 +5686,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_repeated(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the same configuration ``repeats`` times and report pass^k.
+
+    Each repeat is a complete, independent run (memory is rebuilt, the
+    budget cap applies per repeat) written as ``<name>-rep<i>`` under
+    ``out_dir``. The reliability report lands in
+    ``<out_dir>/<name>-repeats.json``. ``repeats == 1`` is a plain run.
+    """
+
+    repeats = int(config.get("repeats") or 1)
+    if repeats == 1:
+        return run(config)
+    from harness.repeat_metrics import repeat_report
+
+    names = [f"{config['name']}-rep{index}" for index in range(1, repeats + 1)]
+    summaries = []
+    for name in names:
+        summaries.append(run({**config, "name": name}))
+    report = repeat_report(Path(config["out_dir"]), names, list(config["arms"]))
+    report["name"] = config["name"]
+    report["mode"] = config["mode"]
+    report_path = Path(config["out_dir"]) / f"{config['name']}-repeats.json"
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "name": config["name"],
+        "repeats": repeats,
+        "repeat_report": str(report_path),
+        "runs": summaries,
+        "reliability": {
+            arm: entry["judged"] for arm, entry in report["arms"].items()
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     config = load_config(args.config)
-    summary = run(config)
+    summary = run_repeated(config)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
