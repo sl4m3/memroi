@@ -799,6 +799,9 @@ def test_runner_family_path_ingests_once_and_probes_only_read(tmp_path):
     assert manifest["memobase_version"] == "0.0.42"
     continuous = manifest["memobase"]["continuous"]
     assert continuous["expected_inserts"] == expected
+    assert manifest["memobase"]["timestamps_passed"] is True
+    assert manifest["memobase"]["timestamp_counts"]["missing"] == 0
+    assert manifest["memobase"]["timestamp_counts"]["passed"] > 0
     assert manifest["memobase"]["server"]["api_version"] == "0.0.42"
     for probe in bundle["probes"]:
         assert probe["status"] != "memory_error"
@@ -834,6 +837,11 @@ def test_scenario_config_loads_the_memobase_template():
     assert cfg.llm_model == config["model"]
     block = config["memobase"]
     assert block["context_params"]["max_token_size"] == 4096
-    assert block["timestamps_passed"] is True
+    # No unconditional timestamp claim at load time: the factual counts
+    # are recorded when the family plan is frozen (_update_..._families).
+    assert "timestamps_passed" not in block
+    assert "recorded message timestamp" in block["timestamp_source"]
+    assert block["sdk"]["wheel_sha256_note"].endswith("runtime checks version only")
+    assert "not idempotent" in block["render_deviation"]
     assert "never used" in block["deployment"]
     assert len(config["memobase_file_sha256"]) == 64

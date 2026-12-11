@@ -89,18 +89,6 @@ MEMOBASE_CONTEXT_DEFAULTS: dict[str, Any] = {
     "full_profile_and_only_search_event": True,
     "fill_window_with_events": False,
 }
-# Server config.yaml values the arm sets (everything else stays at the
-# memobase_server env.py default).
-MEMOBASE_SERVER_SETTINGS = (
-    "llm_base_url",
-    "llm_api_key",
-    "best_llm_model",
-    "embedding_base_url",
-    "embedding_api_key",
-    "embedding_model",
-    "embedding_dim",
-)
-
 MEMOBASE_RENDER_DEVIATION = (
     "memobase self-hosted server 0.0.42 with the official Python SDK 0.0.27 "
     "(insert/flush/context cycle of the SDK docs and its OpenAI patch): one "
@@ -113,7 +101,10 @@ MEMOBASE_RENDER_DEVIATION = (
     "probe injects user.context(max_token_size=<shared budget>, "
     "chats=[probe goal]) with every other context parameter at the server "
     "default. Server config is the shipped default except the LLM and "
-    "embedding endpoints, model names and embedding size."
+    "embedding endpoints, model names and embedding size. Inserts are "
+    "retried on transient failures and are not idempotent: a blob the "
+    "server committed before the reply was lost can be stored twice "
+    "(counted in retried_inserts)."
 )
 
 _TRANSIENT_MARKERS = (
@@ -349,6 +340,9 @@ def validate_memobase_config(
     _check_keys(sdk, _SDK_KEYS, "sdk")
     sdk_package = _string(sdk.get("package"), "sdk.package")
     sdk_version = _pinned_tag(sdk.get("version"), "sdk.version")
+    # Recorded expected release-wheel sha, kept for provenance only: it
+    # is not recomputed at runtime (an installed package exposes no
+    # wheel hash to compare against), so only the version is checked.
     wheel = _string(sdk.get("wheel_sha256"), "sdk.wheel_sha256")
     if not _SHA256_RE.match(wheel):
         raise _fail("sdk.wheel_sha256 must be a 64-hex sha256")

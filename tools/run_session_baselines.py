@@ -118,6 +118,7 @@ from harness.memobase_backend import (  # noqa: E402
     MEMOBASE_SERVER_VERSION,
     MemobaseBackend,
     SdkMemobaseClient,
+    chat_blob_messages as memobase_chat_blob_messages,
     expected_inserts as memobase_expected_inserts,
     memobase_sdk_installed_version,
     validate_memobase_config,
@@ -1223,6 +1224,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "package": resolved_memobase.sdk_package,
                 "version": resolved_memobase.sdk_version,
                 "wheel_sha256": resolved_memobase.sdk_wheel_sha256,
+                "wheel_sha256_note": "recorded expected wheel sha; "
+                "runtime checks version only",
                 "installed": memobase_sdk_installed_version(),
             },
             "server_config": "shipped defaults; MEMOBASE_* overrides only for "
@@ -1236,7 +1239,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "embedding_model": resolved_memobase.embedding_model,
             "embedding_dimensions": resolved_memobase.embedding_dimensions,
             "reasoning_effort": resolved_memobase.reasoning_effort,
-            "timestamps_passed": True,
+            "timestamp_source": "recorded message timestamp as created_at; "
+            "a message without one is sent without it and counted at run time",
             "deployment": "local docker (pgvector pg17 + redis 7.4 + memobase api); "
             "Memobase Cloud is never used",
         }
@@ -7348,6 +7352,20 @@ def _update_memobase_manifest_families(
     block = config.get("memobase") if isinstance(config, dict) else None
     if not isinstance(block, dict):
         return
+    # Factual timestamp accounting over the exact segments that will be
+    # fed: a message counts as passed only when it carries a numeric
+    # timestamp (the same rule chat_blob_messages applies at ingest).
+    passed = missing = 0
+    for family in families:
+        for entry in family["entries"]:
+            for segment in entry["segments"]:
+                _messages, counts = memobase_chat_blob_messages(
+                    segment.get("messages") or ()
+                )
+                passed += counts.timestamps_passed
+                missing += counts.timestamps_missing
+    block["timestamps_passed"] = missing == 0
+    block["timestamp_counts"] = {"passed": passed, "missing": missing}
     block["server"] = dict(server_info)
     block["continuous"] = {
         "mode": "family",
