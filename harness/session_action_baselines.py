@@ -2427,6 +2427,7 @@ def aggregate_metrics(
             "graphiti",
             "supermemory",
             "memobase",
+            "letta",
         )
         and memory_stats is not None
     ):

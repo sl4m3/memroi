@@ -64,10 +64,13 @@ _DEFAULT_RATES: dict[str, float] = {
     "output": 0.35,
 }
 
-# Dream turns carry the whole rollout plus tool results; a single call
-# may take long on a slow upstream. Same order as the other arms (180s)
-# with headroom for long prompts.
-LETTA_PROXY_REQUEST_TIMEOUT_S = 300.0
+# Per-call upstream timeout for the model front and the /letta/ metering
+# route. Letta Code 0.34.98 calls the model through the OpenAI SDK with
+# its default 600 s request timeout (OpenAI.DEFAULT_TIMEOUT = 600000 ms;
+# no timeoutMs is passed for dream calls), so the harness must not cut a
+# call earlier than the product itself would: a dream turn that the
+# product would still wait for is never broken by the benchmark.
+LETTA_PROXY_REQUEST_TIMEOUT_S = 600.0
 LETTA_CONTAINER_ENV = {
     # Letta Code's own telemetry switch; the run must not phone home.
     "LETTA_CODE_TELEM": "0",

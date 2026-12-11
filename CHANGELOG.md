@@ -14,7 +14,11 @@
   the ROI figure counted mem0's extraction as agent spend. The mem0 arm
   now runs at mem0ai 2.2.1's own `llm.max_tokens=2000` instead of 16384;
   extraction replies cut at that cap are mem0's own behaviour and are
-  counted in `memory_extraction.extraction_length_truncated`.
+  counted in `memory_extraction.extraction_length_truncated`. Letta's dream
+  calls, metered by its model front on the arm guard, join the same split
+  (`metered_proxy`), and the Letta front and `/letta/` route now wait 600 s
+  per model call, the OpenAI SDK default that Letta Code 0.34.98 itself
+  uses, instead of cutting at 300 s.
 
 - **No benchmark injection cap for memory arms:** the shared 4096-token
   injection budget no longer applies to memory systems. Each one injects

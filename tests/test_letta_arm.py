@@ -727,3 +727,76 @@ def test_offline_letta_without_seam_is_refused(tmp_path: Path) -> None:
     config.pop("_letta_server_factory")
     with pytest.raises(SessionActionError, match="letta arm requires live mode"):
         runner.validate_config(config)
+
+
+def test_harness_never_cuts_a_model_call_before_letta_code_would(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Letta Code 0.34.98 waits up to the OpenAI SDK default 600 s per
+    model call; neither the model front nor the /letta/ metering route
+    may give up earlier."""
+    assert ls.LETTA_PROXY_REQUEST_TIMEOUT_S == 600.0
+    monkeypatch.setenv("MODEL_API_KEY", "upstream-secret")
+    upstream = _Upstream()
+    resolved = lb.validate_letta_config(_raw(), run_base_url=upstream.url, run_model="m")
+
+    def docker(argv, timeout):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return 0, "[]", ""
+        if argv[-2:] == ["letta", "--version"]:
+            return 0, "0.34.98 (Letta Code)\n", ""
+        return 0, '{"type":"result","agent_id":"agent-local-x"}', ""
+
+    server = ls.LettaServer(
+        resolved, workdir=tmp_path, run_token="t1", reasoning_effort="minimal",
+        docker_runner=docker, uid_gid=(1000, 1000),
+    )
+    server.start()
+    try:
+        assert server.proxy is not None and server.front is not None
+        assert server.proxy._request_timeout_s >= 600.0
+        assert server.front._timeout >= 600.0
+    finally:
+        server.close()
+        upstream.close()
+
+
+def test_letta_dream_cost_is_memory_cost_not_agent_cost() -> None:
+    # The model front settles every Letta call on the arm guard and the
+    # backend books it as extraction_cost_usd; the split must move it out
+    # of cost_agent_usd (the ROI figure).
+    trace = {
+        "probe_id": "P1",
+        "evaluation": {
+            "success": True,
+            "correct_field_count": 1,
+            "field_statuses": {"f": "correct"},
+            "manual_review_fields": [],
+            "incorrect_fields": [],
+            "forbidden_current_fields": [],
+            "judge": {"calls": 1, "fields": {}, "errors": {}, "cost_usd": 0.1},
+        },
+        "action_count": 1,
+        "invalid_action_count": 0,
+        "repeat_count": 0,
+        "termination_reason": "model_finish",
+        "steps": [{"payload_sha256": "x"}],
+        "memory_injection_tokens": 0,
+        "memory_injected_item_count": 0,
+        "memory_injection_omitted_count": 0,
+        "context_overflow_count": 0,
+    }
+    metrics = sab.aggregate_metrics(
+        arm="letta",
+        traces=[trace],
+        mode="live",
+        calls=[],
+        cost_usd=1.0,
+        memory_stats={"extraction_cost_usd": 0.7},
+    )
+    costs = metrics["costs"]
+    assert costs["memory_cost_usd"] == 0.7
+    assert costs["memory_cost_status"] == "metered_proxy"
+    assert costs["cost_agent_usd"] == pytest.approx(0.2)
+    assert costs["cost_judge_usd"] == 0.1
+    assert costs["cost_scope"] == "agent_and_judge_and_metered_memory"
