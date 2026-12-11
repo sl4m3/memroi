@@ -57,7 +57,16 @@ class FakeUpstreamHS(BaseHTTPRequestHandler):
         type(self).seen_bodies.append(body)
         if type(self).hang_s > 0:
             time.sleep(type(self).hang_s)
-        if self.path.endswith("/chat/completions"):
+        if self.path.endswith("/rerank"):
+            documents = body.get("documents") or []
+            payload = {
+                "results": [
+                    {"index": i, "relevance_score": 1.0 / (i + 1)}
+                    for i in range(len(documents))
+                ]
+            }
+            status = 200
+        elif self.path.endswith("/chat/completions"):
             if "tool_choice" in body and body.get("tool_choice") != "auto":
                 # Mirrors the real Meta upstream: only "auto" is
                 # supported for tool_choice (400 otherwise).
@@ -611,5 +620,129 @@ def test_hanging_upstream_times_out(tmp_path, upstream):
         rows = _rows(hindsight)
         assert rows[0]["upstream_status"] == 0
         assert hindsight.snapshot()["llm_calls"] == 0
+    finally:
+        gateway.stop()
+
+
+# ---------------------------------------------------------------------------
+# One memory reasoning effort and the host reranker leg
+# ---------------------------------------------------------------------------
+
+
+def _chat(gateway, route, **extra):
+    payload = {"model": "muse-ember-1.1", "messages": [{"role": "user", "content": "hi"}]}
+    payload.update(extra)
+    return _post_gateway(gateway, route, "/chat/completions", payload)
+
+
+def test_memory_reasoning_effort_replaces_product_value_flat(tmp_path, upstream):
+    gateway, _runner, hindsight = _gateway(
+        tmp_path, upstream, reasoning_effort="minimal"
+    )
+    try:
+        status, _ = _chat(gateway, "hindsight", reasoning_effort="high")
+        assert status == 200
+        seen = FakeUpstreamHS.seen_bodies[-1]
+        assert seen["reasoning_effort"] == "minimal"
+        assert "reasoning" not in seen
+        row = _rows(hindsight)[-1]
+        assert row["reasoning_effort"] == "minimal"
+        assert row["reasoning_effort_original"] == "high"
+        status, _ = _chat(gateway, "hindsight")
+        assert FakeUpstreamHS.seen_bodies[-1]["reasoning_effort"] == "minimal"
+        assert _rows(hindsight)[-1]["reasoning_effort_original"] is None
+    finally:
+        gateway.stop()
+
+
+def test_memory_reasoning_effort_nested_openrouter_style(tmp_path, upstream):
+    gateway, _runner, hindsight = _gateway(
+        tmp_path,
+        upstream,
+        reasoning_effort="low",
+        reasoning_style="nested_openrouter",
+    )
+    try:
+        status, _ = _chat(gateway, "hindsight", reasoning={"effort": "high"})
+        assert status == 200
+        seen = FakeUpstreamHS.seen_bodies[-1]
+        assert seen["reasoning"] == {"effort": "low"}
+        assert "reasoning_effort" not in seen
+        assert _rows(hindsight)[-1]["reasoning_effort_original"] == "high"
+    finally:
+        gateway.stop()
+
+
+def test_no_reasoning_effort_keeps_body_byte_for_byte(tmp_path, upstream):
+    gateway, _runner, hindsight = _gateway(tmp_path, upstream)
+    try:
+        status, _ = _chat(gateway, "hindsight", reasoning_effort="high")
+        assert status == 200
+        assert FakeUpstreamHS.seen_bodies[-1]["reasoning_effort"] == "high"
+        assert "reasoning_effort_original" not in _rows(hindsight)[-1]
+    finally:
+        gateway.stop()
+
+
+def test_reasoning_effort_leaves_embedding_leg_untouched(tmp_path, upstream):
+    gateway, _runner, _hindsight = _gateway(
+        tmp_path, upstream, reasoning_effort="minimal"
+    )
+    try:
+        status, _ = _post_gateway(
+            gateway,
+            "hindsight",
+            "/embeddings",
+            {"model": "nemotron-3-embed-1b-bf16", "input": "x", "encoding_format": "float"},
+        )
+        assert status == 200
+        assert "reasoning_effort" not in FakeUpstreamHS.seen_bodies[-1]
+    finally:
+        gateway.stop()
+
+
+def test_unknown_reasoning_style_rejected(tmp_path, upstream):
+    with pytest.raises(ValueError):
+        _embedded(tmp_path, upstream, "bad", reasoning_style="xml")
+
+
+def test_rerank_leg_forwards_to_host_reranker_without_auth(tmp_path, upstream):
+    rerank_url = f"http://127.0.0.1:{upstream.server_address[1]}/rerank"
+    gateway, _runner, hindsight = _gateway(
+        tmp_path, upstream, upstream_rerank_url=rerank_url
+    )
+    try:
+        status, body = _post_gateway(
+            gateway,
+            "hindsight",
+            "/rerank",
+            {
+                "model": "Qwen/Qwen3-Reranker-0.6B",
+                "query": "deploy window",
+                "documents": ["a", "b", "c"],
+                "return_documents": False,
+            },
+        )
+        assert status == 200
+        assert [item["index"] for item in body["results"]] == [0, 1, 2]
+        assert FakeUpstreamHS.seen_paths[-1] == "/rerank"
+        assert FakeUpstreamHS.seen_auth[-1] == ""
+        row = _rows(hindsight)[-1]
+        assert row["kind"] == "rerank"
+        assert row["rerank_documents"] == 3
+        assert row["rerank_results"] == 3
+        assert hindsight.snapshot()["rerank_calls"] == 1
+    finally:
+        gateway.stop()
+
+
+def test_rerank_path_is_404_without_reranker(tmp_path, upstream):
+    gateway, _runner, _hindsight = _gateway(tmp_path, upstream)
+    try:
+        status, _ = _post_gateway(
+            gateway, "hindsight", "/rerank", {"query": "q", "documents": ["a"]}
+        )
+        assert status == 404
+        assert "/rerank" not in FakeUpstreamHS.seen_paths
     finally:
         gateway.stop()

@@ -14,6 +14,13 @@ dependencies = []
 mem0 = ["mem0ai==2.2.1"]
 # orjson: imported by langmem 0.0.30 but not declared in its metadata.
 langmem = ["langmem==0.0.30", "orjson"]
+# graphiti-core as pinned by the Graphiti MCP server 1.1.5 uv.lock, plus
+# the server modules' own imports (its config/schema.py, factories).
+graphiti = [
+    "graphiti-core[falkordb]==0.32.0",
+    "pydantic-settings>=2",
+    "pyyaml>=6",
+]
 
 [tool.pytest.ini_options]
 markers = [

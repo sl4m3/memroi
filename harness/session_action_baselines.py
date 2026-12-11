@@ -2031,6 +2031,27 @@ def build_manifest(
         manifest["langmem"] = (
             dict(langmem_block) if isinstance(langmem_block, Mapping) else {}
         )
+    if config.get("graphiti_file_sha256"):
+        manifest["graphiti_file_sha256"] = str(config["graphiti_file_sha256"])
+        manifest["graphiti_config_digest"] = str(
+            config.get("graphiti_config_digest") or ""
+        )
+        graphiti_block = config.get("graphiti")
+        manifest["graphiti"] = (
+            dict(graphiti_block) if isinstance(graphiti_block, Mapping) else {}
+        )
+    if config.get("supermemory_file_sha256"):
+        manifest["supermemory_file_sha256"] = str(config["supermemory_file_sha256"])
+        manifest["supermemory_config_digest"] = str(
+            config.get("supermemory_config_digest") or ""
+        )
+        manifest["supermemory_plugin_sha256"] = str(
+            config.get("supermemory_plugin_sha256") or ""
+        )
+        supermemory_block = config.get("supermemory")
+        manifest["supermemory"] = (
+            dict(supermemory_block) if isinstance(supermemory_block, Mapping) else {}
+        )
     if config.get("judge_enabled"):
         from .session_action_judge import judge_manifest_block
 
@@ -2212,7 +2233,7 @@ def aggregate_metrics(
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
     if (
-        arm in ("reme", "hindsight", "cognee", "ledgermind")
+        arm in ("reme", "hindsight", "cognee", "ledgermind", "graphiti", "supermemory")
         and memory_stats is not None
     ):
         # Additive reme split (finding F4): the guard's spent USD
@@ -2517,6 +2538,26 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         langmem_block = manifest.get("langmem")
         if langmem_block is not None and not isinstance(langmem_block, Mapping):
             errors.append("manifest langmem is not an object")
+    # Additive supermemory checks: only branch on supermemory keys, so
+    # bundles without the supermemory arm verify exactly as before.
+    if "supermemory_file_sha256" in manifest:
+        digest_value = manifest.get("supermemory_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest supermemory_file_sha256 is not a 64-hex digest")
+        for digest_key in ("supermemory_config_digest", "supermemory_plugin_sha256"):
+            config_digest = manifest.get(digest_key)
+            if config_digest is not None:
+                core = (
+                    config_digest[len("sha256:") :]
+                    if isinstance(config_digest, str)
+                    and config_digest.startswith("sha256:")
+                    else config_digest
+                )
+                if not (isinstance(core, str) and hex_digest.match(core)):
+                    errors.append(f"manifest {digest_key} is not a sha256 digest")
+        supermemory_block = manifest.get("supermemory")
+        if supermemory_block is not None and not isinstance(supermemory_block, Mapping):
+            errors.append("manifest supermemory is not an object")
     # Additive semantic-judge checks (protocol stays v5, rubric stays v3):
     # only branch on the manifest judge block / per-probe judge keys, so
     # literal bundles verify exactly as before.

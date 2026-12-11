@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "graphiti_core": {
+    "version": "0.32.0"
+  },
+  "mcp_server": {
+    "version": "1.1.5",
+    "commit": "231ebdcf6409c7e9bcf57bea328108cd64297777",
+    "root": "${GRAPHITI_MCP_ROOT:-~/Проекты/graphiti-mcp-1.1.5/mcp_server}",
+    "file_sha256": {
+      "config/config.yaml": "7d5f6ba566f81cd9a8e2b6267c59967f280fa149e6de739f1aeab77892e67885",
+      "docs/cursor_rules.md": "32f5beca3028c47732a76463b409fe486fdf7b14883109c09c23a11c3eb993c2",
+      "src/graphiti_mcp_server.py": "ab0052a2858926523d06afbf7ec0ba822cfb0885e0b95e000c0e421575ff640d",
+      "src/config/schema.py": "3b706c822acd5d529eea61524e074ab63abb4fadba858ab0d1d709e33df452b3",
+      "src/services/factories.py": "ac9d630e429a1c2febdb0ffb1c141e0369f9dff04d2bd2b1149d875059bfaa6d",
+      "src/services/queue_service.py": "83b9853930c6f32ef42b1941fdf365746f55605ea7cf71b620ac963a94fe1743",
+      "src/utils/type_config.py": "fbfbafc08dd29fa147426a9d2e60ad35be9325bf896aeacc087b23f832d36794",
+      "src/models/entity_types.py": "ae289c09a76aa46a5192f83edf7d208a480483971102d7eb53579b06291d5736",
+      "src/models/edge_types.py": "90dcc379e930329307ac66df4d153b3e1615673f1254f50e32f7487756904de1"
+    }
+  },
+  "database": {
+    "provider": "falkordb",
+    "host": "${FALKORDB_HOST:-127.0.0.1}",
+    "port": "${FALKORDB_PORT:-6379}",
+    "username": null,
+    "password_env": "FALKORDB_PASSWORD",
+    "image": {
+      "name": "falkordb/falkordb",
+      "tag": "v4.24.0",
+      "digest": "sha256:d5352cbd4059f7fe38cf04c431f5507510e22f4bde8057675ede323c6a96d7ec"
+    }
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null,
+    "max_tokens": 4096,
+    "temperature": null,
+    "structured_output_mode": "json_schema"
+  },
+  "embedding": {
+    "base_url": "${MEMROI_INFERENCE_URL:-http://127.0.0.1:8766/v1}",
+    "model": "nemotron-3-embed-1b-bf16",
+    "dimensions": 2048,
+    "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/inference.token"
+  },
+  "graphiti": {
+    "semaphore_limit": 10,
+    "update_communities": false,
+    "build_communities_after_stage": false
+  },
+  "recall": {
+    "max_facts": 10,
+    "max_nodes": 10
+  },
+  "limits": {
+    "max_episodes_per_family": 240,
+    "max_episodes_per_run": 4000,
+    "episode_timeout_s": 900,
+    "search_timeout_s": 120,
+    "startup_timeout_s": 120
+  }
+}

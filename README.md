@@ -68,6 +68,20 @@ External memory systems (live only; each has a sidecar template in
   feeding, pinned images (`configs/hindsight.json`);
 - `cognee` — Cognee Codex plugin with PostToolUse feeding and a delayed
   cognify barrier, pinned image (`configs/cognee.json`);
+- `supermemory` — Supermemory Local (`supermemory-server` 0.0.9, pinned
+  by version and sha256) with the official `codex-supermemory` plugin
+  (1.2.1, pinned hook digests) talking to it over local REST v5: the
+  plugin's own Stop hook saves each turn, the barrier waits for the
+  server's own processing and dreaming, and each probe reads the plugin's
+  SessionStart profile and UserPromptSubmit recall in a fresh session
+  (`configs/supermemory.json`). The server's memory model is the run's
+  model through the metering proxy, with `memory_reasoning_effort`;
+  embeddings are the server's built-in local model. No cloud service is
+  used.
+- `graphiti` — Graphiti (graphiti-core 0.32.0) set up as its MCP server
+  1.1.5 does, on FalkorDB, one episode per round
+  (`pip install '.[graphiti]'`, `configs/graphiti.json`,
+  [docs/GRAPHITI.md](docs/GRAPHITI.md)).
 - `langmem` — LangChain LangMem in-process (`pip install '.[langmem]'`,
   pinned `langmem==0.0.30`): the shipped background memory manager
   (`create_memory_store_manager`, default settings) reads each finished
@@ -165,7 +179,7 @@ say its memory calls were not fully priced (mem0 extraction today) is
 marked, because its cost is only a lower bound.
 
 Launching is always `--config <one file>` — there are no other CLI
-arguments. Eight canonical scenario configs are shipped, all of them
+arguments. Ten canonical scenario configs are shipped, all of them
 live:
 
 | Config | Mode | Corpus | Arms | Purpose |
@@ -178,13 +192,16 @@ live:
 | `configs/scenarios/all-reme.json` | live | `data/memory-lifecycle-2026-11-22/` | `reme` | ReMe block of the all-size live run (`reme_file` sidecar, no `mem0_file`/`ledgermind_file`); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-hindsight.json` | live | `data/memory-lifecycle-2026-11-22/` | `hindsight` | Hindsight run on the current corpus (`hindsight_file` sidecar); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-cognee.json` | live | `data/memory-lifecycle-2026-11-22/` | `cognee` | Cognee run on the current corpus (`cognee_file` sidecar); `budget_cap_usd` 10.0. |
+| `configs/scenarios/all-supermemory.json` | live | `data/memory-lifecycle-2026-11-22/` | `supermemory` | Supermemory Local run on the current corpus (`supermemory_file` sidecar). |
+| `configs/scenarios/all-graphiti.json` | live | `data/memory-lifecycle-2026-11-22/` | `graphiti` | Graphiti run on the current corpus (`graphiti_file` sidecar); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-langmem.json` | live | `data/memory-lifecycle-2026-11-22/` | `langmem` | LangMem run on the current corpus (`langmem_file` sidecar); `budget_cap_usd` 3.0. |
 
 The block configs (`all-baselines.json`, `all-mem0.json`,
 `all-ledgermind.json`, `all-reme.json`) split the six-arm `all.json` run
 by arm group so each block can be launched (and budgeted) separately;
-`all-hindsight.json`, `all-cognee.json` and `all-langmem.json` run the
-newest arms, which `all.json` and `mini.json` do not include yet. All the configs
+`all-hindsight.json`, `all-cognee.json`, `all-supermemory.json`,
+`all-graphiti.json` and `all-langmem.json` run the newest arms, which
+`all.json` and `mini.json` do not include yet. All eleven configs
 declare `workers` and `budget_cap_usd` explicitly in the scenario file
 (a scenario-level `generation_concurrency` is a retired knob that the
 runner ignores; LedgerMind's own sidecar still sets it), and set `judge_enabled: true` there;
@@ -239,6 +256,51 @@ it to `.env` (git-ignored), edit it, and load it with
 belong in those token files or in the key variables named in the
 configs, never in a tracked file.
 
+### Supermemory setup
+
+The `supermemory` arm runs Supermemory Local, the developer's
+self-hosted server, and the plugin's own hook scripts with `node`.
+Nothing is installed into your real `~/.codex` and no Supermemory
+account or cloud key is needed. Each run starts one server on
+`127.0.0.1` with a fresh data directory under the run's output folder;
+each scenario family gets its own throwaway `HOME` with the plugin's
+`~/.codex/supermemory.json` (installer defaults plus `baseUrl` and
+`apiVersion: "v5"`, as the plugin README's "Configure local REST"
+says) and its own container tag, so families never read each other's
+memory. Writes go only to that canonical container; the plugin's reads
+also consult legacy tags derived from the git-root cwd path, which the
+harness keeps empty (unique per-family cwd with git discovery ceiled
+at the run workdir) — still use a dedicated Supermemory account/key
+whenever the plugin is pointed at any non-local or shared server.
+
+1. Install Supermemory Local 0.0.9. Either use the developer's
+   installer (`npx supermemory local`, or
+   `curl -fsSL https://supermemory.ai/install | bash`), which puts the
+   binary at `~/.supermemory/bin/supermemory-server`, or download
+   `supermemory-server-<platform>` from the `server-v0.0.9` release on
+   GitHub and point `SUPERMEMORY_SERVER_BIN` at it. The binary's sha256
+   is pinned per platform in `configs/supermemory.json`, so another
+   version fails at server start (`verify_binary` checks the pin when
+   the local server starts).
+2. Unpack the pinned plugin release into `SUPERMEMORY_PLUGIN_ROOT` and
+   keep the tarball next to it (its digest is checked):
+
+   ```bash
+   mkdir -p ~/Проекты/codex-supermemory-1.2.1 && cd ~/Проекты/codex-supermemory-1.2.1
+   npm pack codex-supermemory@1.2.1
+   tar xzf codex-supermemory-1.2.1.tgz --strip-components=1
+   ```
+
+3. The memory model uses the run's own provider key (`MODEL_API_KEY`
+   or `meta_token`), through the metering proxy. The server's built-in
+   embedding model downloads once into `SUPERMEMORY_MODEL_CACHE_DIR`
+   (default `~/.supermemory/models`) on the first run.
+4. Run `python3 tools/run_session_baselines.py --config configs/scenarios/all-supermemory.json`.
+
+The server prints its own API key when it starts; memroi reads it from
+that banner, keeps it in memory only and redacts it from the server
+log.
+
 ## Hooks
 
 A scenario config may reference a hook registry with `hooks_file`
@@ -286,7 +348,7 @@ operator code — no sandbox is promised. See
 
 - `harness/session_action_baselines.py` — protocol, backends,
   simulator, scoring, metrics, bundles, verifier.
-- `harness/{mem0_oss,ledgermind,reme,hindsight,cognee,langmem}_backend.py` —
+- `harness/{mem0_oss,ledgermind,reme,hindsight,cognee,graphiti,supermemory,langmem}_backend.py` —
   the external memory arms (plus `*_server.py` helpers for the out-of-process arms).
 - `harness/session_action_judge.py` — the semantic judge overlay.
 - `harness/session_action_providers.py` — recording mock and live
@@ -298,10 +360,12 @@ operator code — no sandbox is promised. See
   that replays a bundle and re-derives its score-bearing evaluations
   and metrics.
 - `configs/provider.json` — the one model/provider preset;
-  `configs/scenarios/*.json` — the canonical run configs
+  `configs/scenarios/*.json` — the eleven canonical run configs
   (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,
   `all-ledgermind.json`, `all-reme.json`, `all-hindsight.json`,
-  `all-cognee.json`) referencing it via `provider_file`;
+  `all-cognee.json`, `all-supermemory.json`, `all-graphiti.json`,
+  `all-langmem.json`)
+  referencing it via `provider_file`;
   `configs/<arm>.json` — the external arms' sidecar templates.
   Launching
   is always `--config <one file>`.
