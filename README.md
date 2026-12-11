@@ -116,6 +116,13 @@ Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl`, and
 `verify_action_bundle` verifier in
 `harness/session_action_baselines.py`.
 
+To compare arms, `python tools/summarize_run.py <out_dir>/<name>`
+writes `summary.json` beside the arm bundles and prints, per arm,
+probes passed, fields correct, cost, cost per passed probe and per
+correct field, and cost relative to `raw_history`. An arm whose metrics
+say its memory calls were not fully priced (mem0 extraction today) is
+marked, because its cost is only a lower bound.
+
 Launching is always `--config <one file>` — there are no other CLI
 arguments. Exactly six canonical scenario configs are shipped, all of
 them live on the current corpus:
@@ -215,6 +222,8 @@ operator code — no sandbox is promised. See
 - `harness/session_action_providers.py` — recording mock and live
   Chat Completions providers, budget guard, quota limiter.
 - `tools/run_session_baselines.py` — the only runner.
+- `harness/run_summary.py`, `tools/summarize_run.py` — cross-arm
+  accuracy and cost summary of a finished run.
 - `configs/provider.json` — the one model/provider preset;
   `configs/scenarios/*.json` — the six canonical run configs
   (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,
