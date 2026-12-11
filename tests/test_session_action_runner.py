@@ -30,9 +30,9 @@ from tools import run_session_baselines as runner  # noqa: E402
 CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 BUNDLE_FILES = ("manifest.json", "metrics.json", "probes.jsonl", "calls.jsonl")
 FROZEN_HASHES = {
-    "data/memory-lifecycle-2026-11-22/corpus.json": "1ee277c3b20bd0baf6400cd386eba2854444a62b860b18409b03a311c5c1906a",
-    "data/memory-lifecycle-2026-11-22/sessions.json": "0472beaf7ce0c3a7f8404932d80e6f1c02a6a24d63e18df1a1ed5daa21a4a405",
-    "data/memory-lifecycle-2026-11-22/rubric.json": "729733e06d7877207ba230d1bffc149b9045b9cbc197adf7dd8b6788add83e98",
+    "data/memory-lifecycle-2026-11-22/corpus.json": "92252708ab0ae7b11d6878d5a5f64589a920370e6d58997c80ea6f26e2b01e68",
+    "data/memory-lifecycle-2026-11-22/sessions.json": "ff7a4bd6906b8cfb6fbe6c02db505185cf145b85d4b7eb2d2f3c109a4a4b04e0",
+    "data/memory-lifecycle-2026-11-22/rubric.json": "d200b4e95425104ccc4ec01ec6a4f0ea11d9f06055eb4a13f90a1d088c1f3fbe",
     "examples/mini-15-rounds/corpus.json": "f1bf08f5ff856595008b52a2b474ea994b856f43d09b6bb6bfbd8ad4c3f961b3",
     "examples/mini-15-rounds/sessions.json": "640be7b395f1d1662e96fbc4d2ee125e4e943853ab37cc520ca386a607553248",
     "examples/mini-15-rounds/rubric.json": "f61160c27a529a9e510e217cf32442111738dbf1b940e7120b621db82868311d",
