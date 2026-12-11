@@ -526,6 +526,37 @@ def test_verify_plugin_root_accepts_matching_files(tmp_path) -> None:
     assert cm.verify_plugin_root(resolved) == TIMEOUTS
 
 
+def test_tarball_path_follows_the_unpacked_layout(tmp_path) -> None:
+    canonical = dataclasses.replace(
+        _resolved(), plugin_root=str(tmp_path / "pkgdir" / "package" / "plugin")
+    )
+    assert cm.tarball_path_for(canonical) == (
+        tmp_path / "pkgdir" / "claude-mem-17.3.5.tgz"
+    )
+    custom = dataclasses.replace(_resolved(), plugin_root=str(tmp_path / "plugin"))
+    assert cm.tarball_path_for(custom) == tmp_path / "claude-mem-17.3.5.tgz"
+
+
+def test_verify_plugin_root_rejects_a_wrong_tarball(tmp_path) -> None:
+    root, pins = _fake_plugin(tmp_path)
+    resolved = dataclasses.replace(_resolved(), plugin_root=str(root), file_sha256=pins)
+    tarball = cm.tarball_path_for(resolved)
+    tarball.write_bytes(b"not the pinned claude-mem tarball")
+    with pytest.raises(SessionActionError, match="npm tarball"):
+        cm.verify_plugin_root(resolved)
+
+
+def test_verify_plugin_root_accepts_the_matching_tarball(tmp_path) -> None:
+    root, pins = _fake_plugin(tmp_path)
+    resolved = dataclasses.replace(_resolved(), plugin_root=str(root), file_sha256=pins)
+    tarball_bytes = b"fake pinned tarball"
+    (cm.tarball_path_for(resolved)).write_bytes(tarball_bytes)
+    resolved = dataclasses.replace(
+        resolved, tarball_sha256=hashlib.sha256(tarball_bytes).hexdigest()
+    )
+    assert cm.verify_plugin_root(resolved) == TIMEOUTS
+
+
 def test_verify_plugin_root_rejects_changed_file_and_missing_root(tmp_path) -> None:
     root, pins = _fake_plugin(tmp_path)
     resolved = dataclasses.replace(_resolved(), plugin_root=str(root), file_sha256=pins)

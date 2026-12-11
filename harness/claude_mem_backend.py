@@ -12,8 +12,12 @@ What the adapter does, and why it is the product's own path:
 
 - **Pins.** npm ``claude-mem`` 17.3.5. ``configs/claude_mem.json`` pins
   the tarball sha256 and the sha256 of every plugin file the adapter
-  runs (worker bundle, bun runner, Codex hook registration), so a
-  different build fails at prepare instead of silently running.
+  runs (worker bundle, bun runner, Codex hook registration). The file
+  pins are checked at prepare, so a different build fails there
+  instead of silently running; the tarball pin is checked at prepare
+  too when the tarball is present at its expected path beside the
+  unpacked tree (absent ⇒ recorded in the manifest only, with the
+  unpacked files' own pins still enforced).
 - **One install per family.** Each scenario family gets its own HOME,
   ``CLAUDE_MEM_DATA_DIR`` and worker port: one local claude-mem install
   per scenario, like one developer machine per project. The worker is
@@ -286,6 +290,7 @@ class ResolvedClaudeMemConfig:
                 "version": self.version,
                 "license": self.license,
                 "tarball_sha256": self.tarball_sha256,
+                "tarball_path": str(tarball_path_for(self)),
                 "file_sha256": dict(sorted(self.file_sha256.items())),
             },
             "llm": {
@@ -473,11 +478,31 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def tarball_path_for(resolved: ResolvedClaudeMemConfig) -> Path:
+    """Where the pinned npm tarball is expected next to the unpacked tree.
+
+    Canonical layout (see docs/CLAUDE_MEM.md): the tarball sits beside
+    the ``package`` directory that holds ``plugin`` — plugin root
+    ``<dir>/package/plugin`` ⇒ tarball ``<dir>/claude-mem-<version>.tgz``.
+    A custom plugin root without that shape expects the tarball beside
+    the root itself.
+    """
+
+    root = Path(resolved.plugin_root)
+    base = root.parent.parent if root.parent.name == "package" else root.parent
+    return base / f"claude-mem-{resolved.version}.tgz"
+
+
 def verify_plugin_root(resolved: ResolvedClaudeMemConfig) -> dict[str, float]:
     """Check every pinned plugin file; return the shipped hook timeouts (s).
 
     The timeouts are the ones ``codex-hooks.json`` registers with Codex
-    (Codex kills a hook that runs longer), read per event.
+    (Codex kills a hook that runs longer), read per event. The npm
+    tarball pin is also enforced here when the tarball is present at
+    its expected path (``tarball_path_for``): a present-but-wrong
+    tarball stops prepare before any worker starts. An absent tarball
+    is not an error — the unpacked files carry their own pins below —
+    and the pin stays recorded in the manifest either way.
     """
 
     root = Path(resolved.plugin_root)
@@ -487,6 +512,14 @@ def verify_plugin_root(resolved: ResolvedClaudeMemConfig) -> dict[str, float]:
             f"claude-mem {resolved.version} npm tarball and point "
             "CLAUDE_MEM_PLUGIN_ROOT at its package/plugin directory)"
         )
+    tarball = tarball_path_for(resolved)
+    if tarball.is_file():
+        actual_tarball = _sha256_file(tarball)
+        if actual_tarball != resolved.tarball_sha256:
+            raise SessionActionError(
+                f"claude_mem: npm tarball {tarball} sha256 {actual_tarball} "
+                f"does not match the pin {resolved.tarball_sha256}"
+            )
     for name, expected in sorted(resolved.file_sha256.items()):
         path = root / name
         if not path.is_file():
@@ -1965,6 +1998,7 @@ __all__ = [
     "prefetch_chroma",
     "resolve_claude_mem_secret",
     "session_id_for",
+    "tarball_path_for",
     "validate_claude_mem_config",
     "verify_plugin_root",
 ]

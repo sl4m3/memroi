@@ -12,6 +12,13 @@ route to the run's model endpoint (plus the one-time Chroma download below).
 
 - npm `claude-mem` **17.3.5**, tarball sha256
   `430e03e7b0f57a3ec1433172e077d9c5019229913ec2ac2b6651e23706514e7c`.
+  The tarball pin is enforced at prepare when the tarball is present
+  at its expected path beside the unpacked tree
+  (`<dir>/claude-mem-17.3.5.tgz` next to `package/`; see Setup) — a
+  present-but-wrong tarball stops the run before any worker starts.
+  When the tarball is absent (only the unpacked tree was kept) the
+  pin is recorded in the manifest only, and the four plugin-file pins
+  below are the enforced integrity check.
 - sha256 of every plugin file the adapter runs, checked at prepare:
   `scripts/worker-service.cjs`, `scripts/bun-runner.js`,
   `scripts/mcp-server.cjs`, `hooks/codex-hooks.json`
