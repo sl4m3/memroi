@@ -67,7 +67,15 @@ External memory systems (live only; each has a sidecar template in
 - `hindsight` — Hindsight coding-agent plugin with its native transcript
   feeding, pinned images (`configs/hindsight.json`);
 - `cognee` — Cognee Codex plugin with PostToolUse feeding and a delayed
-  cognify barrier, pinned image (`configs/cognee.json`).
+  cognify barrier, pinned image (`configs/cognee.json`);
+- `supermemory` — the official `codex-supermemory` plugin (1.2.1, pinned
+  hook digests) against the hosted Supermemory API v5: the plugin's own
+  Stop hook saves each turn, the barrier waits for Supermemory's own
+  processing and dreaming, and each probe reads the plugin's SessionStart
+  profile and UserPromptSubmit recall in a fresh session
+  (`configs/supermemory.json`). Supermemory bills its own extraction to
+  your account; memroi cannot meter it, so the arm's cost is a lower
+  bound.
 
 The built-in arms keep the benchmark runnable with no keys and no
 services. Deferred axes and the leaderboard model are sketched in
@@ -160,7 +168,7 @@ say its memory calls were not fully priced (mem0 extraction today) is
 marked, because its cost is only a lower bound.
 
 Launching is always `--config <one file>` — there are no other CLI
-arguments. Eight canonical scenario configs are shipped, all of them
+arguments. Nine canonical scenario configs are shipped, all of them
 live:
 
 | Config | Mode | Corpus | Arms | Purpose |
@@ -173,12 +181,14 @@ live:
 | `configs/scenarios/all-reme.json` | live | `data/memory-lifecycle-2026-11-22/` | `reme` | ReMe block of the all-size live run (`reme_file` sidecar, no `mem0_file`/`ledgermind_file`); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-hindsight.json` | live | `data/memory-lifecycle-2026-11-22/` | `hindsight` | Hindsight run on the current corpus (`hindsight_file` sidecar); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-cognee.json` | live | `data/memory-lifecycle-2026-11-22/` | `cognee` | Cognee run on the current corpus (`cognee_file` sidecar); `budget_cap_usd` 10.0. |
+| `configs/scenarios/all-supermemory.json` | live | `data/memory-lifecycle-2026-11-22/` | `supermemory` | Supermemory run on the current corpus (`supermemory_file` sidecar); `budget_cap_usd` 3.0 covers the agent and judge only. |
 
 The block configs (`all-baselines.json`, `all-mem0.json`,
 `all-ledgermind.json`, `all-reme.json`) split the six-arm `all.json` run
 by arm group so each block can be launched (and budgeted) separately;
-`all-hindsight.json` and `all-cognee.json` run the two newest arms,
-which `all.json` and `mini.json` do not include yet. All eight configs
+`all-hindsight.json`, `all-cognee.json` and `all-supermemory.json` run
+the newest arms, which `all.json` and `mini.json` do not include yet.
+All nine configs
 declare `workers` and `budget_cap_usd` explicitly in the scenario file
 (a scenario-level `generation_concurrency` is a retired knob that the
 runner ignores; LedgerMind's own sidecar still sets it), and set `judge_enabled: true` there;
@@ -233,6 +243,33 @@ it to `.env` (git-ignored), edit it, and load it with
 belong in those token files or in the key variables named in the
 configs, never in a tracked file.
 
+### Supermemory setup
+
+The `supermemory` arm runs the plugin's own hook scripts with `node`;
+nothing is installed into your real `~/.codex`. Each scenario family
+gets its own throwaway `HOME` with the installer's
+`~/.codex/supermemory.json` and `hooks.json`, and its own container tag,
+so families never read each other's memory.
+
+1. Unpack the pinned plugin release into `SUPERMEMORY_PLUGIN_ROOT` and
+   keep the tarball next to it (its digest is checked):
+
+   ```bash
+   mkdir -p ~/Проекты/codex-supermemory-1.2.1 && cd ~/Проекты/codex-supermemory-1.2.1
+   npm pack codex-supermemory@1.2.1
+   tar xzf codex-supermemory-1.2.1.tgz --strip-components=1
+   ```
+
+2. Put a Supermemory API key in `SUPERMEMORY_CODEX_API_KEY`, or in
+   `supermemory.token` inside `MEMROI_SECRETS_DIR`. A dedicated
+   Supermemory account is best: the plugin also reads the account's
+   user-level memories, and every run writes to your Supermemory cloud.
+3. Run `python3 tools/run_session_baselines.py --config configs/scenarios/all-supermemory.json`.
+
+To use Supermemory's local server instead (`npx supermemory local`),
+set `service.base_url` in `configs/supermemory.json` to its
+`http://localhost` address.
+
 ## Hooks
 
 A scenario config may reference a hook registry with `hooks_file`
@@ -280,7 +317,7 @@ operator code — no sandbox is promised. See
 
 - `harness/session_action_baselines.py` — protocol, backends,
   simulator, scoring, metrics, bundles, verifier.
-- `harness/{mem0_oss,ledgermind,reme,hindsight,cognee}_backend.py` —
+- `harness/{mem0_oss,ledgermind,reme,hindsight,cognee,supermemory}_backend.py` —
   the external memory arms (plus `*_server.py` helpers for the out-of-process arms).
 - `harness/session_action_judge.py` — the semantic judge overlay.
 - `harness/session_action_providers.py` — recording mock and live
@@ -292,10 +329,10 @@ operator code — no sandbox is promised. See
   that replays a bundle and re-derives its score-bearing evaluations
   and metrics.
 - `configs/provider.json` — the one model/provider preset;
-  `configs/scenarios/*.json` — the eight canonical run configs
+  `configs/scenarios/*.json` — the nine canonical run configs
   (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,
   `all-ledgermind.json`, `all-reme.json`, `all-hindsight.json`,
-  `all-cognee.json`) referencing it via `provider_file`;
+  `all-cognee.json`, `all-supermemory.json`) referencing it via `provider_file`;
   `configs/<arm>.json` — the external arms' sidecar templates.
   Launching
   is always `--config <one file>`.

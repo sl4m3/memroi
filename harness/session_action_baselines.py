@@ -2021,6 +2021,18 @@ def build_manifest(
         manifest["cognee"] = (
             dict(cognee_block) if isinstance(cognee_block, Mapping) else {}
         )
+    if config.get("supermemory_file_sha256"):
+        manifest["supermemory_file_sha256"] = str(config["supermemory_file_sha256"])
+        manifest["supermemory_config_digest"] = str(
+            config.get("supermemory_config_digest") or ""
+        )
+        manifest["supermemory_plugin_sha256"] = str(
+            config.get("supermemory_plugin_sha256") or ""
+        )
+        supermemory_block = config.get("supermemory")
+        manifest["supermemory"] = (
+            dict(supermemory_block) if isinstance(supermemory_block, Mapping) else {}
+        )
     if config.get("judge_enabled"):
         from .session_action_judge import judge_manifest_block
 
@@ -2223,6 +2235,14 @@ def aggregate_metrics(
         metrics["costs"]["memory_cost_status"] = (
             "metered_gateway_jev_telemetry" if arm == "ledgermind" else "metered_proxy"
         )
+    if arm == "supermemory" and memory_stats is not None:
+        # Supermemory processes and bills memory inside its own service
+        # (account behind the API key); nothing of it passes the run's
+        # gateway. The run cost is agent + judge only and is reported as
+        # a lower bound (run_summary marks the status incomplete).
+        metrics["costs"]["memory_cost_usd"] = None
+        metrics["costs"]["agent_and_judge_cost_usd"] = round(float(cost_usd), 8)
+        metrics["costs"]["memory_cost_status"] = "vendor_billed_unmetered"
     return metrics
 
 
@@ -2475,6 +2495,28 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         cognee_block = manifest.get("cognee")
         if cognee_block is not None and not isinstance(cognee_block, Mapping):
             errors.append("manifest cognee is not an object")
+    # Additive supermemory checks: only branch on supermemory keys, so
+    # bundles without the supermemory arm verify exactly as before.
+    if "supermemory_file_sha256" in manifest:
+        digest_value = manifest.get("supermemory_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest supermemory_file_sha256 is not a 64-hex digest")
+        for digest_key in ("supermemory_config_digest", "supermemory_plugin_sha256"):
+            config_digest = manifest.get(digest_key)
+            if config_digest is not None:
+                core = (
+                    config_digest[len("sha256:") :]
+                    if isinstance(config_digest, str)
+                    and config_digest.startswith("sha256:")
+                    else config_digest
+                )
+                if not (isinstance(core, str) and hex_digest.match(core)):
+                    errors.append(f"manifest {digest_key} is not a sha256 digest")
+        supermemory_block = manifest.get("supermemory")
+        if supermemory_block is not None and not isinstance(
+            supermemory_block, Mapping
+        ):
+            errors.append("manifest supermemory is not an object")
     # Additive semantic-judge checks (protocol stays v5, rubric stays v3):
     # only branch on the manifest judge block / per-probe judge keys, so
     # literal bundles verify exactly as before.

@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "plugin": {
+    "root": "${SUPERMEMORY_PLUGIN_ROOT:-~/Проекты/codex-supermemory-1.2.1}",
+    "package": "codex-supermemory",
+    "version": "1.2.1",
+    "tarball_sha256": "e15201e2c53ba12764b052334096b89cf217a0b8c56bef8194c875cb8a2a9607",
+    "package_json_sha256": "8490fe32fd88ecd297d9b6d12fbb50bcebd5bfdcfda0d44c310a6890b90040a8",
+    "entrypoints": {
+      "session_start": "dist/hooks/session-start.js",
+      "user_prompt_submit": "dist/hooks/recall.js",
+      "stop": "dist/hooks/flush.js"
+    },
+    "entrypoint_sha256": {
+      "session_start": "8f2364aaa78ef99b2f61ff6359de8ce5558f6a0451cb2dca6e30f348bbbb29fe",
+      "user_prompt_submit": "1be1ca17eea67f2cdead3f76b15833e6fd5358dccb3d04cd399ac715083f604e",
+      "stop": "19f1df32a2b5bb17edf80790eeb59fff40103d36190815f07abbba7823c0a521"
+    },
+    "node": "/usr/bin/node"
+  },
+  "service": {
+    "base_url": "https://api.supermemory.ai",
+    "api_version": "v5",
+    "api_key_env": "SUPERMEMORY_CODEX_API_KEY",
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/supermemory.token"
+  },
+  "plugin_config": {
+    "recallMode": "direct",
+    "captureEveryNTurns": 0
+  },
+  "limits": {
+    "max_rounds_per_probe": 240,
+    "max_rounds_per_run": 4000,
+    "hook_timeout_s": 60,
+    "stop_timeout_s": 60,
+    "stop_attempts": 2,
+    "barrier_timeout_s": 1800,
+    "poll_interval_s": 5.0,
+    "settle_s": 10,
+    "status_timeout_s": 30
+  }
+}
