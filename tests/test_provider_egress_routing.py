@@ -48,6 +48,7 @@ CORE_KEY = "core-key-for-test-only"
 
 class FakeUpstream(BaseHTTPRequestHandler):
     seen_auth: list[str] = []
+    seen_bodies: list[dict] = []
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
@@ -55,7 +56,11 @@ class FakeUpstream(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         type(self).seen_auth.append(self.headers.get("Authorization") or "")
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        raw = self.rfile.read(length)
+        try:
+            type(self).seen_bodies.append(json.loads(raw or b"{}"))
+        except ValueError:
+            type(self).seen_bodies.append({})
         payload = {
             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
@@ -71,6 +76,7 @@ class FakeUpstream(BaseHTTPRequestHandler):
 @pytest.fixture()
 def upstream():
     FakeUpstream.seen_auth = []
+    FakeUpstream.seen_bodies = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstream)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -477,3 +483,124 @@ def test_gateway_routes_share_one_port_identity(tmp_path, monkeypatch):
         assert all(p.limiter is bucket for p in routes.values())
     finally:
         gateway.stop()
+
+
+def test_apply_routing_sends_mem0_to_its_own_route_when_registered():
+    mem0_cfg = _resolved_mem0()
+    config: dict = {"base_url": ORIGINAL_UPSTREAM, "_mem0_config": mem0_cfg}
+
+    class _FakeGateway:
+        routes = {"runner": object(), "mem0": object()}
+
+        @staticmethod
+        def host_route_url(name: str) -> str:
+            return f"http://127.0.0.1:41001/{name}/v1"
+
+    runner._apply_provider_egress_routing(config, _FakeGateway(), False)  # type: ignore[arg-type]
+    assert config["base_url"] == "http://127.0.0.1:41001/runner/v1"
+    assert config["_mem0_config"].llm_base_url == "http://127.0.0.1:41001/mem0/v1"
+
+
+def test_mem0_route_proxy_applies_the_one_memory_reasoning_effort(
+    tmp_path, upstream, monkeypatch
+):
+    monkeypatch.setenv("TEST_EGRESS_MEM0_KEY", MEM0_KEY)
+    base = f"http://127.0.0.1:{upstream.server_address[1]}/v1"
+    bucket = ProviderQuotaLimiter(rpm=150, tpm=3_000_000)
+    config = {
+        "base_url": ORIGINAL_UPSTREAM,
+        "out_dir": str(tmp_path),
+        "name": "egress-test",
+        "input_rate_usd_per_million": 0.07,
+        "cached_input_rate_usd_per_million": 0.002,
+        "output_rate_usd_per_million": 0.35,
+        "memory_reasoning_effort": "minimal",
+        "_mem0_config": dataclasses.replace(_resolved_mem0(), llm_base_url=base),
+    }
+    proxy = runner._make_mem0_route_proxy(config, bucket)
+    gateway = GatewayProxy({"mem0": proxy})
+    gateway.start()
+    try:
+        assert proxy.limiter is bucket and proxy.route_name == "mem0"
+        status, _body = _post_url(
+            f"{gateway.host_route_url('mem0')}/chat/completions", MEM0_KEY
+        )
+        assert status == 200
+        assert FakeUpstream.seen_auth == [f"Bearer {MEM0_KEY}"]
+        assert FakeUpstream.seen_bodies[-1]["reasoning_effort"] == "minimal"
+    finally:
+        gateway.stop()
+
+
+def test_ledgermind_core_route_applies_the_one_memory_reasoning_effort(
+    tmp_path, upstream, monkeypatch
+):
+    monkeypatch.setenv("TEST_EGRESS_CORE_KEY", CORE_KEY)
+    base = f"http://127.0.0.1:{upstream.server_address[1]}/v1"
+    bucket = ProviderQuotaLimiter(rpm=150, tpm=3_000_000)
+    lm_cfg = dataclasses.replace(_resolved_ledgermind(), generation_base_url=base)
+    config = {
+        "base_url": ORIGINAL_UPSTREAM,
+        "out_dir": str(tmp_path),
+        "name": "egress-test",
+        "input_rate_usd_per_million": 0.07,
+        "cached_input_rate_usd_per_million": 0.002,
+        "output_rate_usd_per_million": 0.35,
+        "memory_reasoning_effort": "minimal",
+        "_ledgermind_config": lm_cfg,
+    }
+    proxy = runner._make_ledgermind_core_route_proxy(config, bucket)
+    gateway = GatewayProxy({"ledgermind-core": proxy})
+    gateway.start()
+    try:
+        status, _body = _post_url(
+            f"{gateway.host_route_url('ledgermind-core')}/chat/completions", CORE_KEY
+        )
+        assert status == 200
+        assert FakeUpstream.seen_bodies[-1]["reasoning_effort"] == "minimal"
+    finally:
+        gateway.stop()
+
+
+def test_ledgermind_generation_inherits_the_memory_reasoning_effort():
+    raw = _ledgermind_raw()
+    raw["generation"]["reasoning_effort"] = None
+    cfg = lmb.validate_ledgermind_config(
+        raw,
+        run_base_url=ORIGINAL_UPSTREAM,
+        run_model="muse-ember-1.1",
+        run_reasoning_effort="minimal",
+        run_language="en",
+    )
+    assert cfg.generation_reasoning_effort == "minimal"
+
+
+def test_shipped_ledgermind_config_pins_release_551():
+    raw = json.loads((ROOT / "configs" / "ledgermind.json").read_text(encoding="utf-8"))
+    assert raw["generation"]["reasoning_effort"] is None
+    assert raw["release"]["version"] == "5.5.1"
+    assert len(raw["release"]["bundle_sha256"]) == 64
+    assert raw["core_binary"].endswith("/bundle/bin/ledgermind-core")
+    assert raw["hook_binary"].endswith("/memroi-bin/ledgermind-integrations")
+    cfg = lmb.validate_ledgermind_config(
+        raw,
+        run_base_url=ORIGINAL_UPSTREAM,
+        run_model="muse-ember-1.1",
+        run_reasoning_effort="minimal",
+        run_language="en",
+    )
+    assert cfg.redacted_dict()["release"]["version"] == "5.5.1"
+
+
+def test_ledgermind_release_block_is_strict():
+    raw = _ledgermind_raw()
+    raw["release"] = {"version": "5.5.1", "bundle_sha256": "abc"}
+    with pytest.raises(Exception):
+        lmb.validate_ledgermind_config(
+            raw, run_base_url=ORIGINAL_UPSTREAM, run_model="m", run_language="en"
+        )
+    raw["release"] = {"version": "5.5.1", "bundle_sha256": "a" * 64, "extra": 1}
+    with pytest.raises(Exception):
+        lmb.validate_ledgermind_config(
+            raw, run_base_url=ORIGINAL_UPSTREAM, run_model="m", run_language="en"
+        )

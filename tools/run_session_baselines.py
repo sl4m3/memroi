@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from harness.session_action_baselines import (  # noqa: E402
+    reasoning_style,
     ContextOverflow,
     action_catalog,
     DEFAULT_LANGUAGE,
@@ -71,6 +72,7 @@ from harness.mem0_oss_backend import (  # noqa: E402
     validate_mem0_config,
 )
 from harness.ledgermind_backend import (  # noqa: E402
+    LEDGERMIND_CONTEXT_LIMIT,
     LEDGERMIND_INGEST_FORMAT,
     LEDGERMIND_RENDER_DEVIATION,
     LedgerMindBackend,
@@ -370,14 +372,12 @@ def load_config(path: str | Path) -> dict[str, Any]:
             run_route=(
                 str(config["route"]) if isinstance(config.get("route"), str) else None
             ),
+            # Memory-side LLM calls of every arm use the one
+            # provider.json ``memory_reasoning_effort``.
             run_reasoning_effort=(
-                str(config.get("agent_reasoning_effort"))
-                if config.get("agent_reasoning_effort") is not None
-                else (
-                    str(config["reasoning_effort"])
-                    if config.get("reasoning_effort") is not None
-                    else None
-                )
+                str(config.get("memory_reasoning_effort"))
+                if config.get("memory_reasoning_effort") is not None
+                else None
             ),
             run_language=str(config.get("language") or "") or None,
         )
@@ -402,7 +402,16 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "core_binary_sha256": "",
             "core_source": "",
             "profile": resolved_ledgermind.generation_profile,
-            "context_limit": int(config.get("top_k") or 8),
+            "context_limit": LEDGERMIND_CONTEXT_LIMIT,
+            # Public release the binaries come from (configs/ledgermind.json
+            # "release"; unpacked by tools/fetch_ledgermind_release.py).
+            "release": resolved_ledgermind.redacted_dict().get("release"),
+            "product_defaults": (
+                "context_limit=5 memories per prompt, reranker soft_budget=4096 "
+                "with selection_policy=adaptive_k and the jev resolution "
+                "decision are the shipped 5.5.1 defaults (model-defaults.json, "
+                "integrations lifecycle config), used as shipped"
+            ),
             "generation_concurrency": resolved_ledgermind.generation_concurrency,
             "secret_refs": {
                 "generation": "generation-api",
@@ -609,15 +618,16 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "embedding_cost_usd_per_million": 0.0,
             },
             "deviations": [
-                "dialogue-only post-filter: commentary/tool records are dropped before the plugin sees the transcript (the plugin itself retains commentary texts and tool-call action lines; system/tool-result texts never reach it either way)",
+                "native Codex transcript ingest: user texts, intermediate commentary, tool calls, tool results and the final assistant text are written to the rollout file as a real Codex session; what is retained is decided by the pinned plugin's own transcript reader (see render_deviation)",
                 "seed UserPromptSubmit fires with autoInject=none (the plugin default reflect would spend an LLM call per round on an injection the replay discards)",
-                "probe-fork uses autoInject=reflect (the pinned plugin 0.9.1 product default: server-side synthesis over the bank, exactly as on the owner's machine with the plugin installed; retry4's recall probe was a non-default ablation, superseded) with recallOptions types=[world,observation,experience], budget=mid, max_tokens=8192 (recallOptions apply on the plugin's reflect-fallback recall path; plugin default recalls observations only at low budget and misses world-only facts — measured in phase 0); fork-only latency accommodation: product default reflectTimeoutMs=15s is sized for a fast cloud, but the muse upstream here takes 2-10s per call times agent iterations, so synthesis over full banks timed out into the observations fallback in retry5 (superseded) — the fork sets reflectTimeoutMs=240000 (240s) and the harness raises only the fork UserPromptSubmit hook timeout to 300s; reflect mode unchanged, seeding timeouts unchanged",
+                "probe-fork uses autoInject=reflect (the pinned plugin 0.9.1 product default: server-side synthesis over the bank, exactly as on the owner's machine with the plugin installed; retry4's recall probe was a non-default ablation, superseded); recallOptions are left at the plugin defaults (no harness override of types/budget/max_tokens); the reflect answer is injected whole as the plugin delivers it and is clipped only at the shared memory_injection_budget_tokens=4096 (flagged per probe as reflect_clipped_to_budget); when reflect fails the plugin's recall fallback items are packed whole into the same budget with no harness top_k cap; fork-only latency accommodation: product default reflectTimeoutMs=15s is sized for a fast cloud, but the muse upstream here takes 2-10s per call times agent iterations, so synthesis over full banks timed out into the observations fallback in retry5 (superseded) — the fork sets reflectTimeoutMs=240000 (240s) and the harness raises only the fork UserPromptSubmit hook timeout to 300s; reflect mode unchanged, seeding timeouts unchanged",
                 "probe-fork never spawns Stop: writeTools=true (pinned-plugin product default), manageBankConfig=false; seed manageBankConfig=true configures the bank at SessionStart and seed writeTools=true too; seeding keeps autoInject=none (replay without a live agent) with autoSeed/git/survey off (no pre-existing git history/past sessions in the fork to import, past-session import would double-retain the transcript rounds, a survey spawn would bypass the gateway and make money unaccountable — on the owner's real machine seeding works for real, in the benchmark the bank starts empty for every arm alike)",
                 "pageTriggerType=manual: no cron page refreshes mutate the bank during a run",
-                "background seeding disabled verbatim in every synthesized plugin config (autoSeed=false, gitIngest=none, codebaseSurvey=false, surveyRefreshCommits=0) and --import-conversations is never used: dialogue-only ingest invariant (negative marker tests + positive git control in phase 0)",
+                "background seeding disabled verbatim in every synthesized plugin config (autoSeed=false, gitIngest=none, codebaseSurvey=false, surveyRefreshCommits=0) and --import-conversations is never used: the bank learns only from the scenario transcripts (negative marker tests + positive git control in phase 0)",
                 "autoUpdate=false and the pinned plugin runtime copy is used offline; no live npx install in the run",
                 "server mode self-hosted against the pinned local slim image only; cloud and daemon plugin modes are never used and no MCP server is registered in the harness (hook entrypoints only, no MCP tool calls)",
-                "reranker=rrf: no reranker model is loaded (deviation from the product default local reranker; a local model would be a second model copy in the contour)",
+                "reranker=cohere-compatible API pointed at the operator's running reranker (Qwen/Qwen3-Reranker-0.6B on 127.0.0.1:8768) through the /hindsight/ metering route's rerank leg: Hindsight ships a reranker on by default (product default provider=local loads its own model); the container cannot reach host loopback, so the proxy forwards /rerank to the host service and counts rerank_calls; the reranker itself is the product's own stage, only the model host differs",
+                "memory reasoning effort: the /hindsight/ route sets the run's single memory_reasoning_effort (configs/provider.json) on every LLM call in the provider's own request style; the original value is kept per-row in the ledger as reasoning_effort_original",
                 "embeddings go through the metering route to the local 127.0.0.1:8766 Nemotron (2048d); the proxy normalizes embedding encoding_format base64->float on that leg only (measured phase-0 G4 incompatibility, flagged per-row in the ledger as encoding_format_rewritten)",
                 'gateway on the hindsight route only normalizes tool_choice (required/none/named function choice -> auto) on the LLM leg: the Meta upstream supports only "auto" for tool_choice and answers 400 otherwise (measured: the pinned server\'s reflect agent sends tools with tool_choice="required"; the server retried the 400s and the plugin\'s reflect timeout degraded the probe to the recall fallback); the rewrite is flagged per-row in the ledger as tool_choice_rewritten/tool_choice_original (original value as a string or compact JSON) and every other route forwards bodies byte-for-byte; this extends the same route-scoped proxy normalization as encoding_format above',
                 "database is external pinned PostgreSQL with pgvectorscale/DiskANN (plain pgvector HNSW caps at 2000 dims < 2048 — measured phase-0 G5)",
@@ -714,8 +724,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "case C delayed cognify: per-round Stop writes the session cache only; the permanent graph learns each stage through the plugin manual session sync (sync-session-to-graph improve submit) issued by the stage barrier; the server improve is watermark-incremental per session",
                 "seed UserPromptSubmit lookup fires and its injection is discarded (the pinned plugin has no off switch for the lookup hook; the spend is embedding-only)",
                 "probe-fork is recall-only: SessionStart + UserPromptSubmit lookup with COGNEE_PLUGIN_RECALL_MODE=pinned, no prompt store and no Stop ever spawned; the fork uses its own host session id so it cannot read the seed session cache",
-                "recall shaping: the plugin lookup returns only_context HYBRID_COMPLETION text; the harness strips the status/header/credit preamble, splits [dataset <name>]-marked passages into items, caps at top_k=8 and packs whole items into memory_injection_budget_tokens=4096",
-                "plugin top_k is hardcoded to 5 in the pinned lookup hook (measured phase 0): the canonical cap of 8 therefore never binds above the plugin's own 5 — host-side cap applied anyway",
+                "recall shaping: the plugin lookup returns only_context HYBRID_COMPLETION text; the harness strips the status/header/credit preamble, splits [dataset <name>]-marked passages into items, keeps the plugin's own top_k=5 (recall.top_k in configs/cognee.json) and packs whole items into memory_injection_budget_tokens=4096",
+                "plugin top_k is hardcoded to 5 in the pinned lookup hook (measured phase 0): the arm uses that product value, the harness adds no cap of its own",
                 "plugin recall trim stays at product defaults as in real Codex life (passage 2000 chars / context 12000 chars / top_k 5): the harness sets no COGNEE_RECALL_PASSAGE_CHARS / COGNEE_RECALL_CONTEXT_CHARS overrides and does not reconfigure the plugin trim",
                 "plugin-native capture caps counted per segment (prompt_truncated >4000 chars, assistant_truncated >8000 bytes; corpus-wide measured in phase 0: 1 user segment over the prompt cap, 0 assistant over the byte cap); tool params are capped per-field at 4000 bytes and tool returns at 8000 bytes natively inside the plugin (tool_fed counts fed PostToolUse events; tool_stored/tool_buffered/tool_dropped_by_policy are harvested from the plugin hook.log)",
                 "embeddings via the /cognee/ metering route to the local 127.0.0.1:8766 Nemotron (openai_compatible, 2048d); the pinned engine sends encoding_format=float itself, so no proxy-side normalization on this route (phase-0 G2 ledger proof)",
@@ -2023,7 +2033,8 @@ def _make_ledgermind_backend(
         if workdir is not None
         else ledgermind_work_root(config, "ledgermind"),
         "budget_tokens": config["memory_injection_budget_tokens"],
-        "top_k": config["top_k"],
+        # The product's own lifecycle default (context_limit 5).
+        "top_k": LEDGERMIND_CONTEXT_LIMIT,
         "server": server,
         "run_token": run_token,
         "run_counter": run_counter,
@@ -2080,6 +2091,7 @@ def _make_reme_server(
             "run_token": run_token,
             "limiter": limiter,
             "gateway": gateway,
+            "memory_reasoning_effort": config.get("memory_reasoning_effort"),
         }
         try:
             parameters = list(inspect.signature(factory).parameters.values())
@@ -2106,6 +2118,7 @@ def _make_reme_server(
         rates=_reme_rates(config),
         limiter=limiter,
         gateway=gateway,
+        memory_reasoning_effort=config.get("memory_reasoning_effort"),
     )
 
 
@@ -2174,6 +2187,7 @@ def _make_hindsight_server(
             "run_token": run_token,
             "limiter": limiter,
             "gateway": gateway,
+            "memory_reasoning_effort": config.get("memory_reasoning_effort"),
         }
         try:
             parameters = list(inspect.signature(factory).parameters.values())
@@ -2199,6 +2213,7 @@ def _make_hindsight_server(
         rates=_hindsight_rates(config),
         limiter=limiter,
         gateway=gateway,
+        memory_reasoning_effort=config.get("memory_reasoning_effort"),
     )
 
 
@@ -2269,6 +2284,7 @@ def _make_cognee_server(
             "run_token": run_token,
             "limiter": limiter,
             "gateway": gateway,
+            "memory_reasoning_effort": config.get("memory_reasoning_effort"),
         }
         try:
             parameters = list(inspect.signature(factory).parameters.values())
@@ -2294,6 +2310,7 @@ def _make_cognee_server(
         rates=_cognee_rates(config),
         limiter=limiter,
         gateway=gateway,
+        memory_reasoning_effort=config.get("memory_reasoning_effort"),
     )
 
 
@@ -2315,7 +2332,8 @@ def _make_cognee_backend(
         if workdir is not None
         else cognee_work_root(config, "cognee"),
         "budget_tokens": config["memory_injection_budget_tokens"],
-        "top_k": config["top_k"],
+        # The plugin's own lookup top_k (hardcoded 5 in the pinned hook).
+        "top_k": getattr(config.get("_cognee_config"), "recall_top_k", config["top_k"]),
         "server": server,
         "run_token": run_token,
         "run_counter": run_counter,
@@ -3164,8 +3182,47 @@ def _make_ledgermind_core_route_proxy(
         limiter=bucket,
         accept_upstream_key_as_client=True,
         embedded=True,
+        reasoning_effort=config.get("memory_reasoning_effort"),
+        reasoning_style=reasoning_style(str(resolved.generation_base_url)),
     )
     return proxy
+
+
+def _make_mem0_route_proxy(
+    config: Mapping[str, Any], bucket: Any
+) -> MeteringProxy:
+    """Build the embedded gateway route proxy for mem0 extraction calls.
+
+    mem0 gets its own route (instead of sharing the agent/judge runner
+    route) so the one provider.json ``memory_reasoning_effort`` can be
+    applied to its LLM calls exactly as on every other memory arm.
+    Money still settles through the runner guard/gate as before.
+    """
+
+    mem0_cfg = config["_mem0_config"]
+    try:
+        key = resolve_secret(
+            mem0_cfg.llm_api_key_env, mem0_cfg.llm_api_key_token_file, "llm"
+        )
+    except Exception as exc:
+        raise SessionActionError(
+            f"provider egress proxy: cannot resolve the mem0 llm key: {exc}"
+        ) from exc
+    upstream = str(mem0_cfg.llm_base_url).rstrip("/")
+    return MeteringProxy(
+        upstream_llm_base_url=upstream,
+        upstream_embedding_base_url="",
+        llm_api_key=key,
+        embedding_api_key="",
+        rates=_reme_rates(config),
+        ledger_path=_egress_ledger_path(config, "mem0_proxy"),
+        client_api_key=key,
+        limiter=bucket,
+        accept_upstream_key_as_client=True,
+        embedded=True,
+        reasoning_effort=config.get("memory_reasoning_effort"),
+        reasoning_style=reasoning_style(upstream),
+    )
 
 
 def _apply_provider_egress_routing(
@@ -3190,7 +3247,9 @@ def _apply_provider_egress_routing(
         config["base_url"] = runner_url
     mem0_cfg = config.get("_mem0_config")
     if mem0_cfg is not None:
-        config["_mem0_config"] = dataclasses.replace(mem0_cfg, llm_base_url=runner_url)
+        routes = getattr(gateway, "routes", None) or {}
+        mem0_url = gateway.host_route_url("mem0") if "mem0" in routes else runner_url
+        config["_mem0_config"] = dataclasses.replace(mem0_cfg, llm_base_url=mem0_url)
     if core_routed:
         lm_cfg = config.get("_ledgermind_config")
         if lm_cfg is not None:
@@ -5643,6 +5702,8 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             routes["ledgermind-core"] = _make_ledgermind_core_route_proxy(
                 config, egress_bucket
             )
+        if "mem0_oss" in config["arms"] and config.get("_mem0_config") is not None:
+            routes["mem0"] = _make_mem0_route_proxy(config, egress_bucket)
         gateway = GatewayProxy(routes)
         gateway.start()
         _apply_provider_egress_routing(config, gateway, core_routed)

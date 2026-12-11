@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "hook_binary": "${LEDGERMIND_ROOT:-~/Проекты/ledgermind}/ledgermind/integrations/.venv/bin/ledgermind-integrations",
-  "local_python": "${LEDGERMIND_ROOT:-~/Проекты/ledgermind}/ledgermind-platform/lab/.venv/bin/python",
-  "core_binary": "${LEDGERMIND_ROOT:-~/Проекты/ledgermind}/ledgermind-platform/core/target/release/ledgermind-core",
+  "hook_binary": "${LEDGERMIND_RELEASE_DIR:-~/.cache/memroi/ledgermind-5.5.1}/memroi-bin/ledgermind-integrations",
+  "local_python": "${LEDGERMIND_RELEASE_DIR:-~/.cache/memroi/ledgermind-5.5.1}/memroi-bin/python",
+  "core_binary": "${LEDGERMIND_RELEASE_DIR:-~/.cache/memroi/ledgermind-5.5.1}/bundle/bin/ledgermind-core",
   "generation": {
     "profile": "memory_write_v5",
     "model": null,
     "base_url": null,
     "route": null,
-    "reasoning_effort": "minimal",
+    "reasoning_effort": null,
     "max_output_tokens": 16384,
     "api_key_env": "MODEL_API_KEY",
     "api_key_token_file": null
@@ -39,6 +39,11 @@
   "resolution_decision_api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/openrouter.token",
   "generation_concurrency": 50,
   "semantic_language": "en",
+  "release": {
+    "version": "5.5.1",
+    "source": "https://github.com/sl4m3/ledgermind/releases/tag/v5.5.1",
+    "bundle_sha256": "cf8301792cb236abe274e9ef4297d9f5eb005c50080600aea8af18337af83e56"
+  },
   "limits": {
     "max_rounds_per_probe": 240,
     "max_rounds_per_run": 4000,

@@ -16,7 +16,8 @@ route (or an owned ``MeteringProxy`` listener in autonomous use):
 the containers receive the proxy route URL and the proxy's dummy
 client key; real upstream credentials never leave the host process.
 Only the pinned slim image is used (no local embedding/reranker
-models); the reranker provider is ``rrf``.
+models): the product's Cohere-compatible reranker client is pointed,
+through the same route, at the operator's reranker service.
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ from harness.hindsight_backend import (
     resolve_secret,
 )
 from harness.metering_proxy import GatewayProxy, MeteringProxy
-from harness.session_action_baselines import SessionActionError
+from harness.session_action_baselines import SessionActionError, reasoning_style
 
 DockerRunner = Callable[[Sequence[str]], tuple[int, str, str]]
 
@@ -109,8 +110,10 @@ class HindsightServer:
         http_timeout_s: float = 30.0,
         limiter: Any | None = None,
         gateway: GatewayProxy | None = None,
+        memory_reasoning_effort: str | None = None,
     ) -> None:
         self.config = resolved
+        self._memory_reasoning_effort = memory_reasoning_effort
         self.workdir = Path(workdir).expanduser().resolve()
         self.run_token = str(run_token)
         self._rates = dict(rates) if rates else dict(_DEFAULT_RATES)
@@ -229,6 +232,15 @@ class HindsightServer:
             # route opts into the proxy-side normalization (flagged
             # per-row in the ledger as tool_choice_rewritten).
             normalize_tool_choice=True,
+            # One memory reasoning effort for every arm (provider.json).
+            reasoning_effort=self._memory_reasoning_effort,
+            reasoning_style=reasoning_style(cfg.llm_base_url),
+            # The product's own reranker client (Cohere-compatible)
+            # reaches the operator's reranker service through this hop:
+            # the container cannot reach host loopback directly.
+            upstream_rerank_url=(
+                cfg.reranker_endpoint if cfg.reranker_provider == "cohere" else None
+            ),
         )
         self.proxy_baseline0 = self.proxy.snapshot()
         if embedded:
@@ -303,6 +315,15 @@ class HindsightServer:
                 f"HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS={int(cfg.embedding_dimensions)}",
                 f"HINDSIGHT_API_EMBEDDINGS_MAX_INPUT_TOKENS={int(cfg.embedding_max_input_tokens)}",
                 f"HINDSIGHT_API_RERANKER_PROVIDER={cfg.reranker_provider}",
+                *(
+                    [
+                        f"HINDSIGHT_API_RERANKER_COHERE_BASE_URL={route_base}/rerank",
+                        f"HINDSIGHT_API_RERANKER_COHERE_MODEL={cfg.reranker_model}",
+                        f"HINDSIGHT_API_RERANKER_COHERE_API_KEY={self.proxy.client_api_key}",
+                    ]
+                    if cfg.reranker_provider == "cohere"
+                    else []
+                ),
                 f"HINDSIGHT_API_VECTOR_EXTENSION={cfg.vector_extension}",
                 f"HINDSIGHT_API_WORKER_ID=memroi-hs-{self.run_token}",
                 "HINDSIGHT_ENABLE_CP=false",

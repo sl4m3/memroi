@@ -30,7 +30,7 @@ from typing import Any
 
 from harness.metering_proxy import GatewayProxy, MeteringProxy
 from harness.reme_backend import ResolvedRemeConfig, resolve_secret
-from harness.session_action_baselines import SessionActionError
+from harness.session_action_baselines import SessionActionError, reasoning_style
 
 DockerRunner = Callable[[Sequence[str]], tuple[int, str, str]]
 
@@ -93,8 +93,10 @@ class RemeShardServer:
         http_timeout_s: float = 30.0,
         limiter: Any | None = None,
         gateway: GatewayProxy | None = None,
+        memory_reasoning_effort: str | None = None,
     ) -> None:
         self.config = resolved
+        self._memory_reasoning_effort = memory_reasoning_effort
         self.shard_index = int(shard_index)
         self.workdir = Path(workdir).expanduser().resolve()
         self.run_token = str(run_token)
@@ -187,6 +189,9 @@ class RemeShardServer:
             limiter=self._limiter,
             request_timeout_s=REME_PROXY_REQUEST_TIMEOUT_S,
             embedded=embedded,
+            # One memory reasoning effort for every arm (provider.json).
+            reasoning_effort=self._memory_reasoning_effort,
+            reasoning_style=reasoning_style(self.config.llm_base_url),
         )
         if embedded:
             assert self._gateway is not None
