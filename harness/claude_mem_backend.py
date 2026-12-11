@@ -775,7 +775,11 @@ def prefetch_chroma(
     paths = chroma_cache_paths(resolved)
     for key in ("uv", "python", "home"):
         paths[key].mkdir(parents=True, exist_ok=True)
-    if paths["model"].is_dir() and any(paths["model"].iterdir()):
+    # Readiness is the completion marker, written only after a full
+    # successful prefetch below — a non-empty model dir alone may be
+    # the debris of an interrupted download and is not "ready".
+    marker = paths["root"] / ".memroi-chroma-prefetch-complete"
+    if marker.is_file():
         return {
             "chroma_enabled": True,
             "prefetched": False,
@@ -791,10 +795,20 @@ def prefetch_chroma(
     argv = [uvx, *CHROMA_UVX_PINS, "python", "-I", "-c", _CHROMA_PREFETCH_CODE]
     run = runner or _subprocess_runner
     code, _out, err = run(argv, "", timeout=timeout, cwd=paths["home"], env=env)
-    if code != 0 or not paths["model"].is_dir():
+    if code != 0 or not paths["model"].is_dir() or not any(paths["model"].iterdir()):
         raise SessionActionError(
             f"claude_mem: Chroma prefetch failed (exit {code}): {err.strip()[-400:]}"
         )
+    marker_tmp = marker.with_suffix(".tmp")
+    marker_tmp.write_text(
+        json.dumps(
+            {"version": resolved.version, "pins": list(CHROMA_UVX_PINS)},
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    marker_tmp.replace(marker)
     return {"chroma_enabled": True, "prefetched": True, "cache": str(paths["root"])}
 
 
@@ -1438,6 +1452,14 @@ class ClaudeMemBackend:
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
+        # SIGTERM grace, then SIGKILL whatever survived (including
+        # respawns during shutdown, caught by the second scan).
+        self._sleep(0.5)
+        for pid in _stray_pids(marker):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
     def _stop_worker(self) -> None:
         try:
@@ -1620,7 +1642,12 @@ class ClaudeMemBackend:
             return {}
         try:
             counts: dict[str, int] = {}
-            for table in ("observations", "session_summaries", "pending_messages"):
+            for table in (
+                "observations",
+                "session_summaries",
+                "pending_messages",
+                "sdk_sessions",
+            ):
                 try:
                     row = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
                 except sqlite3.Error:
@@ -1931,7 +1958,9 @@ class ClaudeMemBackend:
                 "lines_kept": len(kept),
                 "omitted_count": omitted,
                 "truncated": truncated,
-                "read_only": counts_before == counts_after,
+                # Vacuous {} == {} (no DB, or no readable tables) is NOT
+                # read-only evidence: require actual counted rows.
+                "read_only": bool(counts_before) and counts_before == counts_after,
                 "db_counts": counts_after,
                 "duration_ms": round(duration, 3),
             },

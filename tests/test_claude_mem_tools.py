@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -408,6 +409,20 @@ def test_chroma_lag_is_busy_when_a_table_kind_is_unreadable(tmp_path) -> None:
     assert backend._idle_now() is False
 
 
+def test_recall_read_only_audit_counts_sdk_sessions(tmp_path) -> None:
+    backend, _ = _backend(tmp_path)
+    _chroma_db(backend.data_dir, observations=1, summaries=0, prompts=0)
+    memory = backend.recall("q")
+    assert memory.diagnostics["read_only"] is True
+    assert memory.diagnostics["db_counts"]["sdk_sessions"] == 1
+
+
+def test_recall_without_a_db_is_not_reported_read_only(tmp_path) -> None:
+    backend, _ = _backend(tmp_path)
+    memory = backend.recall("q")
+    assert memory.diagnostics["read_only"] is False
+
+
 def test_barrier_waits_for_chroma_to_index_every_row(tmp_path) -> None:
     worker = FakeWorker(None)
     backend, _ = _backend(tmp_path, worker=worker)
@@ -488,6 +503,58 @@ def test_prefetch_downloads_once_into_the_shared_cache(tmp_path, monkeypatch) ->
     assert len(seen) == 1
 
 
+def _prefetch_resolved(tmp_path: Path) -> cm.ResolvedClaudeMemConfig:
+    bundle = (
+        " ".join(
+            p
+            for p in cm.CHROMA_UVX_PINS
+            if not p.startswith("--") and "chroma-mcp" not in p
+        )
+        + ' "chroma-mcp" _X="0.2.6"'
+    )
+    root = _plugin_with_worker(tmp_path, f"spawn uvx {bundle}")
+    uvx = tmp_path / "bin" / "uvx"
+    uvx.parent.mkdir(exist_ok=True)
+    uvx.write_text("#!/bin/sh\n")
+    uvx.chmod(0o755)
+    return dataclasses.replace(
+        _resolved(),
+        plugin_root=str(root),
+        cache_dir=str(tmp_path / "cache"),
+        uvx=str(uvx),
+    )
+
+
+def _marker(resolved) -> Path:  # noqa: ANN001
+    return cm.chroma_cache_paths(resolved)["root"] / ".memroi-chroma-prefetch-complete"
+
+
+def test_prefetch_reruns_when_only_a_partial_model_dir_exists(tmp_path) -> None:
+    resolved = _prefetch_resolved(tmp_path)
+    model = cm.chroma_cache_paths(resolved)["model"]
+    model.mkdir(parents=True)
+    (model / "partial.bin").write_text("interrupted download debris")
+    calls: list[Any] = []
+
+    def runner(argv, stdin_text, *, timeout, cwd, env):  # noqa: ANN001
+        calls.append(argv)
+        (model / "model.onnx").write_text("m")
+        return 0, "", ""
+
+    assert cm.prefetch_chroma(resolved, runner=runner)["prefetched"] is True
+    assert len(calls) == 1
+    assert _marker(resolved).is_file()
+    assert cm.prefetch_chroma(resolved, runner=runner)["prefetched"] is False
+    assert len(calls) == 1
+
+
+def test_prefetch_failure_writes_no_completion_marker(tmp_path) -> None:
+    resolved = _prefetch_resolved(tmp_path)
+    with pytest.raises(SessionActionError, match="Chroma prefetch failed"):
+        cm.prefetch_chroma(resolved, runner=lambda *a, **k: (1, "", "boom"))
+    assert not _marker(resolved).exists()
+
+
 def test_prefetch_refuses_pins_the_worker_does_not_use(tmp_path) -> None:
     root = _plugin_with_worker(tmp_path, "spawn uvx chromadb==9.9.9")
     resolved = dataclasses.replace(
@@ -508,3 +575,22 @@ def test_stray_chroma_processes_are_found_by_their_data_dir(tmp_path) -> None:
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_reap_strays_kills_processes_that_ignore_sigterm(tmp_path) -> None:
+    backend, _ = _backend(tmp_path)
+    marker = str(backend.data_dir / "chroma")
+    code = (
+        "import signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "time.sleep(30)"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", code, "--data-dir", marker])
+    try:
+        assert proc.pid in cm._stray_pids(marker)
+        backend._reap_strays()
+        assert proc.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
