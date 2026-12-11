@@ -41,17 +41,17 @@ _DEFAULT_RATES: dict[str, float] = {
 }
 
 # Finite upstream timeout for per-shard ReMe metering proxies.
-# Justification (perround1+2 ledgers, 2554 completed LLM calls):
-# p50=2.6s, p95=9.8s, p99=18.1s, max=36.1s, zero calls over 60s.
-# The slowest observed completion streamed ~190 tok/s, so even a
-# legitimate max_tokens=16384 reply extrapolates to ~87s; 180s is
-# ~5x the observed max and ~2x that worst legitimate case, while
-# bounding a hung upstream call (which otherwise writes no ledger
-# row for up to the 900s proxy default and stalls the service job
-# past the stage barrier deadline). Runner/core egress proxies keep
-# the 900s default: their clients apply their own timeouts and no
-# hangs were observed there.
-REME_PROXY_REQUEST_TIMEOUT_S = 180.0
+# ReMe ships parameters.max_tokens=65536 (reme/config/default.yaml,
+# v0.4.2.3) and the arm now uses that factory value. The slowest
+# completion observed on this endpoint streamed ~127 tok/s (shard-9
+# ledger of the ledgermind-reme run: 16384 tokens in 128.8 s), so a
+# legitimate 65536-token reply needs up to ~520 s. The earlier 180 s
+# bound was sized for our old 16384 cap and would cut such a reply
+# mid-answer, which is our harness breaking a shipped default. 900 s
+# matches the runner/core egress proxies, leaves ~1.7x headroom over
+# that worst legitimate case, and still bounds a hung upstream call
+# (which otherwise writes no ledger row and stalls the service job).
+REME_PROXY_REQUEST_TIMEOUT_S = 900.0
 
 
 def _subprocess_docker_runner(argv: Sequence[str]) -> tuple[int, str, str]:

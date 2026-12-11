@@ -47,7 +47,7 @@ def _fake_bundle(tmp_path: Path, *, evil: bool = False) -> Path:
 def _config(tmp_path: Path, sha: str) -> Path:
     path = tmp_path / "ledgermind.json"
     path.write_text(
-        json.dumps({"release": {"version": "5.5.1", "bundle_sha256": sha}}),
+        json.dumps({"release": {"version": "5.5.2", "bundle_sha256": sha}}),
         encoding="utf-8",
     )
     return path
@@ -61,7 +61,7 @@ def test_unpacks_verified_bundle_and_writes_launchers(tmp_path, capsys):
         ["--config", str(_config(tmp_path, sha)), "--bundle", str(bundle), "--dest", str(dest)]
     ) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["release_version"] == "5.5.1"
+    assert out["release_version"] == "5.5.2"
     assert out["bundle_sha256"] == sha
     assert out["core_binary"] == str(dest / "bundle" / "bin" / "ledgermind-core")
     python_launcher = Path(out["local_python"])
