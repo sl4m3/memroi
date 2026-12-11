@@ -1175,8 +1175,11 @@ def validate_mem0_config(
     # lands on ``OpenAIConfig.max_tokens`` (configs/llms/openai.py:18,
     # default 2000) and is forwarded as ``max_tokens`` /
     # ``max_completion_tokens`` to chat completions (llms/base.py:162-165).
-    # Absent/null keeps the library default (2000), which truncates the
-    # extraction JSON on large segments -> mem0 extracts nothing.
+    # Absent/null keeps the library default (2000). The shipped config
+    # pins that same 2000 explicitly: the arm runs at mem0's own default.
+    # A reply cut at the cap is mem0's own behaviour (its JSON parse
+    # fails and that add extracts nothing, mem0/memory/main.py); it is
+    # counted in ``extraction_length_truncated``, never compensated.
     llm_max_tokens: int | None = None
     if llm.get("max_tokens") is not None:
         llm_max_tokens = _positive_int(llm.get("max_tokens"), "llm.max_tokens")
@@ -1477,6 +1480,22 @@ def _extract_usage_entry(response: Any) -> dict[str, int]:
     }
 
 
+def _finish_reason(response: Any) -> Any:
+    choices = (
+        response.get("choices")
+        if isinstance(response, Mapping)
+        else getattr(response, "choices", None)
+    )
+    if not choices:
+        return None
+    first = choices[0]
+    return (
+        first.get("finish_reason")
+        if isinstance(first, Mapping)
+        else getattr(first, "finish_reason", None)
+    )
+
+
 class _ExtractionUsageSink:
     """Thread-local sink for mem0 ``response_callback`` usage entries.
 
@@ -1755,6 +1774,8 @@ class _Counters:
     extraction_completion_tokens: int = 0
     extraction_cached_tokens: int = 0
     extraction_cost_usd: float = 0.0
+    # Extraction replies with finish_reason == "length" (cut at max_tokens).
+    extraction_length_truncated: int = 0
     search_calls: int = 0
     retried_search_calls: int = 0
     retried_add_calls: int = 0
@@ -1906,6 +1927,9 @@ class Mem0OssBackend:
         """
 
         self._extraction_usage.append(_extract_usage_entry(response))
+        if _finish_reason(response) == "length":
+            with self._stats_lock:
+                self._stats.extraction_length_truncated += 1
 
     def _record_extraction_settle(
         self, prompt: int, completion: int, cached: int, cost: float
@@ -2139,6 +2163,7 @@ class Mem0OssBackend:
             "extraction_prompt_tokens",
             "extraction_completion_tokens",
             "extraction_cached_tokens",
+            "extraction_length_truncated",
             "search_calls",
             "retried_search_calls",
             "retried_add_calls",
@@ -2673,6 +2698,7 @@ class Mem0OssBackend:
             "extraction_completion_tokens": s.extraction_completion_tokens,
             "extraction_cached_tokens": s.extraction_cached_tokens,
             "extraction_cost_usd": s.extraction_cost_usd,
+            "extraction_length_truncated": s.extraction_length_truncated,
             "search_calls": s.search_calls,
             "retried_search_calls": s.retried_search_calls,
             "retried_add_calls": s.retried_add_calls,

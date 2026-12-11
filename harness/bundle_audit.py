@@ -124,12 +124,24 @@ class _ReplayJudge:
             if isinstance(info, Mapping)
         ]
         self._failed = bool(block.get("errors")) and not self._verdicts
+        stored_usage = block.get("usage")
+        self._usage: dict[str, Any] = (
+            dict(stored_usage)
+            if isinstance(stored_usage, Mapping)
+            else {"prompt_tokens": 0, "completion_tokens": 0}
+        )
+        try:
+            self._cost_usd = float(block.get("cost_usd") or 0.0)
+        except (TypeError, ValueError):
+            self._cost_usd = 0.0
 
-    def judge_batch(self, *, probe_id: str, fields: Sequence[Any]) -> dict[str, Any]:
+    def judge_batch(
+        self, *, probe_id: str, fields: Sequence[Any]
+    ) -> tuple[Any, Mapping[str, Any], float]:
         self.asked = [str(getattr(item, "field", "")) for item in fields]
         if self._failed:
             raise RuntimeError("judge failed in the recorded run")
-        return {"verdicts": list(self._verdicts)}
+        return {"verdicts": list(self._verdicts)}, dict(self._usage), self._cost_usd
 
 
 def _probe_index(

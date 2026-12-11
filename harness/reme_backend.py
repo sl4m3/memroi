@@ -114,6 +114,10 @@ REME_INGEST_FORMAT = (
 # budget expired). The effective deadline scales from the stage size
 # with generous headroom; receipts normally complete far sooner.
 _BARRIER_TURN_ALLOWANCE_S = 90.0
+# ReMe v0.4.2.3 service default for as_llm parameters.max_tokens
+# (reme/config/default.yaml). A cap below it is our own knob, so a
+# reply cut at that cap is a harness fault, not product behaviour.
+REME_FACTORY_MAX_TOKENS = 65536
 # Detached-handle reap is sliced so a live writer never eats the whole
 # barrier budget in one wait: receipts are re-polled between slices.
 _BARRIER_REAP_SLICE_S = 2.0
@@ -473,7 +477,9 @@ def validate_reme_config(
     llm_temperature = _non_negative_float(
         llm.get("temperature", 0.0), "llm.temperature"
     )
-    llm_max_tokens = _positive_int(llm.get("max_tokens", 16384), "llm.max_tokens")
+    llm_max_tokens = _positive_int(
+        llm.get("max_tokens", REME_FACTORY_MAX_TOKENS), "llm.max_tokens"
+    )
     llm_key_env = _optional_name(llm.get("api_key_env"), "llm.api_key_env")
     llm_key_file = _token_file_ref(
         llm.get("api_key_token_file"), "llm.api_key_token_file"
@@ -877,6 +883,8 @@ class _Counters:
     extraction_completion_tokens: int = 0
     extraction_cached_tokens: int = 0
     extraction_cost_usd: float = 0.0
+    extraction_length_truncated: int = 0
+    extraction_upstream_failures: int = 0
     embedding_calls: int = 0
     embedding_tokens: int = 0
     embedding_cost_usd: float = 0.0
@@ -902,6 +910,8 @@ _STATS_INT_KEYS = (
     "extraction_prompt_tokens",
     "extraction_completion_tokens",
     "extraction_cached_tokens",
+    "extraction_length_truncated",
+    "extraction_upstream_failures",
     "embedding_calls",
     "embedding_tokens",
     "dream_runs",
@@ -2001,6 +2011,10 @@ class RemeBackend:
         self._stats.extraction_cached_tokens += int(max(0, _delta("llm_cached_tokens")))
         llm_cost = max(0.0, _delta("llm_cost_usd"))
         self._stats.extraction_cost_usd += llm_cost
+        length_cut = int(max(0, _delta("llm_length_truncated")))
+        upstream_failed = int(max(0, _delta("llm_upstream_failures")))
+        self._stats.extraction_length_truncated += length_cut
+        self._stats.extraction_upstream_failures += upstream_failed
         self._stats.embedding_calls += int(max(0, _delta("embedding_calls")))
         self._stats.embedding_tokens += int(max(0, _delta("embedding_tokens")))
         self._stats.embedding_cost_usd = 0.0
@@ -2012,6 +2026,17 @@ class RemeBackend:
                 self._run_counter["reme_memory_settled_usd"] = settled + llm_cost
             if self.guard is not None:
                 self.guard.record_cost(llm_cost)
+        if length_cut and self.config.llm_max_tokens < REME_FACTORY_MAX_TOKENS:
+            # Our cap is below ReMe's shipped max_tokens, so this cut is
+            # ours: the memory lost a reply the product would have
+            # received. Fail loud instead of probing an incomplete store
+            # (ReMe still writes the .done receipt for such a job).
+            self._fail(
+                f"reme: memory extraction cut at harness max_tokens="
+                f"{self.config.llm_max_tokens} for scenario {self.scenario_id} "
+                f"({length_cut} call(s) with finish_reason=length; ReMe ships "
+                f"max_tokens={REME_FACTORY_MAX_TOKENS})"
+            )
         if stage_captures > 0 and llm_calls == 0:
             self._fail(
                 f"reme: metered zero for scenario {self.scenario_id} "
@@ -2132,6 +2157,8 @@ class RemeBackend:
             "extraction_completion_tokens": s.extraction_completion_tokens,
             "extraction_cached_tokens": s.extraction_cached_tokens,
             "extraction_cost_usd": s.extraction_cost_usd,
+            "extraction_length_truncated": s.extraction_length_truncated,
+            "extraction_upstream_failures": s.extraction_upstream_failures,
             "embedding_calls": s.embedding_calls,
             "embedding_tokens": s.embedding_tokens,
             "embedding_cost_usd": 0.0,

@@ -15,6 +15,41 @@
   litellm's `DEFAULT_REQUEST_TIMEOUT_SECONDS = 6000.0` applies, and the proxy
   must not be stricter than the product.
 
+- **Judge retries transient provider errors; mem0 cost split; mem0 at its
+  shipped `max_tokens`:** the semantic judge's `complete_json` now retries
+  HTTP 429/502/503/504 like agent calls (two retries, `Retry-After`
+  honoured, one guard slot). Before, one 429 turned every judged field of a
+  probe into `provider_error` and the literal fallback scored it incorrect
+  (mem0 I3-P1 `child_state_mode` in the mem0+Hindsight check run). A judge
+  call now books only its own usage and cost, on success and on failure,
+  not the previous call's: `judge_batch` returns its batch's usage and
+  cost with its verdicts, so parallel probes sharing one judge client
+  cannot book each other's spend. mem0 extraction cost moves out of
+  `cost_agent_usd` into
+  `memory_cost_usd` (`metered_generation_gate`), as for LangMem; before,
+  the ROI figure counted mem0's extraction as agent spend. The mem0 arm
+  now runs at mem0ai 2.2.1's own `llm.max_tokens=2000` instead of 16384;
+  `max_tokens` in `configs/mem0_oss.json` feeds `mem0_config_digest`, so
+  bundles recorded before this change are not comparable by that digest;
+  extraction replies cut at that cap are mem0's own behaviour and are
+  counted in `memory_extraction.extraction_length_truncated`. Letta's dream
+  calls, metered by its model front on the arm guard, join the same split
+  (`metered_proxy`), and the Letta front and `/letta/` route now wait 600 s
+  per model call, the OpenAI SDK default that Letta Code 0.34.98 itself
+  uses, instead of cutting at 300 s.
+
+- **ReMe runs at its shipped max_tokens:** the ReMe arm now asks the model
+  with ReMe's own `max_tokens=65536` instead of our 16384. In the
+  ledgermind-reme run one extraction call in the E1 family stopped at
+  16384 tokens (`finish_reason=length`), ReMe stored nothing from those
+  turns and E1-P1 got an empty recall. The per-shard proxy timeout rises
+  from 180 s to 900 s so a full-length reply is not cut either, and the
+  barrier floor from 600 s to 1200 s. Metering proxies now count
+  `llm_length_truncated` and `llm_upstream_failures`; ReMe reports them as
+  `extraction_length_truncated` / `extraction_upstream_failures`, and a
+  length cut below ReMe's shipped cap fails the barrier loudly instead of
+  probing an incomplete store.
+
 - **No benchmark injection cap for memory arms:** the shared 4096-token
   injection budget no longer applies to memory systems. Each one injects
   what it delivers under its own developer limits, and a memory without

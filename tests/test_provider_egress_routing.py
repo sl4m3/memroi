@@ -378,11 +378,12 @@ def test_make_reme_server_factory_receives_limiter(tmp_path):
 
 
 def test_reme_shard_proxy_uses_finite_request_timeout(tmp_path, monkeypatch):
-    # Per-shard ReMe proxies get the bounded timeout justified by the
-    # perround1/2 latency distribution (max completed call 36.1s);
-    # runner/core proxies keep the 900s default (their helpers do not
-    # pass request_timeout_s).
-    assert REME_PROXY_REQUEST_TIMEOUT_S == 180.0
+    # Per-shard ReMe proxies get a bounded timeout sized so a reply at
+    # ReMe's shipped max_tokens=65536 (~520 s at the slowest observed
+    # ~127 tok/s) is never cut by the harness; it equals the 900s
+    # default the runner/core proxies keep.
+    assert REME_PROXY_REQUEST_TIMEOUT_S == 900.0
+    assert REME_PROXY_REQUEST_TIMEOUT_S >= rb.REME_FACTORY_MAX_TOKENS / 127.0
     monkeypatch.setenv("MODEL_API_KEY", RUNNER_KEY)
     token_file = tmp_path / "emb.token"
     token_file.write_text("emb-key-for-test\n", encoding="utf-8")
@@ -640,10 +641,10 @@ def test_ledgermind_generation_inherits_the_memory_reasoning_effort():
     assert cfg.generation_reasoning_effort == "minimal"
 
 
-def test_shipped_ledgermind_config_pins_release_551():
+def test_shipped_ledgermind_config_pins_release_552():
     raw = json.loads((ROOT / "configs" / "ledgermind.json").read_text(encoding="utf-8"))
     assert raw["generation"]["reasoning_effort"] is None
-    assert raw["release"]["version"] == "5.5.1"
+    assert raw["release"]["version"] == "5.5.2"
     assert len(raw["release"]["bundle_sha256"]) == 64
     assert raw["core_binary"].endswith("/bundle/bin/ledgermind-core")
     assert raw["hook_binary"].endswith("/memroi-bin/ledgermind-integrations")
@@ -654,17 +655,17 @@ def test_shipped_ledgermind_config_pins_release_551():
         run_reasoning_effort="minimal",
         run_language="en",
     )
-    assert cfg.redacted_dict()["release"]["version"] == "5.5.1"
+    assert cfg.redacted_dict()["release"]["version"] == "5.5.2"
 
 
 def test_ledgermind_release_block_is_strict():
     raw = _ledgermind_raw()
-    raw["release"] = {"version": "5.5.1", "bundle_sha256": "abc"}
+    raw["release"] = {"version": "5.5.2", "bundle_sha256": "abc"}
     with pytest.raises(Exception):
         lmb.validate_ledgermind_config(
             raw, run_base_url=ORIGINAL_UPSTREAM, run_model="m", run_language="en"
         )
-    raw["release"] = {"version": "5.5.1", "bundle_sha256": "a" * 64, "extra": 1}
+    raw["release"] = {"version": "5.5.2", "bundle_sha256": "a" * 64, "extra": 1}
     with pytest.raises(Exception):
         lmb.validate_ledgermind_config(
             raw, run_base_url=ORIGINAL_UPSTREAM, run_model="m", run_language="en"

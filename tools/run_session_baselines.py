@@ -573,7 +573,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "product_defaults": (
                 "context_limit=5 memories per prompt, reranker soft_budget=4096 "
                 "with selection_policy=adaptive_k and the jev resolution "
-                "decision are the shipped 5.5.1 defaults (model-defaults.json, "
+                "decision are the shipped defaults (model-defaults.json, "
                 "integrations lifecycle config), used as shipped"
             ),
             "generation_concurrency": resolved_ledgermind.generation_concurrency,
@@ -696,7 +696,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "barrier settle_s is sustained queue-empty + health-chunk-stable + proxy-quiet (phase-0 G2: index watcher debounce/poll ~5s each; job_status does not list auto_memory executions)",
                 "embedding token counts are estimated from request inputs when the upstream returns no usage object (Nemotron endpoint returns none; USD stays 0)",
                 "async Stop delivery is detached exactly as the host's async hook (submission does not wait for processing; tracked processes reaped at the stage barrier, whose SessionStart flush also covers deliveries that skipped on the script writer lock)",
-                "as_llm stream=false + parameters.max_tokens=16384 + temperature=0.0 (service defaults stream=true, max_tokens=65536): transport/accounting knobs so the metering proxy can count usage deterministically (phase-0 G3); same paid model/endpoint and tool-calling loop, no feature removed",
+                "as_llm stream=false + temperature=0.0 (service default stream=true): transport/accounting knobs so the metering proxy can count usage deterministically (phase-0 G3); parameters.max_tokens is the shipped 65536 and the per-shard proxy upstream timeout is 900 s so a full-length reply is never cut by the harness; a finish_reason=length cut below the shipped cap fails the barrier; same paid model/endpoint and tool-calling loop, no feature removed",
                 "no reranker stage: the v0.4.2.3 tag schema has no rerank component or search rerank parameters (reme/config/default.yaml search_step: vector_weight/candidate_multiplier/expand_links/max_links_per_direction only); hybrid vector+BM25 RRF is the product's full retrieval",
             ],
         }
@@ -3548,6 +3548,8 @@ def _aggregate_reme_stats(
         "extraction_completion_tokens": total("extraction_completion_tokens"),
         "extraction_cached_tokens": total("extraction_cached_tokens"),
         "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "extraction_length_truncated": total("extraction_length_truncated"),
+        "extraction_upstream_failures": total("extraction_upstream_failures"),
         "embedding_calls": total("embedding_calls"),
         "embedding_tokens": total("embedding_tokens"),
         "embedding_cost_usd": 0.0,
@@ -4199,6 +4201,9 @@ def _aggregate_memory_stats(
         )
         aggregated["extraction_cached_tokens"] = total("extraction_cached_tokens")
         aggregated["extraction_cost_usd"] = total_cost("extraction_cost_usd")
+        aggregated["extraction_length_truncated"] = total(
+            "extraction_length_truncated"
+        )
         aggregated["status"] = "metered_generation_gate"
     return aggregated
 

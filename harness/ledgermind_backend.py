@@ -56,8 +56,7 @@ from harness.session_action_providers import BudgetGuard
 ROOT = Path(__file__).resolve().parents[1]
 
 # The product's own default number of memories injected per prompt
-# (ledgermind_integrations adapters/lifecycle/config.py context_limit=5,
-# LedgerMind 5.5.1).
+# (ledgermind_integrations adapters/lifecycle/config.py context_limit=5).
 LEDGERMIND_CONTEXT_LIMIT = 5
 
 LEDGERMIND_RENDER_DEVIATION = (

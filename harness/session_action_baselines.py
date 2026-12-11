@@ -2427,6 +2427,7 @@ def aggregate_metrics(
             "graphiti",
             "supermemory",
             "memobase",
+            "letta",
         )
         and memory_stats is not None
     ):
@@ -2448,10 +2449,12 @@ def aggregate_metrics(
         metrics["costs"]["memory_cost_status"] = (
             "metered_gateway_jev_telemetry" if arm == "ledgermind" else "metered_proxy"
         )
-    if arm == "langmem" and memory_stats is not None:
-        # LangMem manager generations settle through the arm guard via the
-        # in-process counting-only GenerationGate (same as mem0
-        # extraction), so the guard's spent USD already includes them.
+    if arm in ("langmem", "mem0_oss") and memory_stats is not None:
+        # LangMem manager generations and mem0 extraction calls settle
+        # through the arm guard via the in-process counting-only
+        # GenerationGate, so the guard's spent USD already includes them.
+        # Without this split mem0's extraction money landed in
+        # ``cost_agent_usd`` (the ROI figure).
         memory_cost = float(memory_stats.get("extraction_cost_usd") or 0.0)
         metrics["costs"]["memory_cost_usd"] = round(memory_cost, 8)
         metrics["costs"]["agent_and_judge_cost_usd"] = round(

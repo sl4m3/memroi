@@ -88,9 +88,12 @@ class JudgeClient(Protocol):
 
     def judge_batch(
         self, *, probe_id: str, fields: list[JudgeFieldContext]
-    ) -> dict[str, Any]:
-        """Return the judge's raw parsed JSON verdict object for one probe.
+    ) -> tuple[Any, Mapping[str, Any], float]:
+        """Return ``(raw verdict object, this batch's usage, this batch's cost)``.
 
+        Usage and cost travel with the batch result, never through
+        client-level ``last_*`` state: when one client judges probes in
+        parallel, each caller books exactly its own batch's spend.
         Transport/provider failures are raised as provider exceptions; a
         semantically unparseable reply may be raised as ``ValueError`` or
         returned as a non-object — both become a per-field literal fallback.
@@ -492,19 +495,22 @@ def apply_semantic_judge(
     if adjudicable:
         contexts = build_field_contexts(rubric, values, adjudicable, definitions)
         judge_block["calls"] = 1
+        # This batch's own spend, captured the moment judge_batch returns
+        # it.  Kept outside the try body so a post-processing failure below
+        # still books the paid batch instead of 0.
+        batch_usage: Any = None
+        batch_cost: Any = None
         try:
             raw_result = judge_client.judge_batch(
                 probe_id=str(probe_id), fields=contexts
             )
-            usage: Any = None
-            cost: Any = None
             raw: Any = raw_result
             if isinstance(raw_result, tuple):
                 raw = raw_result[0] if raw_result else {}
                 if len(raw_result) > 1:
-                    usage = raw_result[1]
+                    batch_usage = raw_result[1]
                 if len(raw_result) > 2:
-                    cost = raw_result[2]
+                    batch_cost = raw_result[2]
             valid, errors = parse_judge_verdicts(raw, adjudicable)
             judge_block["errors"] = dict(errors)
             extras = _extra_fields(raw, adjudicable)
@@ -518,28 +524,37 @@ def apply_semantic_judge(
                 }
                 if verdict_info["verdict"] == "correct":
                     statuses[field] = "correct"
-            if usage is None:
-                usage = getattr(judge_client, "last_usage", None)
-            if isinstance(usage, Mapping):
+            # Book only the numbers this batch returned with its result,
+            # never client-level ``last_usage``/``last_cost_usd``: with a
+            # shared client judging in parallel those belong to whichever
+            # probe finished last.
+            if isinstance(batch_usage, Mapping):
                 judge_block["usage"] = {
-                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                    "completion_tokens": int(usage.get("completion_tokens") or 0),
+                    "prompt_tokens": int(batch_usage.get("prompt_tokens") or 0),
+                    "completion_tokens": int(batch_usage.get("completion_tokens") or 0),
                 }
-            if cost is None:
-                cost = getattr(judge_client, "last_cost_usd", None)
-            judge_block["cost_usd"] = float(cost or 0.0)
+            judge_block["cost_usd"] = float(batch_cost or 0.0)
         except Exception as exc:  # judge must never break the agent run
             label = _judge_error_label(exc)
             judge_block["errors"] = {field: label for field in adjudicable}
-            usage = getattr(judge_client, "last_usage", None)
+            # If judge_batch already returned a paid batch, book that
+            # batch (post-processing failed after payment).  Otherwise
+            # book only what the failed call itself spent (attached to
+            # the error by the client/provider), never the client's
+            # previous call: ``last_usage`` belongs to whichever probe
+            # finished last.
+            if batch_usage is not None or batch_cost is not None:
+                usage: Any = batch_usage
+                cost: Any = batch_cost
+            else:
+                usage = getattr(exc, "usage", None)
+                cost = getattr(exc, "cost_usd", 0.0)
             if isinstance(usage, Mapping):
                 judge_block["usage"] = {
                     "prompt_tokens": int(usage.get("prompt_tokens") or 0),
                     "completion_tokens": int(usage.get("completion_tokens") or 0),
                 }
-            judge_block["cost_usd"] = float(
-                getattr(judge_client, "last_cost_usd", 0.0) or 0.0
-            )
+            judge_block["cost_usd"] = float(cost or 0.0)
 
     result["field_statuses"] = statuses
     version = rubric.get("version")
@@ -575,6 +590,16 @@ def apply_semantic_judge(
     result["scoring_scope"] = SEMANTIC_SCORING_SCOPE
     result["judge"] = judge_block
     return result
+
+
+def _usage_counts(usage: Any) -> dict[str, int]:
+    source = usage if isinstance(usage, Mapping) else {}
+    return {
+        "prompt_tokens": int(source.get("prompt_tokens") or 0),
+        "completion_tokens": int(source.get("completion_tokens") or 0),
+        "cached_tokens": int(source.get("cached_tokens") or 0),
+        "reasoning_tokens": int(source.get("reasoning_tokens") or 0),
+    }
 
 
 class LiveSemanticJudge:
@@ -614,7 +639,7 @@ class LiveSemanticJudge:
 
     def judge_batch(
         self, *, probe_id: str, fields: list[JudgeFieldContext]
-    ) -> dict[str, Any]:
+    ) -> tuple[Any, Mapping[str, Any], float]:
         messages = build_judge_messages(probe_id, fields)
         field_names = [context.field for context in fields]
         try:
@@ -625,26 +650,44 @@ class LiveSemanticJudge:
                 max_tokens=self.max_output_tokens,
             )
         except Exception as exc:
+            # A failed call books only what it itself spent: the usage and
+            # cost the provider attached (an answered but unparseable
+            # reply), else nothing. ``last_usage``/``last_cost_usd`` are
+            # reset so no caller can read the previous probe's numbers.
+            failed_usage = _usage_counts(getattr(exc, "usage", None))
+            failed_cost = float(getattr(exc, "cost_usd", 0.0) or 0.0)
+            try:
+                exc.usage = dict(failed_usage)  # type: ignore[attr-defined]
+                exc.cost_usd = failed_cost  # type: ignore[attr-defined]
+            except AttributeError:  # pragma: no cover - slotted exceptions
+                pass
             with self._lock:
+                self.calls_made += 1
+                self.last_usage = dict(failed_usage)
+                self.last_cost_usd = failed_cost
+                self.total_cost_usd += failed_cost
                 self.records.append(
                     {
                         "probe_id": str(probe_id),
                         "status": "failed",
                         "error": str(exc)[:500],
                         "fields": field_names,
+                        "usage": dict(failed_usage),
+                        "cost_usd": failed_cost,
                     }
                 )
             raise
         usage_dict = dict(usage) if isinstance(usage, Mapping) else {}
         cost_value = float(cost or 0.0)
+        batch_usage = {
+            "prompt_tokens": int(usage_dict.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage_dict.get("completion_tokens") or 0),
+            "cached_tokens": int(usage_dict.get("cached_tokens") or 0),
+            "reasoning_tokens": int(usage_dict.get("reasoning_tokens") or 0),
+        }
         with self._lock:
             self.calls_made += 1
-            self.last_usage = {
-                "prompt_tokens": int(usage_dict.get("prompt_tokens") or 0),
-                "completion_tokens": int(usage_dict.get("completion_tokens") or 0),
-                "cached_tokens": int(usage_dict.get("cached_tokens") or 0),
-                "reasoning_tokens": int(usage_dict.get("reasoning_tokens") or 0),
-            }
+            self.last_usage = dict(batch_usage)
             self.last_cost_usd = cost_value
             self.total_cost_usd += cost_value
             self.records.append(
@@ -652,11 +695,15 @@ class LiveSemanticJudge:
                     "probe_id": str(probe_id),
                     "status": "ok",
                     "fields": field_names,
-                    "usage": dict(self.last_usage),
+                    "usage": dict(batch_usage),
                     "cost_usd": cost_value,
                 }
             )
-        return dict(raw) if isinstance(raw, Mapping) else raw  # type: ignore[return-value]
+        # This batch's own spend travels with its result so a parallel
+        # caller sharing this client cannot book another probe's numbers
+        # (``last_usage``/``last_cost_usd`` above are diagnostics only).
+        raw_payload = dict(raw) if isinstance(raw, Mapping) else raw
+        return raw_payload, dict(batch_usage), cost_value
 
 
 def make_live_semantic_judge(

@@ -39,7 +39,7 @@ def valid_raw() -> dict:
             "model": "muse-ember-1.1",
             "base_url": None,
             "temperature": 0.0,
-            "max_tokens": 16384,
+            "max_tokens": 2000,
             "api_key_env": "TEST_LLM_KEY",
             "api_key_token_file": None,
         },
@@ -1220,10 +1220,10 @@ def test_config_max_tokens_forwarded_to_mem0_config(tmp_path, monkeypatch):
     # (mem0ai OpenAIConfig.max_tokens -> chat completions ceiling).
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     cfg = resolved()
-    assert cfg.llm_max_tokens == 16384
+    assert cfg.llm_max_tokens == 2000
     backend, _fake, factory_calls = make_backend(tmp_path, "LF")
     backend.prepare()
-    assert factory_calls[0]["llm"]["config"]["max_tokens"] == 16384
+    assert factory_calls[0]["llm"]["config"]["max_tokens"] == 2000
     assert factory_calls[0]["llm"]["config"]["temperature"] == 0.0
     backend.close()
 
@@ -1285,7 +1285,7 @@ def test_battle_template_config_validates():
     assert cfg.reranker_mode == "off"
     assert cfg.plugin_profile == "codex_plugin"
     assert cfg.llm_temperature == 0.0
-    assert cfg.llm_max_tokens == 16384
+    assert cfg.llm_max_tokens == 2000
 
 
 # ---------------------------------------------------------------------------
@@ -2317,3 +2317,21 @@ def test_live_mini_mem0_two_stage_recall_nonempty(tmp_path):
         assert stats["add_calls"] >= 1
     finally:
         backend.close()
+
+
+def test_extraction_length_cut_is_counted(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    backend, _fake, _calls = make_backend(tmp_path, "LC")
+    backend.prepare()
+    cut = {
+        "choices": [{"finish_reason": "length", "message": {"content": "{"}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2000},
+    }
+    ok = {
+        "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    backend._extraction_response_callback(None, cut, {})
+    backend._extraction_response_callback(None, ok, {})
+    assert backend.stats()["extraction_length_truncated"] == 1
+    backend.close()
