@@ -243,6 +243,8 @@ class FakePlugin:
             status, dreaming = "done", "done"
         if status == "404":
             return 404, {}
+        if status == "500":
+            return 500, {}
         return 200, {
             "id": "x",
             "system": {"status": status, "dreamingStatus": dreaming},
@@ -428,6 +430,29 @@ def test_home_holds_installer_config_and_family_container(tmp_path: Path) -> Non
     assert "127.0.0.1" in env["NO_PROXY"].split(",")
 
 
+def test_seed_session_start_failure_fails_prepare_and_stays_unprepared(
+    tmp_path: Path,
+) -> None:
+    plugin = FakePlugin()
+    plugin.fail_session_start = True
+    backend = _backend(tmp_path, plugin)
+    with pytest.raises(SessionActionError, match="seed SessionStart hook failed"):
+        backend.prepare()
+    assert backend._prepared is False
+    assert backend.stats()["hook_failures"] >= 1
+
+
+def test_hook_env_ceils_git_discovery_at_workdir(tmp_path: Path) -> None:
+    plugin = FakePlugin()
+    backend = _backend(tmp_path, plugin)
+    backend.ingest_rounds(_segments(1))
+    assert plugin.calls
+    assert all(
+        call["env"]["GIT_CEILING_DIRECTORIES"] == str(backend.workdir)
+        for call in plugin.calls
+    )
+
+
 # -- ingest / barrier -------------------------------------------------------------
 
 
@@ -516,12 +541,53 @@ def test_no_saved_stop_fails_the_family(tmp_path: Path) -> None:
     assert backend.stats()["error"]
 
 
+def test_partial_capture_fails_the_stage_loud(tmp_path: Path) -> None:
+    plugin = FakePlugin()
+    # Both Stop attempts (stop_attempts=2) for the first segment fail;
+    # the second segment saves, leaving captures>0 with capture_missing>0.
+    plugin.stop_failures = 2
+    backend = _backend(tmp_path, plugin)
+    with pytest.raises(MemoryBackendError, match="partial capture"):
+        backend.ingest_rounds(_segments(2))
+    stats = backend.stats()
+    assert stats["captures"] == 1
+    assert stats["capture_missing"] == 1
+    assert stats["error"] and "partial capture" in stats["error"]
+
+
 def test_failed_document_status_fails_the_family(tmp_path: Path) -> None:
     plugin = FakePlugin()
     plugin.status_script = [("failed", "")]
     backend = _backend(tmp_path, plugin)
     with pytest.raises(MemoryBackendError, match="processing failed"):
         backend.ingest_rounds(_segments(1))
+
+
+def test_dreaming_failed_fails_barrier_without_timeout(tmp_path: Path) -> None:
+    plugin = FakePlugin()
+    plugin.status_script = [("done", "failed")]
+    backend = _backend(tmp_path, plugin)
+    with pytest.raises(MemoryBackendError, match="dreaming failed"):
+        backend.ingest_rounds(_segments(1))
+    # First poll already fails: no polling until the barrier timeout.
+    assert backend.stats()["barrier_polls"] == 1
+    assert backend.stats()["error"] and "dreaming failed" in backend.stats()["error"]
+
+
+def test_barrier_done_streak_resets_on_failed_poll(tmp_path: Path) -> None:
+    plugin = FakePlugin()
+    # done, then a 5xx poll (fetcher returns None state), then done/done:
+    # the error poll breaks the streak, so arming takes four polls.
+    plugin.status_script = [
+        ("done", "done"),
+        ("500", ""),
+        ("done", "done"),
+        ("done", "done"),
+    ]
+    backend = _backend(tmp_path, plugin)
+    stats = backend.ingest_rounds(_segments(1))
+    assert stats["captures"] == 1
+    assert stats["barrier_polls"] == 4
 
 
 def test_barrier_times_out_when_dreaming_never_finishes(tmp_path: Path) -> None:
@@ -583,6 +649,32 @@ def test_recall_budget_drops_whole_blocks(tmp_path: Path) -> None:
     memory = backend.recall("query long enough", probe_id="P1")
     assert memory.omitted_count >= 1
     assert memory.tokens <= 40
+
+
+def test_returned_count_excludes_profile_block_dropped_by_budget(
+    tmp_path: Path,
+) -> None:
+    plugin = FakePlugin()
+    backend = _backend(tmp_path, plugin)
+    backend.ingest_rounds(_segments(7))
+    full = backend.recall("what is fact number 6", probe_id="P1")
+    assert full.diagnostics["selected_indices"] == [0, 1]
+    assert len(full.chunks) == 2
+    # Budget that fits the recall block alone but not the profile block.
+    recall_tokens = sab.token_count(full.chunks[1])
+    assert sab.token_count(full.chunks[0]) > recall_tokens
+    backend.budget_tokens = recall_tokens
+    memory = backend.recall("what is fact number 6", probe_id="P2")
+    diag = memory.diagnostics
+    # profile_items stays a pre-packing diagnostic, as emitted.
+    assert diag["profile_items"] == 5
+    assert diag["recall_items"] == 2
+    assert diag["selected_indices"] == [1]
+    assert diag["returned_count"] == 2
+    assert memory.item_count == 2
+    assert memory.chunks == [full.chunks[1]]
+    assert memory.omitted_count >= 1
+    assert full.chunks[0] not in memory.text
 
 
 def test_recall_empty_memory_is_not_an_error(tmp_path: Path) -> None:
