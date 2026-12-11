@@ -1627,8 +1627,14 @@ class RemeBackend:
 
         from datetime import datetime, timezone
 
-        base = self._ts_base if self._ts_base is not None else time.time()
-        last = base + max(0.0, self._ts_tick - 1.0)
+        if self._history_floor is not None:
+            # Real-time transcripts carry the messages' own timestamps,
+            # which can span days while the render tick only advances
+            # by seconds — the floor is the last real row's time.
+            last = self._history_floor
+        else:
+            base = self._ts_base if self._ts_base is not None else time.time()
+            last = base + max(0.0, self._ts_tick - 1.0)
         return datetime.fromtimestamp(last, tz=timezone.utc).date().isoformat()
 
     def _run_auto_dream(self) -> None:

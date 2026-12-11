@@ -1297,6 +1297,32 @@ def test_transcript_uses_real_source_times_not_run_clock(tmp_path, monkeypatch):
     assert any(abs(stamp - (day2 + 60.0)) < 1.0 for stamp in stamps)
 
 
+def test_transcript_day_uses_history_floor_across_midnight(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    hook = write_fake_hook(tmp_path)
+    backend, _s, _r, _c = make_backend(tmp_path, monkeypatch, hook)
+    backend._ts_base = datetime(2026, 7, 1, 22, 17, 39, tzinfo=timezone.utc).timestamp()
+    backend._ts_tick = 3.0
+    backend._history_floor = datetime(
+        2026, 7, 2, 1, 33, 55, tzinfo=timezone.utc
+    ).timestamp()
+    # The tick-based formula would still say 2026-07-01; the real
+    # (corpus-timestamped) last row is already past midnight.
+    assert backend._transcript_day() == "2026-07-02"
+
+
+def test_transcript_day_falls_back_to_tick_without_history_floor(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    hook = write_fake_hook(tmp_path)
+    backend, _s, _r, _c = make_backend(tmp_path, monkeypatch, hook)
+    backend._ts_base = datetime(2026, 7, 1, 22, 17, 39, tzinfo=timezone.utc).timestamp()
+    backend._ts_tick = 3.0
+    backend._history_floor = None
+    assert backend._transcript_day() == "2026-07-01"
+
+
 # ---------------------------------------------------------------------------
 # Auto Dream (plugin execute_dream at each probe barrier)
 # ---------------------------------------------------------------------------
