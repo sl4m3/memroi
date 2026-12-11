@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **New arm `supermemory`:** Supermemory Local (`supermemory-server`
+  0.0.9, pinned by version and sha256 per platform) with the official
+  `codex-supermemory` plugin (1.2.1) over local REST v5, run the way the
+  developer ships it: the plugin's Stop hook saves each turn (real
+  message times in the transcript), the barrier waits until the server
+  has processed the session and finished dreaming, and each probe opens
+  a fresh session and gets the plugin's profile and recall blocks
+  verbatim inside the 4096-token budget. The server's memory model is
+  the run's model through the metering proxy with
+  `memory_reasoning_effort`, so its cost is metered; embeddings are the
+  server's built-in local model. No cloud service is used. New
+  `harness/supermemory_server.py`, `configs/supermemory.json` and
+  `configs/scenarios/all-supermemory.json`.
 - **Real message times for every arm:** history messages carry the
   recorded source time from the corpus. `raw_history` shows a `time`
   field, `sqlite_fts5` shows the time on each recalled row (not indexed),

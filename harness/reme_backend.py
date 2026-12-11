@@ -91,10 +91,11 @@ REME_RENDER_DEVIATION = (
     "harness filter; system messages are never rendered; "
     "segments without a user+assistant pair are not captured; "
     "delivery submits rounds one by one through the hook without "
-    "waiting for agent processing (autoMemoryInterval=1, detached "
-    "async Stop as the host's async hook; the host neither "
-    "serializes nor glues rounds into batches — processing inside "
-    "the service runs as the product does it, asynchronously); the "
+    "waiting for agent processing (autoMemoryInterval=5, the plugin "
+    "default: the detached async Stop flush delivers queued turns in "
+    "the plugin's own batches; the host neither serializes nor glues "
+    "rounds — processing inside the service runs as the product does "
+    "it, asynchronously); the "
     "stage barrier force-flushes via native SessionStart and waits "
     "for queue receipts; extraction runs inside the ReMe service beyond memroi "
     "GenerationGate (counted via metering proxy, "
@@ -793,6 +794,37 @@ def _subprocess_hook_runner(
     return completed.returncode, completed.stdout or "", completed.stderr or ""
 
 
+# Plugin defaults (integrations/codex/plugins/reme/reme_config.py DEFAULTS,
+# tag v0.4.2.3): the arm uses what the plugin ships, not benchmark values.
+REME_PLUGIN_SEARCH_LIMIT = 5
+REME_PLUGIN_AUTO_MEMORY_INTERVAL = 5
+
+# Auto Dream: the plugin's MCP runtime calls the service's ``auto_dream``
+# tool once a day (dreamCron "0 23 * * *" in the plugin timezone) through
+# ``reme_runtime.execute_dream``; ReMe's own LongMemEval runner dreams at
+# every day change and once more before the questions. A benchmark run
+# never reaches the wall-clock 23:00 of the history's day, so the arm runs
+# the plugin's own ``execute_dream`` (scheduled origin) at each probe
+# barrier, for the day of the history written so far: the nightly
+# consolidation has happened before the user comes back with a question.
+# The service's own ``dream_cron`` is switched off so no wall-clock run
+# can fire in the middle of a run.
+REME_DREAM_DEVIATION = (
+    "auto_dream: the plugin's execute_dream (origin=scheduled) runs at each "
+    "probe barrier for the transcript day instead of at 23:00 wall clock; "
+    "service jobs.dream_cron is disabled so the schedule is deterministic"
+)
+_DREAM_SNIPPET = (
+    "import asyncio, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from reme_config import load_config\n"
+    "from reme_runtime import execute_dream\n"
+    "answer = asyncio.run(execute_dream(load_config(), date=sys.argv[2], "
+    "origin='scheduled', scheduled_at=sys.argv[3]))\n"
+    "print(answer)\n"
+)
+
+
 @dataclass
 class _Counters:
     rounds_claimed: int = 0
@@ -816,6 +848,8 @@ class _Counters:
     embedding_cost_usd: float = 0.0
     metering_complete: bool = False
     cap_exceeded: bool = False
+    dream_runs: int = 0
+    dream_failures: int = 0
 
 
 _STATS_INT_KEYS = (
@@ -836,6 +870,8 @@ _STATS_INT_KEYS = (
     "extraction_cached_tokens",
     "embedding_calls",
     "embedding_tokens",
+    "dream_runs",
+    "dream_failures",
 )
 
 
@@ -879,6 +915,7 @@ class RemeBackend:
         self.top_k = int(top_k)
         self.server = server
         self._hook_runner = hook_runner
+        self._dream_seq = 0
         self.run_token = run_token or uuid.uuid4().hex[:8]
         self._run_counter: dict[str, Any] = (
             run_counter if run_counter is not None else {"rounds": 0}
@@ -960,11 +997,11 @@ class RemeBackend:
             "mcpUrl": self._mcp_url(),
             "autoRecall": True,
             "autoMemoryEnabled": bool(memory_enabled),
-            "searchLimit": self.top_k,
+            "searchLimit": REME_PLUGIN_SEARCH_LIMIT,
             "recallMinScore": 0.0,
             "requestTimeoutMs": 20000,
             "backgroundTimeoutMs": 3600000,
-            "autoMemoryInterval": 1,
+            "autoMemoryInterval": REME_PLUGIN_AUTO_MEMORY_INTERVAL,
             "shutdownTimeoutMs": 5000,
             "timezone": "UTC",
             "language": "en",
@@ -1577,7 +1614,70 @@ class RemeBackend:
                 stage_captures=stage_captures,
                 stage_turn_ids=stage_turn_ids,
             )
+            dream_before = self._proxy_snapshot()
+            self._run_auto_dream()
+            # Digest nodes written by the dream are indexed asynchronously:
+            # wait until the store is stable again and meter the dream's
+            # LLM/embedding calls like any other memory work.
+            self._wait_barrier(dream_before, stage_captures=0, stage_turn_ids=())
         return self.stats()
+
+    def _transcript_day(self) -> str:
+        """UTC day (plugin timezone) of the last transcript row written."""
+
+        from datetime import datetime, timezone
+
+        if self._history_floor is not None:
+            # Real-time transcripts carry the messages' own timestamps,
+            # which can span days while the render tick only advances
+            # by seconds — the floor is the last real row's time.
+            last = self._history_floor
+        else:
+            base = self._ts_base if self._ts_base is not None else time.time()
+            last = base + max(0.0, self._ts_tick - 1.0)
+        return datetime.fromtimestamp(last, tz=timezone.utc).date().isoformat()
+
+    def _run_auto_dream(self) -> None:
+        """Run the plugin's own scheduled consolidation (see REME_DREAM_DEVIATION)."""
+
+        day = self._transcript_day()
+        plugin_dir = self.config.resolved_hook_script_path().parent.parent
+        self._dream_seq += 1
+        argv = [
+            str(self.config.resolved_python_path()),
+            "-c",
+            _DREAM_SNIPPET,
+            str(plugin_dir),
+            day,
+            f"{day}T23:00:00Z#{self._dream_seq}",
+        ]
+        self._stats.dream_runs += 1
+        started = time.perf_counter()
+        try:
+            exit_code, stdout_text, _stderr = self._run_hook_argv(
+                argv,
+                "",
+                timeout=float(self.config.limits.async_timeout_s),
+                codex_home=self._seed_home,
+            )
+        except Exception:
+            exit_code, stdout_text = None, ""
+        self.hook_records.append(
+            {
+                "event": "AutoDream",
+                "args": [day],
+                "payload_digest": hashlib.sha256(b"").hexdigest(),
+                "stdout_digest": hashlib.sha256(
+                    (stdout_text or "").encode("utf-8")
+                ).hexdigest(),
+                "exit_code": exit_code,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 3),
+            }
+        )
+        if exit_code != 0:
+            # The plugin logs a failed nightly run and carries on; so does
+            # the arm, but the failure is counted in the run stats.
+            self._stats.dream_failures += 1
 
     # -- barrier ---------------------------------------------------------------------------
 
@@ -1963,6 +2063,8 @@ class RemeBackend:
             "embedding_calls": s.embedding_calls,
             "embedding_tokens": s.embedding_tokens,
             "embedding_cost_usd": 0.0,
+            "dream_runs": s.dream_runs,
+            "dream_failures": s.dream_failures,
             "metering_complete": bool(s.metering_complete),
             "cap_exceeded": bool(s.cap_exceeded),
             "error": (
