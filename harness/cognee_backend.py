@@ -76,10 +76,9 @@ Phase-0 facts frozen here (cognee plan gates G0-G6, 2026-12-11):
   ``[dataset <name>]`` marks, wrapped in a status line, a memory
   header and a credit instruction; the backend strips the preamble,
   splits marked passages into items (counting foreign-dataset
-  marks), caps at ``top_k`` and packs whole items into the byte
-  budget. The plugin hardcodes ``top_k=5`` for its graph scope, so
-  the canonical cap of 8 is unreachable above the plugin's own 5 —
-  declared in the manifest. The plugin recall trim stays at its
+  marks), keeps the plugin's own ``top_k=5`` (the plugin hardcodes
+  it for its graph scope; ``recall.top_k`` in the arm config carries
+  the same value) and packs whole items into the byte budget. The plugin recall trim stays at its
   product defaults (passage 2000 chars / context 12000 chars /
   top_k 5): the harness sets no recall-trim env overrides, exactly
   as in real Codex life.

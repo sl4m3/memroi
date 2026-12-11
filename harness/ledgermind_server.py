@@ -91,7 +91,9 @@ def resolve_core_binary(
             path = ROOT / path
         if not (path.is_file() and os.access(path, os.X_OK)):
             raise SessionActionError(
-                f"ledgermind: explicit Core binary is not an executable file: {path}"
+                f"ledgermind: explicit Core binary is not an executable file: {path} "
+                "(fetch the release bundle first: "
+                "python3 tools/fetch_ledgermind_release.py)"
             )
         return path, "config", _sha256_file(path)
     candidates: list[tuple[Path, str]] = []
@@ -107,7 +109,10 @@ def resolve_core_binary(
         if path.is_file() and os.access(path, os.X_OK):
             return path, kind, _sha256_file(path)
     raise SessionActionError(
-        "ledgermind: no executable Core binary found; checked: " + ", ".join(checked)
+        "ledgermind: no executable Core binary found; checked: "
+        + ", ".join(checked)
+        + " (fetch the release bundle first: "
+        "python3 tools/fetch_ledgermind_release.py)"
     )
 
 
@@ -323,7 +328,9 @@ class LedgerMindLocalServer:
         local_python = self.config.resolved_local_python_path()
         if not local_python.is_file():
             raise SessionActionError(
-                f"ledgermind: local_python not found: {local_python}"
+                f"ledgermind: local_python not found: {local_python} "
+                "(fetch the release bundle first: "
+                "python3 tools/fetch_ledgermind_release.py)"
             )
         driver_path = self._driver_script or Path(__file__).resolve().with_name(
             "ledgermind_driver.py"

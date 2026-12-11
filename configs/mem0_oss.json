@@ -18,9 +18,9 @@
     "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/inference.token"
   },
   "reranker": {
-    "mode": "vllm_http",
-    "base_url": "${MEMROI_RERANKER_URL:-http://127.0.0.1:8768}",
-    "model": "Qwen/Qwen3-Reranker-0.6B"
+    "mode": "off",
+    "base_url": null,
+    "model": null
   },
   "vector_store": {
     "provider": "qdrant",
@@ -39,5 +39,6 @@
     "timeout_s": 300,
     "add_max_retries": 0,
     "search_max_retries": 2
-  }
+  },
+  "plugin_profile": "codex_plugin"
 }
