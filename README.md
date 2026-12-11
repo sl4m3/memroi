@@ -256,7 +256,11 @@ each scenario family gets its own throwaway `HOME` with the plugin's
 `~/.codex/supermemory.json` (installer defaults plus `baseUrl` and
 `apiVersion: "v5"`, as the plugin README's "Configure local REST"
 says) and its own container tag, so families never read each other's
-memory.
+memory. Writes go only to that canonical container; the plugin's reads
+also consult legacy tags derived from the git-root cwd path, which the
+harness keeps empty (unique per-family cwd with git discovery ceiled
+at the run workdir) — still use a dedicated Supermemory account/key
+whenever the plugin is pointed at any non-local or shared server.
 
 1. Install Supermemory Local 0.0.9. Either use the developer's
    installer (`npx supermemory local`, or

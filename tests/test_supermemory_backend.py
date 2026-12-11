@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -45,7 +48,9 @@ def _fake_plugin(tmp_path: Path) -> Path:
     hooks.mkdir(parents=True)
     for name in ("session-start.js", "recall.js", "flush.js"):
         (hooks / name).write_text(f"// fake {name}\n", encoding="utf-8")
-    (root / "package.json").write_text('{"name": "codex-supermemory"}\n', encoding="utf-8")
+    (root / "package.json").write_text(
+        '{"name": "codex-supermemory"}\n', encoding="utf-8"
+    )
     (root / "codex-supermemory-1.2.1.tgz").write_bytes(b"fake tarball")
     return root
 
@@ -134,6 +139,7 @@ class FakePlugin:
         self.status_calls: list[dict[str, Any]] = []
         self.profile_unavailable = False
         self.not_active = False
+        self.fail_session_start = False
 
     def _container(self, env: dict[str, str]) -> str:
         config = json.loads(
@@ -160,41 +166,73 @@ class FakePlugin:
                 row = json.loads(line)
                 item = row.get("payload") or {}
                 if row.get("type") == "response_item" and item.get("role") == "user":
-                    text = " ".join(part.get("text", "") for part in item.get("content", []))
+                    text = " ".join(
+                        part.get("text", "") for part in item.get("content", [])
+                    )
                     facts.append(f"user said: {text}")
             self.cursors[container] = len(lines)
             # The local server's memory LLM runs on the saved document.
             self.server.proxy.bump()
-            return 0, json.dumps({"systemMessage": "◪ supermemory · saved this turn"}), ""
+            return (
+                0,
+                json.dumps({"systemMessage": "◪ supermemory · saved this turn"}),
+                "",
+            )
         if self.not_active:
-            return 0, json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "additionalContext": "[SUPERMEMORY] Memory is installed but NOT active"
+            return (
+                0,
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "additionalContext": "[SUPERMEMORY] Memory is installed but NOT active"
+                        }
                     }
-                }
-            ), ""
+                ),
+                "",
+            )
         if entry == "session-start.js":
+            if self.fail_session_start:
+                return 1, "", "boom"
             if self.profile_unavailable:
-                return 0, json.dumps(
-                    {"systemMessage": "◪ supermemory · profile unavailable; continuing"}
-                ), ""
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "systemMessage": "◪ supermemory · profile unavailable; continuing"
+                        }
+                    ),
+                    "",
+                )
             if not facts:
                 return 0, json.dumps({"systemMessage": "no memories saved yet"}), ""
             lines = "\n".join(f"{i + 1}. ◪ {fact}" for i, fact in enumerate(facts[:5]))
             block = f"<supermemory-context>\n[Memory Profile]\n{lines}\n</supermemory-context>"
-            return 0, json.dumps({"hookSpecificOutput": {"additionalContext": block}}), ""
+            return (
+                0,
+                json.dumps({"hookSpecificOutput": {"additionalContext": block}}),
+                "",
+            )
         if entry == "recall.js":
             if self.profile_unavailable:
-                return 0, json.dumps(
-                    {"systemMessage": "◪ supermemory · recall unavailable; continuing"}
-                ), ""
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "systemMessage": "◪ supermemory · recall unavailable; continuing"
+                        }
+                    ),
+                    "",
+                )
             fresh = facts[5:10]
             if not fresh:
                 return 0, "", ""
             lines = "\n".join(f"- ◪ {fact}" for fact in fresh)
             block = f"<supermemory-recall>\n{lines}\n</supermemory-recall>"
-            return 0, json.dumps({"hookSpecificOutput": {"additionalContext": block}}), ""
+            return (
+                0,
+                json.dumps({"hookSpecificOutput": {"additionalContext": block}}),
+                "",
+            )
         raise AssertionError(f"unexpected entry {entry}")
 
     def status_fetcher(self, url, *, headers, timeout):
@@ -205,7 +243,10 @@ class FakePlugin:
             status, dreaming = "done", "done"
         if status == "404":
             return 404, {}
-        return 200, {"id": "x", "system": {"status": status, "dreamingStatus": dreaming}}
+        return 200, {
+            "id": "x",
+            "system": {"status": status, "dreamingStatus": dreaming},
+        }
 
 
 def _segments(count: int = 7) -> list[dict[str, Any]]:
@@ -216,15 +257,25 @@ def _segments(count: int = 7) -> list[dict[str, Any]]:
             {
                 "round_id": f"S-r{index + 1}",
                 "messages": [
-                    {"role": "user", "content": f"fact number {index}", "timestamp": base},
-                    {"role": "assistant", "content": f"noted {index}", "timestamp": base + 5},
+                    {
+                        "role": "user",
+                        "content": f"fact number {index}",
+                        "timestamp": base,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": f"noted {index}",
+                        "timestamp": base + 5,
+                    },
                 ],
             }
         )
     return segments
 
 
-def _backend(tmp_path: Path, plugin: FakePlugin, **kwargs: Any) -> smb.SupermemoryBackend:
+def _backend(
+    tmp_path: Path, plugin: FakePlugin, **kwargs: Any
+) -> smb.SupermemoryBackend:
     resolved = kwargs.pop("resolved", None) or _resolved(tmp_path)
     return smb.SupermemoryBackend(
         resolved,
@@ -246,7 +297,9 @@ def _backend(tmp_path: Path, plugin: FakePlugin, **kwargs: Any) -> smb.Supermemo
 
 def test_shipped_template_validates_with_installer_defaults() -> None:
     resolved = smb.validate_supermemory_config(
-        _raw_template(), run_model="muse-ember-1.1", run_base_url="https://api.meta.ai/v1"
+        _raw_template(),
+        run_model="muse-ember-1.1",
+        run_base_url="https://api.meta.ai/v1",
     )
     assert resolved.plugin_package == "codex-supermemory"
     assert resolved.plugin_version == "1.2.1"
@@ -348,7 +401,9 @@ def test_home_holds_installer_config_and_family_container(tmp_path: Path) -> Non
     backend = _backend(tmp_path, plugin)
     backend.prepare()
     home = backend.family_dir / "home_seed"
-    config = json.loads((home / ".codex" / "supermemory.json").read_text(encoding="utf-8"))
+    config = json.loads(
+        (home / ".codex" / "supermemory.json").read_text(encoding="utf-8")
+    )
     assert config == {
         "recallMode": "direct",
         "captureEveryNTurns": 0,
@@ -427,8 +482,14 @@ def test_segment_without_answer_rides_on_next_stop(tmp_path: Path) -> None:
     plugin = FakePlugin()
     backend = _backend(tmp_path, plugin)
     segments = [
-        {"round_id": "S-r1-part1", "messages": [{"role": "user", "content": "first half"}]},
-        {"round_id": "S-r1-part2", "messages": [{"role": "assistant", "content": "answer"}]},
+        {
+            "round_id": "S-r1-part1",
+            "messages": [{"role": "user", "content": "first half"}],
+        },
+        {
+            "round_id": "S-r1-part2",
+            "messages": [{"role": "assistant", "content": "answer"}],
+        },
     ]
     stats = backend.ingest_rounds(segments)
     assert stats["segments_incomplete"] == 1
@@ -503,7 +564,9 @@ def test_recall_returns_profile_and_recall_blocks_verbatim(tmp_path: Path) -> No
     assert diag["document_status"] == "done"
     assert diag["dreaming_status"] == "done"
     fork_calls = [
-        call for call in plugin.calls if call["payload"].get("session_id") == "P1-tok12345-fork"
+        call
+        for call in plugin.calls
+        if call["payload"].get("session_id") == "P1-tok12345-fork"
     ]
     assert [call["entry"] for call in fork_calls] == ["session-start.js", "recall.js"]
     assert all(call["env"]["HOME"].endswith("home_fork") for call in fork_calls)
@@ -530,7 +593,9 @@ def test_recall_empty_memory_is_not_an_error(tmp_path: Path) -> None:
     assert memory.item_count == 0
 
 
-def test_recall_unavailable_with_nothing_injected_is_memory_error(tmp_path: Path) -> None:
+def test_recall_unavailable_with_nothing_injected_is_memory_error(
+    tmp_path: Path,
+) -> None:
     plugin = FakePlugin()
     backend = _backend(tmp_path, plugin)
     backend.ingest_rounds(_segments(1))
@@ -601,7 +666,9 @@ def _offline_config(tmp_path: Path, plugin: FakePlugin) -> dict[str, Any]:
 
     config["_supermemory_backend_factory"] = factory
     config["_supermemory_server_factory"] = server_factory
-    shipped = runner.load_config(ROOT / "configs" / "scenarios" / "all-supermemory.json")
+    shipped = runner.load_config(
+        ROOT / "configs" / "scenarios" / "all-supermemory.json"
+    )
     config["supermemory_file_sha256"] = shipped["supermemory_file_sha256"]
     config["supermemory_config_digest"] = shipped["supermemory_config_digest"]
     config["supermemory_plugin_sha256"] = shipped["supermemory_plugin_sha256"]
@@ -619,7 +686,9 @@ def test_offline_validation_requires_backend_seam(tmp_path: Path) -> None:
 
 
 def test_shipped_scenario_loads_supermemory_block() -> None:
-    shipped = runner.load_config(ROOT / "configs" / "scenarios" / "all-supermemory.json")
+    shipped = runner.load_config(
+        ROOT / "configs" / "scenarios" / "all-supermemory.json"
+    )
     assert shipped["arms"] == ["supermemory"]
     block = shipped["supermemory"]
     assert block["plugin"]["package"] == "codex-supermemory"
@@ -633,7 +702,9 @@ def test_shipped_scenario_loads_supermemory_block() -> None:
     assert len(shipped["supermemory_file_sha256"]) == 64
 
 
-def test_runner_offline_full_run_with_real_backend_and_fake_plugin(tmp_path: Path) -> None:
+def test_runner_offline_full_run_with_real_backend_and_fake_plugin(
+    tmp_path: Path,
+) -> None:
     plugin = FakePlugin()
     config = _offline_config(tmp_path, plugin)
     families = runner._supermemory_families(runner.build_jobs(config)[0])
@@ -668,7 +739,9 @@ def test_runner_offline_full_run_with_real_backend_and_fake_plugin(tmp_path: Pat
     assert costs["memory_cost_usd"] == pytest.approx(0.001 * expected)
     probes = [
         json.loads(line)
-        for line in (bundle_dir / "probes.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in (bundle_dir / "probes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.strip()
     ]
     assert probes and all(row["status"] != "memory_error" for row in probes)
@@ -747,7 +820,11 @@ _BANNER = [
 
 def test_banner_parsing_boxed_and_plain() -> None:
     assert sms.parse_ready_banner(_BANNER) == "sm_abcDEF123_xyz"
-    plain = ["  → supermemory ready", "    url      http://localhost:1", "    api key  sm_k1"]
+    plain = [
+        "  → supermemory ready",
+        "    url      http://localhost:1",
+        "    api key  sm_k1",
+    ]
     assert sms.parse_ready_banner(plain) == "sm_k1"
     assert sms.parse_ready_banner(["    api key  sm_k1"]) is None
 
@@ -756,7 +833,9 @@ def _server_config(tmp_path: Path) -> tuple[smb.ResolvedSupermemoryConfig, Path]
     binary = tmp_path / "bin" / "supermemory-server"
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b"fake server binary")
-    (binary.parent / "supermemory-server.version").write_text("0.0.9\n", encoding="utf-8")
+    (binary.parent / "supermemory-server.version").write_text(
+        "0.0.9\n", encoding="utf-8"
+    )
     resolved = dataclasses.replace(
         _resolved(tmp_path),
         server_binary=str(binary),
@@ -829,10 +908,14 @@ def test_local_server_rejects_binary_mismatch(tmp_path: Path, monkeypatch) -> No
         server.start()
 
 
-def test_local_server_rejects_other_installed_version(tmp_path: Path, monkeypatch) -> None:
+def test_local_server_rejects_other_installed_version(
+    tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.setenv("MODEL_API_KEY", "provider-secret")
     resolved, binary = _server_config(tmp_path)
-    (binary.parent / "supermemory-server.version").write_text("0.0.8\n", encoding="utf-8")
+    (binary.parent / "supermemory-server.version").write_text(
+        "0.0.8\n", encoding="utf-8"
+    )
     server = sms.SupermemoryLocalServer(
         resolved,
         workdir=tmp_path / "work",

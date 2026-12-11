@@ -128,7 +128,9 @@ _PLUGIN_KEYS = frozenset(
 )
 _ENTRYPOINT_KEYS = frozenset({"session_start", "user_prompt_submit", "stop"})
 _SERVER_KEYS = frozenset({"binary", "version", "binary_sha256", "model_cache_dir"})
-_SERVER_PLATFORMS = frozenset({"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"})
+_SERVER_PLATFORMS = frozenset(
+    {"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"}
+)
 _LLM_KEYS = frozenset({"model", "base_url", "api_key_env", "api_key_token_file"})
 SUPERMEMORY_API_VERSION = "v5"
 _PLUGIN_CONFIG_KEYS = frozenset({"recallMode", "captureEveryNTurns"})
@@ -408,7 +410,9 @@ def validate_supermemory_config(
         entrypoint_sha256[key] = _sha256_value(
             entrypoint_sha_raw.get(key), f"plugin.entrypoint_sha256.{key}"
         )
-    node = _absolute_path(_required_string(plugin.get("node"), "plugin.node"), "plugin.node")
+    node = _absolute_path(
+        _required_string(plugin.get("node"), "plugin.node"), "plugin.node"
+    )
 
     server = _section(raw, "server")
     _check_keys(server, _SERVER_KEYS, "server")
@@ -576,9 +580,11 @@ def _document_state(payload: Mapping[str, Any]) -> tuple[str, str]:
     system = payload.get("system")
     source: Mapping[str, Any] = system if isinstance(system, Mapping) else payload
     status = str(source.get("status") or "").strip().lower()
-    dreaming = str(
-        source.get("dreamingStatus") or source.get("dreaming_status") or ""
-    ).strip().lower()
+    dreaming = (
+        str(source.get("dreamingStatus") or source.get("dreaming_status") or "")
+        .strip()
+        .lower()
+    )
     return status, dreaming
 
 
@@ -748,9 +754,11 @@ class SupermemoryBackend:
         self.scenario_id = str(scenario_id)
         self.workdir = Path(workdir).expanduser().resolve()
         self.budget_tokens = int(budget_tokens)
-        # top_k is the canonical host cap; the plugin's own caps (5
-        # recall results, maxProfileItems per profile list) are lower,
-        # so it never binds. Kept for the shared backend signature.
+        # top_k is accepted for the shared backend signature but never
+        # applied: the plugin caps itself (profile lists plus 5 recall
+        # results; up to 15 items can be delivered at the canonical
+        # top_k=8) and the token budget packs whole blocks. Stated in
+        # the manifest deviations.
         self.top_k = int(top_k)
         self._hook_runner = hook_runner
         self._status_fetcher = status_fetcher or _urllib_status_fetcher
@@ -939,8 +947,7 @@ class SupermemoryBackend:
                 os.chmod(self._transcript_path, 0o600)
             except OSError:
                 pass
-        self._prepared = True
-        self._call_hook(
+        _result, ok = self._call_hook(
             "SessionStart",
             {
                 "hook_event_name": "SessionStart",
@@ -952,14 +959,31 @@ class SupermemoryBackend:
             home=self._seed_home,
             timeout=self.config.limits.hook_timeout_s,
         )
+        if not ok:
+            raise SessionActionError(
+                "supermemory: seed SessionStart hook failed "
+                f"(hook_failures={self._stats.hook_failures})"
+            )
+        self._prepared = True
 
     # -- hook subprocess -----------------------------------------------------
 
     def _hook_env(self, home: Path) -> dict[str, str]:
-        # Identity isolation: the plugin also reads legacy user tags
-        # derived from git email / USER / hostname+username. A per-family
-        # identity keeps those tags empty, so recall reads only this
-        # family's container (no memories of the key owner leak in).
+        # Identity isolation, stated honestly: writes go only to the
+        # canonical family container (``projectContainerTag``), but the
+        # plugin's reads also consult legacy user/project tags derived
+        # from the git-root cwd path (``getAllReadTags()`` in plugin
+        # 1.2.1: ``user_project_<sha256(basePath)>``,
+        # ``repo_<name>__<sha256(remote|path)>``, ``codex_project_...``).
+        # A per-family identity (USER / SUPERMEMORY_USER_TAG) empties the
+        # user-derived tags, and the hooks run with a unique per-family
+        # cwd under the run workdir while GIT_CEILING_DIRECTORIES is
+        # ceiled at that workdir, so git discovery from the hook cwd
+        # finds no repository at or above the run output tree and the
+        # path-derived legacy tags resolve to this family's unique cwd
+        # path — empty containers. A dedicated Supermemory account/key
+        # is still recommended whenever the plugin is pointed at any
+        # non-local or shared server.
         identity = f"memroi-{self.run_token}-{self.container_tag}"
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -970,6 +994,7 @@ class SupermemoryBackend:
             "USERNAME": identity,
             "SUPERMEMORY_USER_TAG": identity,
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CEILING_DIRECTORIES": str(self.workdir),
             "SUPERMEMORY_CODEX_API_KEY": str(self._api_key or ""),
         }
         env["SUPERMEMORY_API_URL"] = self.base_url
@@ -1032,7 +1057,9 @@ class SupermemoryBackend:
             self.hook_records.append(record)
             return {}, False
         record.update(
-            stdout_digest=hashlib.sha256((stdout_text or "").encode("utf-8")).hexdigest(),
+            stdout_digest=hashlib.sha256(
+                (stdout_text or "").encode("utf-8")
+            ).hexdigest(),
             exit_code=exit_code,
             duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
         )
@@ -1111,7 +1138,10 @@ class SupermemoryBackend:
                 )
             else:
                 records.append(
-                    {"round_id": f"{self.scenario_id}-r{index + 1}", "messages": list(item)}
+                    {
+                        "round_id": f"{self.scenario_id}-r{index + 1}",
+                        "messages": list(item),
+                    }
                 )
         return records
 
@@ -1154,6 +1184,7 @@ class SupermemoryBackend:
         self.prepare()
         records = self._normalize_records(segments)
         captures_before = self._stats.captures
+        missing_before = self._stats.capture_missing
         attempted = 0
         last_turn: tuple[str, str] | None = None
         last_saved = True
@@ -1172,7 +1203,9 @@ class SupermemoryBackend:
                 self._ts_tick += float(len(rendered.records) - 1)
             self._stats.dropped_tool_messages += int(rendered.orphan_tool_results)
             self._stats.dropped_system_messages += int(rendered.dropped_system_messages)
-            rows = [row for row in rendered.records if row.get("type") != "session_meta"]
+            rows = [
+                row for row in rendered.records if row.get("type") != "session_meta"
+            ]
             if not rows:
                 self._stats.segments_incomplete += 1
                 continue
@@ -1202,10 +1235,18 @@ class SupermemoryBackend:
                 self._stats.captures += 1
                 self._stats.capture_missing = max(0, self._stats.capture_missing - 1)
         stage_captures = self._stats.captures - captures_before
+        stage_missing = self._stats.capture_missing - missing_before
         if attempted > 0 and stage_captures == 0:
             self._fail(
                 f"supermemory: no capture saved for scenario {self.scenario_id} "
                 f"(attempted={attempted}, hook_failures={self._stats.hook_failures})"
+            )
+        if stage_captures > 0 and stage_missing > 0:
+            self._fail(
+                f"supermemory: partial capture for scenario {self.scenario_id} "
+                f"(captures={stage_captures}, capture_missing={stage_missing}, "
+                f"attempted={attempted}, hook_failures={self._stats.hook_failures}); "
+                "refusing to continue on a truncated memory"
             )
         if stage_captures > 0:
             self._wait_barrier()
@@ -1267,13 +1308,24 @@ class SupermemoryBackend:
         while True:
             self._stats.barrier_polls += 1
             state = self._fetch_state()
-            if state is not None:
+            if state is None:
+                # A failed poll (error / 5xx between polls) breaks the
+                # consecutive-done streak: the two done polls that arm
+                # the barrier must be back to back.
+                consecutive = 0
+            else:
                 last_state = state
                 status, dreaming = state
                 if status == _FAILED:
                     self._fail(
                         f"supermemory: document processing failed for scenario "
                         f"{self.scenario_id}"
+                    )
+                if dreaming == _FAILED:
+                    self._fail(
+                        f"supermemory: dreaming failed for scenario "
+                        f"{self.scenario_id} (status={status!r}, "
+                        f"dreamingStatus={dreaming!r})"
                     )
                 if status == _DONE and dreaming == _DONE:
                     consecutive += 1
@@ -1341,7 +1393,9 @@ class SupermemoryBackend:
                     f"scenario {self.scenario_id}; refusing delta from zero"
                 )
             missing = [
-                key for key in _TELESCOPE_SETTLED_KEYS if key not in now or key not in baseline
+                key
+                for key in _TELESCOPE_SETTLED_KEYS
+                if key not in now or key not in baseline
             ]
             if missing:
                 self._fail(
@@ -1469,7 +1523,9 @@ class SupermemoryBackend:
             timeout=self.config.limits.hook_timeout_s,
         )
         if not prompt_ok:
-            self._settle_after_probes_quiet(f"fork UserPromptSubmit failed for probe {label}")
+            self._settle_after_probes_quiet(
+                f"fork UserPromptSubmit failed for probe {label}"
+            )
             text = f"supermemory: fork UserPromptSubmit failed for probe {label}"
             self._record_fork_error(text)
             raise MemoryBackendError(text)
@@ -1510,12 +1566,15 @@ class SupermemoryBackend:
             chunks, self.budget_tokens
         )
         item_counts = [count_memory_items(block) for block in chunks]
+        # returned_count counts items actually delivered after packing,
+        # not everything the plugin emitted before the budget cut.
+        delivered_count = sum(item_counts[index] for index in selected)
         diagnostics: dict[str, Any] = {
             "backend": self.name,
             "deviation": SUPERMEMORY_RENDER_DEVIATION,
             "probe_read_path": "plugin_hook_fork_recall_only",
             "context_limit": "plugin: maxProfileItems per profile list + 5 recall results",
-            "returned_count": sum(item_counts),
+            "returned_count": delivered_count,
             "profile_items": count_memory_items(profile_block),
             "recall_items": count_memory_items(recall_block),
             "selected_indices": selected,
@@ -1532,7 +1591,7 @@ class SupermemoryBackend:
             text=packed_text,
             chunks=[chunks[index] for index in selected],
             tokens=tokens,
-            item_count=sum(item_counts[index] for index in selected),
+            item_count=delivered_count,
             omitted_count=int(omitted),
             diagnostics=diagnostics,
         )
@@ -1596,9 +1655,9 @@ class SupermemoryBackend:
             3,
         )
         row["rounds_submitted"] = row["captures"]
-        row["extraction_cost_usd"] = float(after.get("extraction_cost_usd") or 0.0) - float(
-            before.get("extraction_cost_usd") or 0.0
-        )
+        row["extraction_cost_usd"] = float(
+            after.get("extraction_cost_usd") or 0.0
+        ) - float(before.get("extraction_cost_usd") or 0.0)
         row["embedding_cost_usd"] = 0.0
         row["mcp_tool_calls"] = 0
         row["metering_complete"] = bool(after.get("metering_complete"))
