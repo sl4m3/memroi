@@ -67,7 +67,15 @@ External memory systems (live only; each has a sidecar template in
 - `hindsight` — Hindsight coding-agent plugin with its native transcript
   feeding, pinned images (`configs/hindsight.json`);
 - `cognee` — Cognee Codex plugin with PostToolUse feeding and a delayed
-  cognify barrier, pinned image (`configs/cognee.json`).
+  cognify barrier, pinned image (`configs/cognee.json`);
+- `memobase` — Memobase self-hosted (the developer's own docker stack:
+  pinned `ghcr.io/memodb-io/memobase:0.0.42`, `pgvector/pgvector:pg17`,
+  `redis:7.4`) driven by the official SDK (`pip install '.[memobase]'`,
+  pinned `memobase==0.0.27`): each history record goes in as a
+  `ChatBlob` with its real message times, the stage ends with the
+  product's own `flush`, and the probe injects `user.context()` with
+  the 4096-token budget (`configs/memobase.json`). Memobase Cloud is
+  never used.
 
 The built-in arms keep the benchmark runnable with no keys and no
 services. Deferred axes and the leaderboard model are sketched in
@@ -173,12 +181,13 @@ live:
 | `configs/scenarios/all-reme.json` | live | `data/memory-lifecycle-2026-11-22/` | `reme` | ReMe block of the all-size live run (`reme_file` sidecar, no `mem0_file`/`ledgermind_file`); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-hindsight.json` | live | `data/memory-lifecycle-2026-11-22/` | `hindsight` | Hindsight run on the current corpus (`hindsight_file` sidecar); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-cognee.json` | live | `data/memory-lifecycle-2026-11-22/` | `cognee` | Cognee run on the current corpus (`cognee_file` sidecar); `budget_cap_usd` 10.0. |
+| `configs/scenarios/all-memobase.json` | live | `data/memory-lifecycle-2026-11-22/` | `memobase` | Memobase (self-hosted) run on the current corpus (`memobase_file` sidecar); `budget_cap_usd` 3.0. |
 
 The block configs (`all-baselines.json`, `all-mem0.json`,
 `all-ledgermind.json`, `all-reme.json`) split the six-arm `all.json` run
 by arm group so each block can be launched (and budgeted) separately;
-`all-hindsight.json` and `all-cognee.json` run the two newest arms,
-which `all.json` and `mini.json` do not include yet. All eight configs
+`all-hindsight.json`, `all-cognee.json` and `all-memobase.json` run the
+newest arms, which `all.json` and `mini.json` do not include yet. All the configs
 declare `workers` and `budget_cap_usd` explicitly in the scenario file
 (a scenario-level `generation_concurrency` is a retired knob that the
 runner ignores; LedgerMind's own sidecar still sets it), and set `judge_enabled: true` there;
@@ -280,7 +289,7 @@ operator code — no sandbox is promised. See
 
 - `harness/session_action_baselines.py` — protocol, backends,
   simulator, scoring, metrics, bundles, verifier.
-- `harness/{mem0_oss,ledgermind,reme,hindsight,cognee}_backend.py` —
+- `harness/{mem0_oss,ledgermind,reme,hindsight,cognee,memobase}_backend.py` —
   the external memory arms (plus `*_server.py` helpers for the out-of-process arms).
 - `harness/session_action_judge.py` — the semantic judge overlay.
 - `harness/session_action_providers.py` — recording mock and live
@@ -292,7 +301,7 @@ operator code — no sandbox is promised. See
   that replays a bundle and re-derives its score-bearing evaluations
   and metrics.
 - `configs/provider.json` — the one model/provider preset;
-  `configs/scenarios/*.json` — the eight canonical run configs
+  `configs/scenarios/*.json` — the canonical run configs
   (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,
   `all-ledgermind.json`, `all-reme.json`, `all-hindsight.json`,
   `all-cognee.json`) referencing it via `provider_file`;

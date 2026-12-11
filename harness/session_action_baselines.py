@@ -2021,6 +2021,16 @@ def build_manifest(
         manifest["cognee"] = (
             dict(cognee_block) if isinstance(cognee_block, Mapping) else {}
         )
+    if config.get("memobase_file_sha256"):
+        manifest["memobase_file_sha256"] = str(config["memobase_file_sha256"])
+        manifest["memobase_config_digest"] = str(
+            config.get("memobase_config_digest") or ""
+        )
+        manifest["memobase_version"] = str(config.get("memobase_version") or "")
+        memobase_block = config.get("memobase")
+        manifest["memobase"] = (
+            dict(memobase_block) if isinstance(memobase_block, Mapping) else {}
+        )
     if config.get("judge_enabled"):
         from .session_action_judge import judge_manifest_block
 
@@ -2202,7 +2212,7 @@ def aggregate_metrics(
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
     if (
-        arm in ("reme", "hindsight", "cognee", "ledgermind")
+        arm in ("reme", "hindsight", "cognee", "ledgermind", "memobase")
         and memory_stats is not None
     ):
         # Additive reme split (finding F4): the guard's spent USD
@@ -2475,6 +2485,28 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         cognee_block = manifest.get("cognee")
         if cognee_block is not None and not isinstance(cognee_block, Mapping):
             errors.append("manifest cognee is not an object")
+    # Additive memobase checks: only branch on memobase keys, so bundles
+    # without the memobase arm verify exactly as before.
+    if "memobase_file_sha256" in manifest:
+        digest_value = manifest.get("memobase_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest memobase_file_sha256 is not a 64-hex digest")
+        config_digest = manifest.get("memobase_config_digest")
+        if config_digest is not None:
+            core = (
+                config_digest[len("sha256:") :]
+                if isinstance(config_digest, str)
+                and config_digest.startswith("sha256:")
+                else config_digest
+            )
+            if not (isinstance(core, str) and hex_digest.match(core)):
+                errors.append("manifest memobase_config_digest is not a sha256 digest")
+        version_value = manifest.get("memobase_version")
+        if version_value is not None and not isinstance(version_value, str):
+            errors.append("manifest memobase_version is not a string")
+        memobase_block = manifest.get("memobase")
+        if memobase_block is not None and not isinstance(memobase_block, Mapping):
+            errors.append("manifest memobase is not an object")
     # Additive semantic-judge checks (protocol stays v5, rubric stays v3):
     # only branch on the manifest judge block / per-probe judge keys, so
     # literal bundles verify exactly as before.

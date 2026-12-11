@@ -100,6 +100,19 @@ from harness.cognee_backend import (  # noqa: E402
     validate_cognee_config,
 )
 from harness.cognee_server import CogneeServer  # noqa: E402
+# Import-light: the memobase SDK is imported lazily inside the
+# production client only.
+from harness.memobase_backend import (  # noqa: E402
+    MEMOBASE_CONTEXT_DEFAULTS,
+    MEMOBASE_RENDER_DEVIATION,
+    MEMOBASE_SERVER_VERSION,
+    MemobaseBackend,
+    SdkMemobaseClient,
+    expected_inserts as memobase_expected_inserts,
+    memobase_sdk_installed_version,
+    validate_memobase_config,
+)
+from harness.memobase_server import MemobaseServer  # noqa: E402
 from harness.reme_server import RemeShardServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
@@ -125,6 +138,7 @@ VALID_ARMS = (
     "reme",
     "hindsight",
     "cognee",
+    "memobase",
 )
 LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
@@ -220,6 +234,12 @@ DEFAULTS: dict[str, Any] = {
     "cognee_image_digest": "",
     "cognee": {},
     "_cognee_config": None,
+    "memobase_file": None,
+    "memobase_file_sha256": "",
+    "memobase_config_digest": "",
+    "memobase_version": "",
+    "memobase": {},
+    "_memobase_config": None,
 }
 
 
@@ -823,6 +843,73 @@ def load_config(path: str | Path) -> dict[str, Any]:
     config["input_rate_usd_per_million"] = float(config["input_rate_usd_per_million"])
     config["output_rate_usd_per_million"] = float(config["output_rate_usd_per_million"])
     config["mock_reject_probe_ids"] = sorted(set(config["mock_reject_probe_ids"] or []))
+    # The Memobase template is measured run configuration, read only
+    # from the scenario overlay. It runs after the numeric normalization
+    # so the shared memory_reasoning_effort (provider.json) is final
+    # when frozen into the resolved config. Secret values are never
+    # stored here.
+    config["memobase_file"] = overlay.get("memobase_file")
+    config["memobase_file_sha256"] = ""
+    config["memobase_config_digest"] = ""
+    config["memobase_version"] = ""
+    config["memobase"] = {}
+    config.pop("_memobase_config", None)
+    if config["memobase_file"] is not None:
+        memobase_ref = config["memobase_file"]
+        if not isinstance(memobase_ref, str) or not memobase_ref.strip():
+            raise SessionActionError("memobase_file must be a non-empty string")
+        memobase_path = _resolve_sidecar_file(memobase_ref, path, "memobase_file")
+        resolved_memobase = dataclasses.replace(
+            validate_memobase_config(
+                load_json(memobase_path),
+                run_base_url=str(config.get("base_url") or "") or None,
+                run_model=str(config.get("model") or "") or None,
+            ),
+            reasoning_effort=(
+                str(config["memory_reasoning_effort"])
+                if config.get("memory_reasoning_effort")
+                else None
+            ),
+        )
+        config["memobase_file"] = memobase_ref
+        config["_memobase_config"] = resolved_memobase
+        config["memobase_file_sha256"] = digest_file(memobase_path)
+        config["memobase_config_digest"] = digest_json(
+            resolved_memobase.redacted_dict()
+        )
+        config["memobase_version"] = MEMOBASE_SERVER_VERSION
+        config["memobase"] = {
+            "render_deviation": MEMOBASE_RENDER_DEVIATION,
+            "integration": (
+                "self-hosted Memobase server + official Python SDK: "
+                "insert(ChatBlob, sync=True) -> flush(sync=True) -> "
+                "context(max_token_size, chats)"
+            ),
+            "server_version": MEMOBASE_SERVER_VERSION,
+            "image": resolved_memobase.image.ref,
+            "database_image": resolved_memobase.database.ref,
+            "redis_image": resolved_memobase.redis.ref,
+            "sdk": {
+                "package": resolved_memobase.sdk_package,
+                "version": resolved_memobase.sdk_version,
+                "wheel_sha256": resolved_memobase.sdk_wheel_sha256,
+                "installed": memobase_sdk_installed_version(),
+            },
+            "server_config": "shipped defaults; MEMOBASE_* overrides only for "
+            "LLM/embedding endpoints, model names and embedding_dim",
+            "context_params": {
+                "max_token_size": int(config["memory_injection_budget_tokens"]),
+                "chats": "[probe goal as one user message]",
+                **MEMOBASE_CONTEXT_DEFAULTS,
+            },
+            "llm_model": resolved_memobase.llm_model,
+            "embedding_model": resolved_memobase.embedding_model,
+            "embedding_dimensions": resolved_memobase.embedding_dimensions,
+            "reasoning_effort": resolved_memobase.reasoning_effort,
+            "timestamps_passed": True,
+            "deployment": "local docker (pgvector pg17 + redis 7.4 + memobase api); "
+            "Memobase Cloud is never used",
+        }
     validate_config(config)
     return config
 
@@ -970,6 +1057,17 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "hook entrypoints and inference services); offline is "
                 "allowed only with a test _cognee_server_factory or "
                 "_cognee_backend_factory seam"
+            )
+    if "memobase" in config["arms"]:
+        if not config.get("_memobase_config"):
+            raise SessionActionError(
+                "memobase arm requires memobase_file with a resolvable memobase config"
+            )
+        if config["mode"] == "offline" and not config.get("_memobase_server_factory"):
+            raise SessionActionError(
+                "memobase arm requires live mode (local Memobase server and "
+                "inference services); offline is allowed only with a test "
+                "_memobase_server_factory seam"
             )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
@@ -2976,6 +3074,8 @@ def _aggregate_memory_stats(
         return _aggregate_hindsight_stats(config, arm_memory_stats)
     if arm == "cognee":
         return _aggregate_cognee_stats(config, arm_memory_stats)
+    if arm == "memobase":
+        return _aggregate_memobase_stats(config, arm_memory_stats)
     resolved_mem0 = config["_mem0_config"]
 
     def total(key: str) -> int:
@@ -3306,6 +3406,20 @@ def run_arm(
             proxy_limiter=proxy_limiter,
             gateway=gateway,
         )
+    if arm == "memobase":
+        # One local Memobase server; one Memobase user per family.
+        return _run_memobase_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
     if _workers_of(config) > 1:
         return _run_arm_parallel(
             config,
@@ -3547,6 +3661,20 @@ def _run_arm_parallel(
         )
     if arm == "cognee":
         return _run_cognee_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "memobase":
+        # One local Memobase server; one Memobase user per family.
+        return _run_memobase_family_parallel(
             config,
             arm,
             jobs,
@@ -5116,6 +5244,435 @@ def _run_cognee_family_parallel(
     )
 
 
+def memobase_work_root(config: Mapping[str, Any]) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "memobase_work"
+
+
+def _make_memobase_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    resolved = config["_memobase_config"]
+    factory = config.get("_memobase_server_factory")
+    if factory is not None:
+        return factory(
+            resolved,
+            workdir=workdir,
+            run_token=run_token,
+            limiter=limiter,
+            gateway=gateway,
+        )
+    return MemobaseServer(
+        resolved,
+        workdir=workdir,
+        run_token=run_token,
+        rates=_cognee_rates(config),
+        limiter=limiter,
+        gateway=gateway,
+    )
+
+
+def _make_memobase_client(config: Mapping[str, Any], server: Any) -> Any:
+    """One SDK client per family (the official ``MemoBaseClient``)."""
+
+    make_client = getattr(server, "make_client", None)
+    if callable(make_client):  # test seam: fake servers hand out fakes
+        return make_client()
+    resolved = config["_memobase_config"]
+    return SdkMemobaseClient(
+        server.project_url,
+        server.access_token,
+        resolved.request_timeout_s,
+        expected_version=resolved.sdk_version,
+    )
+
+
+def _memobase_expected_inserts(families: list[dict[str, Any]]) -> int:
+    """Offline count of ChatBlob inserts for the continuous family plan."""
+
+    return sum(
+        memobase_expected_inserts(entry["segments"])
+        for family in families
+        for entry in family["entries"]
+    )
+
+
+def _update_memobase_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_inserts: int,
+    server_info: Mapping[str, Any],
+) -> None:
+    """Record the family plan in ``config["memobase"]["continuous"]``."""
+
+    block = config.get("memobase") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["server"] = dict(server_info)
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "one Memobase user per scenario_id on one local server",
+        "probe_read_path": "context_only",
+        "part2_format": "clean_split",
+        "turn_unit": "one ChatBlob insert per planner record, then one flush per stage",
+        "expected_inserts": int(expected_inserts),
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def _memobase_metering_reconciles(
+    server: Any, run_counter: Mapping[str, Any]
+) -> bool | None:
+    """Arm-end check: every metered LLM call was settled into the guard."""
+
+    proxy = getattr(server, "proxy", None)
+    snapshot = getattr(proxy, "snapshot", None)
+    if not callable(snapshot):
+        return None
+    final = dict(snapshot() or {})
+    baseline0 = dict(getattr(server, "proxy_baseline0", {}) or {})
+    metered = int(final.get("llm_calls") or 0) - int(baseline0.get("llm_calls") or 0)
+    return metered == int(run_counter.get("settled_llm_calls", 0))
+
+
+def _aggregate_memobase_stats(
+    config: Mapping[str, Any], arm_memory_stats: list[dict[str, Any]]
+) -> dict[str, Any]:
+    resolved = config["_memobase_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    return {
+        "inserts": total("inserts"),
+        "retried_inserts": total("retried_inserts"),
+        "flush_calls": total("flush_calls"),
+        "context_calls": total("context_calls"),
+        "retried_context_calls": total("retried_context_calls"),
+        "context_clipped": total("context_clipped"),
+        "records_submitted": total("records_submitted"),
+        "empty_records": total("empty_records"),
+        "user_messages_fed": total("user_messages_fed"),
+        "assistant_messages_fed": total("assistant_messages_fed"),
+        "tool_calls_dropped": total("tool_calls_dropped"),
+        "tool_results_dropped": total("tool_results_dropped"),
+        "system_dropped": total("system_dropped"),
+        "timestamps_passed": total("timestamps_passed"),
+        "timestamps_missing": total("timestamps_missing"),
+        "fed_benchmark_tokens": total("fed_benchmark_tokens"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": sum(
+            float(row.get("extraction_cost_usd") or 0.0) for row in arm_memory_stats
+        ),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "caps": {
+            "max_rounds_per_family": resolved.max_rounds_per_family,
+            "max_rounds_per_run": resolved.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "metering_complete": all(
+            row.get("metering_complete", True) is not False
+            for row in arm_memory_stats
+        ),
+        "status": "metered_proxy",
+    }
+
+
+def _run_memobase_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel Memobase execution (one local server, user per family).
+
+    Same family contract as the other continuous arms: each stage's
+    records go in once (clean-split part 2) through ``ingest_rounds``,
+    whose return is the barrier (every insert, the buffer processing it
+    triggered and the final ``flush(sync=True)`` finished, spend
+    settled); the probe only reads via ``recall`` (``user.context``).
+    An ingest failure poisons the rest of the family; a context failure
+    marks only that probe; agent ``ProviderError`` never poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _scenario_families(jobs, part2_full_round=False)
+    expected_inserts = _memobase_expected_inserts(families)
+    run_token = uuid.uuid4().hex[:8]
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    run_counter: dict[str, Any] = {"rounds": 0}
+    run_lock = threading.Lock()
+    workdir = memobase_work_root(config)
+    server_holder: list[Any] = []
+
+    def stage_row(
+        backend: MemobaseBackend, before: dict[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        row = backend.stats_delta(before)
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any], backend: MemobaseBackend
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        scenario_id = str(family["scenario_id"])
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = backend.recall(query)
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            backend.close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    prepared: dict[str, MemobaseBackend] = {}
+    try:
+        server = _make_memobase_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        run_counter["proxy_baseline"] = dict(
+            getattr(server, "proxy_baseline0", {}) or {}
+        )
+        proxy = getattr(server, "proxy", None)
+        proxy_snapshot = getattr(proxy, "snapshot", None)
+        # Fail-fast prepare: one Memobase user per family, created before
+        # any family starts, so a server/auth failure aborts the run.
+        for family in families:
+            scenario_id = str(family["scenario_id"])
+            backend = MemobaseBackend(
+                config["_memobase_config"],
+                scenario_id=scenario_id,
+                budget_tokens=config["memory_injection_budget_tokens"],
+                client=_make_memobase_client(config, server),
+                guard=guard,
+                proxy_snapshot=proxy_snapshot if callable(proxy_snapshot) else None,
+                run_counter=run_counter,
+                run_lock=run_lock,
+            )
+            prepared[scenario_id] = backend
+            backend.prepare()
+        _update_memobase_manifest_families(
+            config,
+            families,
+            expected_inserts=expected_inserts,
+            server_info={
+                "api_version": str(getattr(server, "api_version", "") or ""),
+                "container_starts_ms": list(
+                    getattr(server, "container_starts_ms", []) or []
+                ),
+                "reasoning_effort_applied": bool(
+                    getattr(server, "reasoning_effort_applied", False)
+                ),
+                "workdir": "memobase_work",
+            },
+        )
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [
+                pool.submit(
+                    process_family,
+                    family,
+                    prepared.pop(str(family["scenario_id"])),
+                )
+                for family in families
+            ]
+            for future in as_completed(futures):
+                results.update(future.result())
+        if _memobase_metering_reconciles(server, run_counter) is False:
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
+    finally:
+        for backend in prepared.values():
+            try:
+                backend.close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
 def _hindsight_recall(backend: Any, query: str, probe_id: str) -> Any:
     """Recall with explicit probe_id when the backend accepts it."""
 
@@ -5600,6 +6157,13 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             cognee_family_rows = _cognee_families(jobs)
             derived_calls += sum(
                 int(row["rounds_planned"]) for row in cognee_family_rows
+            )
+        # Memobase inserts reserve one guard call per ChatBlob insert;
+        # the server's extraction spend is settled through the
+        # /memobase/ gateway route (registered by the server module).
+        if "memobase" in config["arms"] and config.get("_memobase_config") is not None:
+            derived_calls += _memobase_expected_inserts(
+                _scenario_families(jobs, part2_full_round=False)
             )
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):

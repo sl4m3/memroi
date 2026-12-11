@@ -12,6 +12,7 @@ dependencies = []
 
 [project.optional-dependencies]
 mem0 = ["mem0ai==2.2.1"]
+memobase = ["memobase==0.0.27"]
 
 [tool.pytest.ini_options]
 markers = [

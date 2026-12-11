@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **New arm `memobase` (self-hosted Memobase):** runs the developer's own
+  local stack (pinned `ghcr.io/memodb-io/memobase:0.0.42`,
+  `pgvector/pgvector:pg17`, `redis:7.4`, all by digest) on a per-run
+  docker network, with the official SDK (`memobase==0.0.27`, extra
+  `.[memobase]`). One Memobase user per scenario family; each record is
+  one `ChatBlob` (user and assistant text with `created_at` = the real
+  message time) inserted with `sync=True`, the stage ends with
+  `flush(sync=True)`, and the probe injects `user.context(max_token_size=4096,
+  chats=[goal])`. Server config stays at the shipped defaults apart from
+  the model and embedding endpoints. Model and embedding calls go
+  through the `/memobase/` metering route and settle into the run
+  budget. Config `configs/memobase.json`, scenario
+  `configs/scenarios/all-memobase.json`, offline tests in
+  `tests/test_memobase_backend.py`.
+
 - **Real message times for every arm:** history messages carry the
   recorded source time from the corpus. `raw_history` shows a `time`
   field, `sqlite_fts5` shows the time on each recalled row (not indexed),
