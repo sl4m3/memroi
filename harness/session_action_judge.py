@@ -708,6 +708,11 @@ def make_live_semantic_judge(
         allow_fallbacks=bool(config.get("allow_fallbacks", False)),
         quota_limiter=limiter,
         prompt_cache_key=False,
+        prompt_cache_run_id=(
+            str(config["prompt_cache_run_id"])
+            if config.get("prompt_cache_run_id")
+            else None
+        ),
         generation_semaphore=semaphore,
     )
     return LiveSemanticJudge(

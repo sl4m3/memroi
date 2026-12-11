@@ -94,24 +94,30 @@ def _offline_in_memory(config: dict) -> dict:
 # source timestamps (mini ISO timestamps now parse and render as
 # ``time`` / ``[time]:``; scores unchanged) -- manifest and no_memory
 # hashes are untouched.
+# Refreshed for the manifest/cost/FTS5-render changes: manifest gained
+# git/provider_settings/repeats top-level fields (git pinned to
+# null/false by the test) and the fts5 template digest changed with the
+# corrected template; metrics gained cost_agent_usd/cost_judge_usd;
+# sqlite_fts5 probes/calls use the chronological ``M<n> [#seq time]:``
+# rendering. no_memory/raw_history probes and calls are unchanged.
 LEGACY_GOLDEN = {
     "no_memory": {
-        "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
-        "metrics.json": "6daef5e7a5b2e8f20153cec41beaa94cb042aa7b282515db9dd4d28dd797416f",
+        "manifest.json": "7582cf51eb28f44d0a17bc1d088bfceedbd0a5b488b054d1a5b524184add0d49",
+        "metrics.json": "84e8c7ce048cd321abd9befe3ae15ec6b3de35da2fc95bce29e61410567d5c17",
         "probes.jsonl": "33d031d6b8d590f58dec34f0c0b3927422475cd50fd9720073878d5ac7c1a1ff",
         "calls.jsonl": "d5a0a9b0be3290376200b78cb57df58c714c9cd215f52effba21632c153ab515",
     },
     "raw_history": {
-        "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
-        "metrics.json": "1eb0cfe7a9adf84ee51f82d9f97ac99b85c582690e4d8420fe03af123acbb3ac",
+        "manifest.json": "7582cf51eb28f44d0a17bc1d088bfceedbd0a5b488b054d1a5b524184add0d49",
+        "metrics.json": "07631275dde4548e351492b8e4b0c05da3d84fd364f72a845e93826ede847fd9",
         "probes.jsonl": "de467fe926ed2d29b39094e3786dd5d9ab37dbd441ff2412716618d6a92fbc5b",
         "calls.jsonl": "0fab375e31611d8bf156bce18dc4aa0409cf642fe92314ca0bfad0187dab897d",
     },
     "sqlite_fts5": {
-        "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
-        "metrics.json": "05e076a9de39f6bea43c77efbb05b7b2744851d38ef16a2b6066be45b23fe949",
-        "probes.jsonl": "d14c9b98b5d4d20f6b5a8d381a2ff9ae092f8d10b539b5c00aff52b4dfcb4efa",
-        "calls.jsonl": "c04122f2971752ec0901b7ee024a4f2a388efa3014b34bfa3ae516803e0b4197",
+        "manifest.json": "7582cf51eb28f44d0a17bc1d088bfceedbd0a5b488b054d1a5b524184add0d49",
+        "metrics.json": "6a51c77dbd8a1665d403a5db9596374964575fdc7078df552137ffddb4b8cdae",
+        "probes.jsonl": "fe24505d28f03b0b130d83ba33836241555d8062fa3556880f115230bc2a35e4",
+        "calls.jsonl": "084575b2d3d68ef1bd4b32a6742cb5d3c445ed3c106c4143c1e036eb76e968bc",
     },
 }
 
@@ -1024,7 +1030,13 @@ def test_provider_error_pour_into_runner_trace(tmp_path: Path, monkeypatch) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_mini_byte_identical_to_baseline(tmp_path: Path) -> None:
+def test_legacy_mini_byte_identical_to_baseline(tmp_path: Path, monkeypatch) -> None:
+    # Git provenance in the manifest is environment-volatile (HEAD /
+    # dirty depend on the checkout state), so pin it here; the git
+    # capture itself is covered by manifest unit tests.
+    monkeypatch.setattr(
+        sab, "_git_manifest_fields", lambda: {"head": None, "dirty": False}
+    )
     config = _offline_in_memory(runner.load_config(MINI_CONFIG))
     config["out_dir"] = str(tmp_path)
     runner.run(config)

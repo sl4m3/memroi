@@ -24,6 +24,7 @@ import random
 import re
 import sqlite3
 import statistics
+import subprocess
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -48,12 +49,13 @@ DEFAULT_TOP_K = 8
 ACTION_SUFFIX = " Record every requested field through its action, then finish."
 
 FTS5_TEMPLATE = (
-    "CREATE VIRTUAL TABLE docs USING fts5(content, role UNINDEXED, seq UNINDEXED);"
-    "SELECT content, role, seq FROM docs WHERE docs MATCH ? "
+    "CREATE VIRTUAL TABLE docs USING fts5("
+    "content, role UNINDEXED, seq UNINDEXED, time UNINDEXED);"
+    "SELECT content, role, seq, time FROM docs WHERE docs MATCH ? "
     "ORDER BY bm25(docs) ASC, rowid DESC LIMIT ?"
 )
 FTS5_DEVIATION = (
-    "one probe_messages message per FTS5 row (role and seq UNINDEXED); "
+    "one probe_messages message per FTS5 row (role, seq and time UNINDEXED); "
     "the reference backend indexes one record per round"
 )
 
@@ -1273,20 +1275,42 @@ class FTS5Backend:
                 "ORDER BY bm25(docs) ASC, rowid DESC LIMIT ?",
                 (expression, self.top_k),
             ).fetchall()
-        # The record's real time is shown, never indexed (dates would skew
-        # BM25 toward date tokens).
-        numbered = [
-            f"M{index} [{row[3]}]: {row[0]}" if row[3] else f"M{index}: {row[0]}"
-            for index, row in enumerate(rows, start=1)
-        ]
-        text, tokens, truncated, omitted, selected = pack_complete_context(
-            numbered, self.budget, min_items=0
+
+        # BM25 order is the packing order: budget pressure drops the
+        # least relevant hits (the tail of the SQL order), never the
+        # newest. Chronological (seq) order is display-only and is
+        # applied below to the subset the packing kept, so the newest
+        # shown message is last. The record's real time is shown,
+        # never indexed (dates would skew BM25 toward date tokens).
+        def numbered(row: tuple[str, str, int, str], index: int) -> str:
+            return (
+                f"M{index} [#{row[2]} {row[3]}]: {row[0]}"
+                if row[3]
+                else f"M{index} [#{row[2]}]: {row[0]}"
+            )
+
+        ranked = [numbered(row, index) for index, row in enumerate(rows, start=1)]
+        _packed_text, _packed_tokens, truncated, omitted, selected = (
+            pack_complete_context(ranked, self.budget, min_items=0)
         )
+        # Display: the packed subset sorted by seq (newest last), with
+        # M-numbers reassigned in display order (M1 = earliest kept).
+        # ``selected`` (exposed as diagnostics ``selected_indices``)
+        # indexes ``rows``/``ranked`` in BM25 order -- the same
+        # rank-order contract as the other backends -- not display
+        # positions. Text is rebuilt with pack_complete_context's
+        # default "\n\n" separator; renumbering M<k> never changes a
+        # chunk's token count ("M10" is one \w+ token, just like "M1"
+        # and the separator has none), so the packed token count stays
+        # valid for the rebuilt text -- recomputed from it regardless.
+        displayed = sorted((rows[index] for index in selected), key=lambda row: row[2])
+        chunks = [numbered(row, index) for index, row in enumerate(displayed, start=1)]
+        text = "\n\n".join(chunks)
         return MemoryContext(
             text=text,
-            chunks=[numbered[index] for index in selected],
-            tokens=tokens,
-            item_count=len(selected),
+            chunks=chunks,
+            tokens=token_count(text),
+            item_count=len(chunks),
             omitted_count=omitted,
             diagnostics={
                 "backend": self.name,
@@ -1398,13 +1422,18 @@ def probe_messages(scenario: Mapping[str, Any], probe_id: str) -> list[dict[str,
 
 
 def iso_utc(epoch_seconds: float) -> str:
-    """Second-precision ISO-8601 UTC string for a source timestamp."""
+    """ISO-8601 UTC string for a source timestamp, microseconds preserved.
+
+    Fractional source timestamps keep their microsecond part so two
+    messages inside the same second stay distinguishable and ordered;
+    integral timestamps render exactly as before (``isoformat`` omits a
+    zero microsecond part).
+    """
 
     from datetime import datetime, timezone
 
     return (
         datetime.fromtimestamp(float(epoch_seconds), tz=timezone.utc)
-        .replace(microsecond=0)
         .isoformat()
         .replace("+00:00", "Z")
     )
@@ -1976,6 +2005,76 @@ def run_action_probe(
     }
 
 
+def _git_manifest_fields() -> dict[str, Any]:
+    """Best-effort git provenance for the manifest; never raises.
+
+    ``head`` is ``git rev-parse HEAD`` and ``dirty`` reports whether
+    ``git status --porcelain`` is non-empty. When git is unavailable or
+    either command fails, the fields fall back to ``None``/``False``.
+    """
+
+    def _run(args: list[str]) -> str | None:
+        try:
+            completed = subprocess.run(
+                args, capture_output=True, text=True, timeout=10, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if completed.returncode != 0:
+            return None
+        return completed.stdout
+
+    head_out = _run(["git", "rev-parse", "HEAD"])
+    head = head_out.strip() if head_out and head_out.strip() else None
+    status_out = _run(["git", "status", "--porcelain"])
+    dirty = bool(status_out and status_out.strip())
+    return {"head": head, "dirty": dirty}
+
+
+def _resolved_provider_settings(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Allowlisted resolved provider settings for the manifest.
+
+    Only non-secret resolved keys are recorded (model, base_url,
+    reasoning effort, temperature, token cap, timeout, quota); values
+    that are absent/None are omitted. ``api_key*``/header material is
+    never copied because the block is built key by key.
+    """
+
+    settings: dict[str, Any] = {}
+
+    def put(key: str, value: Any) -> None:
+        if value is not None:
+            settings[key] = value
+
+    put("model", config.get("model"))
+    put("base_url", config.get("base_url"))
+    # Same resolution order as create_chat_provider: the flat
+    # reasoning_effort wins over the agent-scoped alias.
+    put(
+        "reasoning_effort",
+        config.get("reasoning_effort") or config.get("agent_reasoning_effort"),
+    )
+    put("temperature", config.get("temperature"))
+    put("max_output_tokens", config.get("max_output_tokens"))
+    put("timeout_s", config.get("timeout_s"))
+    put(
+        "rpm",
+        config.get("provider_rpm") if "provider_rpm" in config else config.get("rpm"),
+    )
+    put(
+        "tpm",
+        config.get("provider_tpm") if "provider_tpm" in config else config.get("tpm"),
+    )
+    return settings
+
+
+def _resolved_repeats(config: Mapping[str, Any]) -> int:
+    raw = config.get("repeats")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return 1
+    return raw
+
+
 def build_manifest(
     *,
     config: Mapping[str, Any],
@@ -2049,6 +2148,9 @@ def build_manifest(
         "scenarios": list(config.get("scenarios") or ()),
         "provider_file_sha256": str(config.get("provider_file_sha256") or ""),
         "provider": str(config.get("provider") or "recording_mock"),
+        "provider_settings": _resolved_provider_settings(config),
+        "git": _git_manifest_fields(),
+        "repeats": _resolved_repeats(config),
         "mode": str(config.get("mode") or "offline"),
         "self_test": str(config.get("mode") or "offline") == "offline",
         "fts5": {
@@ -2386,8 +2488,8 @@ def aggregate_metrics(
     ):
         # Additive reme split (finding F4): the guard's spent USD
         # already includes memory settled via record_cost from the
-        # metering proxy, so agent+judge is the remainder. Legacy
-        # arms keep cost_scope/memory_cost_status byte-identical.
+        # metering proxy, so agent+judge is the remainder. The
+        # agent/judge split and cost_scope are finalized below.
         # LedgerMind joins the split with its own honest status: muse
         # money settles from the gateway route ledger (telescope), but
         # the jev leg bypasses the gateway by pinned product design and
@@ -2412,6 +2514,37 @@ def aggregate_metrics(
             float(cost_usd) - memory_cost, 8
         )
         metrics["costs"]["memory_cost_status"] = "metered_generation_gate"
+    # Split the guard total into its parts. ``cost_usd`` stays the guard
+    # total (compat for audit_bundle/tables, and it is the only figure
+    # that includes judge/memory settle), while ``cost_agent_usd`` /
+    # ``cost_judge_usd`` carry the agent-only and judge-only shares
+    # (metered memory, where present, is ``memory_cost_usd`` above).
+    # ROI consumers must read ``cost_agent_usd``. ``cost_scope`` states
+    # truthfully what the total covers for this arm.
+    judge_cost = round(
+        sum(float(block.get("cost_usd") or 0.0) for block in judge_blocks), 8
+    )
+    has_metered_memory = "memory_cost_usd" in metrics["costs"]
+    metered_memory_cost = float(metrics["costs"].get("memory_cost_usd") or 0.0)
+    agent_cost = round(
+        max(
+            0.0,
+            float(cost_usd)
+            - judge_cost
+            - (metered_memory_cost if has_metered_memory else 0.0),
+        ),
+        8,
+    )
+    metrics["costs"]["cost_agent_usd"] = agent_cost
+    metrics["costs"]["cost_judge_usd"] = judge_cost
+    scope_parts = ["agent"]
+    if judge_blocks:
+        scope_parts.append("judge")
+    if has_metered_memory:
+        scope_parts.append("metered_memory")
+    metrics["costs"]["cost_scope"] = (
+        "_and_".join(scope_parts) if len(scope_parts) > 1 else "agent_only"
+    )
     return metrics
 
 

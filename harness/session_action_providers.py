@@ -649,6 +649,7 @@ class OpenAICompatibleChatProvider:
         allow_fallbacks: bool = False,
         quota_limiter: ProviderQuotaLimiter | None = None,
         prompt_cache_key: bool = False,
+        prompt_cache_run_id: str | None = None,
         sleep_fn: Any = time.sleep,
         generation_semaphore: threading.BoundedSemaphore | None = None,
     ) -> None:
@@ -682,11 +683,21 @@ class OpenAICompatibleChatProvider:
         self.generation_semaphore = generation_semaphore
         self.sleep_fn = sleep_fn
         self.prompt_cache_key = bool(prompt_cache_key)
-        # One nonce per provider instance (= per arm run). Combined with the
-        # task id it routes every step of a probe to the same backend, where
-        # the probe's prefix actually lives in cache, while a fresh run
-        # starts cold instead of inheriting another run's cache state.
-        self._cache_run_id = uuid.uuid4().hex[:12] if self.prompt_cache_key else ""
+        # One nonce per runner run, supplied by the runner (stable across
+        # every provider instance/arm of that run) or generated here for
+        # standalone construction. Combined with the task id it routes
+        # every step of a probe to the same backend, where the probe's
+        # prefix actually lives in cache, while a fresh run starts cold
+        # instead of inheriting another run's cache state.
+        supplied_run_id = (
+            str(prompt_cache_run_id).strip() if prompt_cache_run_id else ""
+        )
+        if supplied_run_id:
+            self._cache_run_id = supplied_run_id
+        elif self.prompt_cache_key:
+            self._cache_run_id = uuid.uuid4().hex[:12]
+        else:
+            self._cache_run_id = ""
         self.records: list[dict[str, Any]] = []
 
     def _cache_key_for(self, task_id: str) -> str | None:
@@ -1007,7 +1018,9 @@ class OpenAICompatibleChatProvider:
                 # Only a tool whose own schema declares an array/object
                 # parameter (claude-mem's MCP search tools) gets one; the
                 # value travels as compact JSON text like every argument.
-                text_value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                text_value = json.dumps(
+                    value, ensure_ascii=False, separators=(",", ":")
+                )
             else:
                 self._fail(record, "provider tool argument is not a scalar", body=body)
                 raise ProviderError("provider tool argument is not a scalar")
@@ -1199,5 +1212,10 @@ def create_chat_provider(
         allow_fallbacks=bool(config.get("allow_fallbacks", False)),
         quota_limiter=quota_limiter or make_provider_quota_limiter(config),
         prompt_cache_key=bool(config.get("prompt_cache_key", False)),
+        prompt_cache_run_id=(
+            str(config["prompt_cache_run_id"])
+            if config.get("prompt_cache_run_id")
+            else None
+        ),
         generation_semaphore=generation_semaphore,
     )

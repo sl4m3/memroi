@@ -260,6 +260,7 @@ DEFAULTS: dict[str, Any] = {
     "provider_tpm": None,
     "provider_token_file": None,
     "prompt_cache_key": False,
+    "prompt_cache_run_id": None,
     "scenarios": None,
     "provider_file_sha256": "",
     "hooks_file": None,
@@ -9859,6 +9860,13 @@ def _run_supermemory_family_parallel(
 def run(config: Mapping[str, Any]) -> dict[str, Any]:
     jobs, hashes, derived = build_jobs(config)
     config = dict(config)
+    # One prompt-cache run id per runner launch (``run`` is the launch
+    # unit: ``main`` -> ``run_repeated`` -> one ``run`` per repeat, so
+    # repeats stay cold-start independent). Threaded through the config
+    # into every provider this run builds; the key itself is composed
+    # per task in the provider.
+    if not config.get("prompt_cache_run_id"):
+        config["prompt_cache_run_id"] = uuid.uuid4().hex[:12]
     # Legacy scenario knob, retired: ignore wherever present.
     config.pop("generation_concurrency", None)
     if config.get("max_calls") is None:
