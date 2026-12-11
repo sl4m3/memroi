@@ -269,7 +269,8 @@ whenever the plugin is pointed at any non-local or shared server.
    `supermemory-server-<platform>` from the `server-v0.0.9` release on
    GitHub and point `SUPERMEMORY_SERVER_BIN` at it. The binary's sha256
    is pinned per platform in `configs/supermemory.json`, so another
-   version fails at load.
+   version fails at server start (`verify_binary` checks the pin when
+   the local server starts).
 2. Unpack the pinned plugin release into `SUPERMEMORY_PLUGIN_ROOT` and
    keep the tarball next to it (its digest is checked):
 
