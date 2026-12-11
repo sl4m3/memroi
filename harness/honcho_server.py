@@ -294,23 +294,26 @@ class HonchoServer:
             **self._proxy_kwargs(),
         )
         self.proxy_baseline0 = self.proxy.snapshot()
-        if embedded:
-            assert self._gateway is not None
-            self._gateway.register_route("honcho", self.proxy)
-        else:
-            self.proxy.start()
-        route_base = self.proxy.base_url  # container-reachable .../v1
-
         started = self._clock()
         try:
+            if embedded:
+                assert self._gateway is not None
+                self._gateway.register_route("honcho", self.proxy)
+            else:
+                self.proxy.start()
+            route_base = self.proxy.base_url  # container-reachable .../v1
             self._start_containers(route_base)
             self._started = True
             self._wait_healthy()
+            self.container_starts_ms.append(
+                float((self._clock() - started) * 1000.0)
+            )
+            # Preflight is part of start(): a version/embedding mismatch
+            # must tear down everything raised so far, not leak it.
+            self._verify_preflight()
         except BaseException:
-            self._teardown_containers()
+            self._teardown_after_failed_start()
             raise
-        self.container_starts_ms.append(float((self._clock() - started) * 1000.0))
-        self._verify_preflight()
 
     def _start_containers(self, route_base: str) -> None:
         cfg = self.config
@@ -457,6 +460,31 @@ class HonchoServer:
                 pass
             self._network_created = False
 
+    def _teardown_after_failed_start(self) -> None:
+        """Undo a failed start(): containers, network, proxy, env files.
+
+        ``closed`` stays False so a later ``start()`` retries from
+        scratch (including a fresh preflight) instead of being a no-op.
+        """
+
+        self._started = False
+        try:
+            self._teardown_containers()
+        finally:
+            self._api_port = None
+            for path in self._env_files:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._env_files.clear()
+            if self.proxy is not None:
+                try:
+                    if not self.proxy.embedded:
+                        self.proxy.stop()
+                finally:
+                    self.proxy = None
+
     def close(self) -> None:
         if self.closed:
             return
@@ -528,13 +556,12 @@ class HonchoServer:
         except Exception:
             return None
         if status == 404:
-            # No workspace yet means nothing queued for it.
-            return {
-                "total_work_units": 0,
-                "completed_work_units": 0,
-                "in_progress_work_units": 0,
-                "pending_work_units": 0,
-            }
+            # Fail closed: by the time the barrier polls, the workspace
+            # exists (the seed recall created it), so a 404 means a
+            # broken route/API shape, not an empty queue. Returning
+            # zeros here would fake a drained queue; None makes the
+            # barrier wait and then fail loudly at its deadline.
+            return None
         if status != 200 or not isinstance(body, Mapping):
             return None
         return dict(body)

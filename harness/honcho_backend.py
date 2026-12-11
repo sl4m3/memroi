@@ -1474,18 +1474,39 @@ class HonchoBackend:
 
         schedule = getattr(self.server, "schedule_dream", None)
         if not callable(schedule):
-            return
+            # Fail closed: without the endpoint the thresholds cannot be
+            # applied at all, and silently skipping every dream would
+            # pass the barrier with dreams never scheduled.
+            self._fail(
+                "honcho: dream gate requires the server schedule_dream "
+                f"endpoint (scenario {self.scenario_id})"
+            )
         source_now = self._history_floor
+        if source_now is None:
+            # Fail closed: without the recorded source clock the
+            # min-hours-between-dreams threshold cannot be evaluated;
+            # scheduling anyway would bypass it silently.
+            self._fail(
+                "honcho: dream gate has no recorded source clock "
+                f"(_history_floor is None) for scenario {self.scenario_id}; "
+                "refusing to guess the dream thresholds"
+            )
         scheduled = False
         for observer in (PEER_NAME, AI_PEER):
             count = self._explicit_count(observer)
             if count is None:
-                continue
+                # Fail closed: an unknown conclusion count must not be
+                # read as "below threshold" (that skipped dreams silently).
+                self._fail(
+                    "honcho: explicit conclusion count unknown for observer "
+                    f"{observer} (scenario {self.scenario_id}); refusing to "
+                    "skip the dream gate silently"
+                )
             since = count - int(self._dream_baseline.get(observer, 0))
             if since < self.config.dream_document_threshold:
                 continue
             last = self._last_dream_ts.get(observer)
-            if last is not None and source_now is not None:
+            if last is not None:
                 hours = (source_now - last) / 3600.0
                 if hours < self.config.dream_min_hours_between_dreams:
                     continue
@@ -1505,8 +1526,7 @@ class HonchoBackend:
                     f"({observer})"
                 )
             self._dream_baseline[observer] = count
-            if source_now is not None:
-                self._last_dream_ts[observer] = source_now
+            self._last_dream_ts[observer] = source_now
             self._stats.dreams_scheduled += 1
             self.dream_log.append(
                 {

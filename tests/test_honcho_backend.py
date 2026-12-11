@@ -261,6 +261,53 @@ def test_dream_gate_uses_developer_threshold_on_recorded_clock(tmp_path):
     assert backend.stats()["dreams_scheduled"] == 2
 
 
+def test_barrier_fails_when_queue_status_unknown(tmp_path):
+    # F2: queue status None (e.g. a 404 from the honcho server, which
+    # HonchoServer now maps to None) is not "drained": the barrier
+    # waits and then fails loudly at its deadline.
+    server = FakeServer()
+    server.queue_status = lambda _ws: None
+    ticks = iter(range(0, 10_000_000, 600))
+    backend = _backend(tmp_path, server=server, clock=lambda: float(next(ticks)))
+    with pytest.raises(MemoryBackendError, match="not drained"):
+        backend.ingest_rounds([segment("r1", BASE_TS)])
+    assert backend.stats()["queue_drained_last"] is False
+
+
+def test_dream_gate_fails_closed_when_count_unknown(tmp_path):
+    # F3: an unreadable explicit-conclusion count must fail the stage,
+    # not silently skip the dream.
+    server = FakeServer()
+    server.explicit_conclusion_count = lambda *_a: None
+    backend = _backend(tmp_path, server=server)
+    with pytest.raises(MemoryBackendError, match="count unknown"):
+        backend.ingest_rounds([segment("r1", BASE_TS)])
+    assert server.dreams == []
+
+
+def test_dream_gate_fails_closed_without_recorded_clock(tmp_path):
+    # F3: with no recorded source clock the min-hours threshold cannot
+    # be evaluated, so the gate errors instead of scheduling (which
+    # would bypass the 8h rule) or skipping silently.
+    server = FakeServer()
+    backend = _backend(tmp_path, server=server)
+    threshold = backend.config.dream_document_threshold
+    server.conclusions = {"user": threshold + 5, "assistant": threshold + 5}
+    assert backend._history_floor is None
+    with pytest.raises(MemoryBackendError, match="no recorded source clock"):
+        backend._dream_gate(1e18)
+    assert server.dreams == []
+
+
+def test_dream_gate_fails_closed_without_schedule_endpoint(tmp_path):
+    server = FakeServer()
+    server.schedule_dream = None
+    backend = _backend(tmp_path, server=server)
+    backend._history_floor = BASE_TS
+    with pytest.raises(MemoryBackendError, match="schedule_dream"):
+        backend._dream_gate(1e18)
+
+
 def test_round_cap_per_probe(tmp_path):
     resolved = resolved_for_tests(tmp_path, max_rounds_per_probe=1)
     backend = _backend(tmp_path, resolved=resolved)

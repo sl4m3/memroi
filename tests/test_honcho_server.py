@@ -186,6 +186,82 @@ def test_preflight_rejects_version_mismatch(tmp_path, monkeypatch, secrets):
         api.stop()
 
 
+def test_preflight_failure_tears_down_everything_and_retry_rechecks(
+    tmp_path, monkeypatch, secrets
+):
+    # F1: a preflight refusal (wrong api version) must tear down every
+    # container, the network and the proxy listener raised so far, and
+    # a retry start() must run the whole preflight again.
+    api = FakeHonchoApi().start()
+    embed = FakeEmbeddings(1536)
+    original = api.route
+    version = {"value": "3.9.0"}
+
+    def route(method, path, body):
+        if path.startswith("/openapi.json"):
+            return 200, {"info": {"version": version["value"]}}
+        return original(method, path, body)
+
+    api.route = route
+    monkeypatch.setattr(hs, "_free_port", lambda: api.port)
+    proxies = []
+    real_proxy = hs.MeteringProxy
+
+    class RecordingProxy(real_proxy):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            proxies.append(self)
+
+    monkeypatch.setattr(hs, "MeteringProxy", RecordingProxy)
+    docker = FakeDocker()
+    server = _server(tmp_path, docker=docker, embed_url=embed.base_url)
+    try:
+        with pytest.raises(SessionActionError, match="does not match"):
+            server.start()
+        removed = [c[-1] for c in docker.calls if c[:3] == ["docker", "rm", "-f"]]
+        for role in ("db", "cache", "api", "deriver"):
+            assert server._name(role) in removed, role
+        assert ["docker", "network", "rm", server.network_name] in docker.calls
+        assert server._started is False
+        assert server.proxy is None
+        assert proxies and proxies[-1].port is None
+        assert proxies[-1]._server is None
+        assert not list((tmp_path / "srv").glob("honcho-srv-*.env"))
+        runs_after_failure = len(docker.runs())
+        assert runs_after_failure == 4
+        # Retry after fixing the version re-runs containers + preflight.
+        version["value"] = "3.8.0"
+        server.start()
+        assert server.api_version == "3.8.0"
+        assert len(docker.runs()) == 2 * runs_after_failure
+    finally:
+        server.close()
+        api.stop()
+        embed.stop()
+
+
+def test_queue_status_404_is_none_not_empty(tmp_path, monkeypatch, secrets):
+    # F2: by barrier time the workspace exists (seed recall created it),
+    # so a 404 on queue/status is a broken route, not an empty queue.
+    api = FakeHonchoApi().start()
+    original = api.route
+
+    def route(method, path, body):
+        if "/queue/status" in path:
+            return 404, {"detail": "route not found"}
+        return original(method, path, body)
+
+    api.route = route
+    monkeypatch.setattr(hs, "_free_port", lambda: api.port)
+    server = _server(tmp_path)
+    server._api_port = api.port
+    try:
+        assert server.queue_status("memroi-hon-tok1-K1") is None
+    finally:
+        server._api_port = None
+        api.stop()
+
+
 def test_container_failure_tears_down(tmp_path, monkeypatch, secrets):
     docker = FakeDocker()
     server = _server(tmp_path, docker=docker)
