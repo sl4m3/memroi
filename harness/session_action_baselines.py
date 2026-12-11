@@ -2214,7 +2214,7 @@ def aggregate_metrics(
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
     if (
-        arm in ("reme", "hindsight", "cognee", "ledgermind")
+        arm in ("reme", "hindsight", "cognee", "ledgermind", "supermemory")
         and memory_stats is not None
     ):
         # Additive reme split (finding F4): the guard's spent USD
@@ -2235,14 +2235,6 @@ def aggregate_metrics(
         metrics["costs"]["memory_cost_status"] = (
             "metered_gateway_jev_telemetry" if arm == "ledgermind" else "metered_proxy"
         )
-    if arm == "supermemory" and memory_stats is not None:
-        # Supermemory processes and bills memory inside its own service
-        # (account behind the API key); nothing of it passes the run's
-        # gateway. The run cost is agent + judge only and is reported as
-        # a lower bound (run_summary marks the status incomplete).
-        metrics["costs"]["memory_cost_usd"] = None
-        metrics["costs"]["agent_and_judge_cost_usd"] = round(float(cost_usd), 8)
-        metrics["costs"]["memory_cost_status"] = "vendor_billed_unmetered"
     return metrics
 
 

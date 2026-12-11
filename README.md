@@ -68,14 +68,16 @@ External memory systems (live only; each has a sidecar template in
   feeding, pinned images (`configs/hindsight.json`);
 - `cognee` — Cognee Codex plugin with PostToolUse feeding and a delayed
   cognify barrier, pinned image (`configs/cognee.json`);
-- `supermemory` — the official `codex-supermemory` plugin (1.2.1, pinned
-  hook digests) against the hosted Supermemory API v5: the plugin's own
-  Stop hook saves each turn, the barrier waits for Supermemory's own
-  processing and dreaming, and each probe reads the plugin's SessionStart
-  profile and UserPromptSubmit recall in a fresh session
-  (`configs/supermemory.json`). Supermemory bills its own extraction to
-  your account; memroi cannot meter it, so the arm's cost is a lower
-  bound.
+- `supermemory` — Supermemory Local (`supermemory-server` 0.0.9, pinned
+  by version and sha256) with the official `codex-supermemory` plugin
+  (1.2.1, pinned hook digests) talking to it over local REST v5: the
+  plugin's own Stop hook saves each turn, the barrier waits for the
+  server's own processing and dreaming, and each probe reads the plugin's
+  SessionStart profile and UserPromptSubmit recall in a fresh session
+  (`configs/supermemory.json`). The server's memory model is the run's
+  model through the metering proxy, with `memory_reasoning_effort`;
+  embeddings are the server's built-in local model. No cloud service is
+  used.
 
 The built-in arms keep the benchmark runnable with no keys and no
 services. Deferred axes and the leaderboard model are sketched in
@@ -181,7 +183,7 @@ live:
 | `configs/scenarios/all-reme.json` | live | `data/memory-lifecycle-2026-11-22/` | `reme` | ReMe block of the all-size live run (`reme_file` sidecar, no `mem0_file`/`ledgermind_file`); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-hindsight.json` | live | `data/memory-lifecycle-2026-11-22/` | `hindsight` | Hindsight run on the current corpus (`hindsight_file` sidecar); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-cognee.json` | live | `data/memory-lifecycle-2026-11-22/` | `cognee` | Cognee run on the current corpus (`cognee_file` sidecar); `budget_cap_usd` 10.0. |
-| `configs/scenarios/all-supermemory.json` | live | `data/memory-lifecycle-2026-11-22/` | `supermemory` | Supermemory run on the current corpus (`supermemory_file` sidecar); `budget_cap_usd` 3.0 covers the agent and judge only. |
+| `configs/scenarios/all-supermemory.json` | live | `data/memory-lifecycle-2026-11-22/` | `supermemory` | Supermemory Local run on the current corpus (`supermemory_file` sidecar). |
 
 The block configs (`all-baselines.json`, `all-mem0.json`,
 `all-ledgermind.json`, `all-reme.json`) split the six-arm `all.json` run
@@ -245,13 +247,26 @@ configs, never in a tracked file.
 
 ### Supermemory setup
 
-The `supermemory` arm runs the plugin's own hook scripts with `node`;
-nothing is installed into your real `~/.codex`. Each scenario family
-gets its own throwaway `HOME` with the installer's
-`~/.codex/supermemory.json` and `hooks.json`, and its own container tag,
-so families never read each other's memory.
+The `supermemory` arm runs Supermemory Local, the developer's
+self-hosted server, and the plugin's own hook scripts with `node`.
+Nothing is installed into your real `~/.codex` and no Supermemory
+account or cloud key is needed. Each run starts one server on
+`127.0.0.1` with a fresh data directory under the run's output folder;
+each scenario family gets its own throwaway `HOME` with the plugin's
+`~/.codex/supermemory.json` (installer defaults plus `baseUrl` and
+`apiVersion: "v5"`, as the plugin README's "Configure local REST"
+says) and its own container tag, so families never read each other's
+memory.
 
-1. Unpack the pinned plugin release into `SUPERMEMORY_PLUGIN_ROOT` and
+1. Install Supermemory Local 0.0.9. Either use the developer's
+   installer (`npx supermemory local`, or
+   `curl -fsSL https://supermemory.ai/install | bash`), which puts the
+   binary at `~/.supermemory/bin/supermemory-server`, or download
+   `supermemory-server-<platform>` from the `server-v0.0.9` release on
+   GitHub and point `SUPERMEMORY_SERVER_BIN` at it. The binary's sha256
+   is pinned per platform in `configs/supermemory.json`, so another
+   version fails at load.
+2. Unpack the pinned plugin release into `SUPERMEMORY_PLUGIN_ROOT` and
    keep the tarball next to it (its digest is checked):
 
    ```bash
@@ -260,15 +275,15 @@ so families never read each other's memory.
    tar xzf codex-supermemory-1.2.1.tgz --strip-components=1
    ```
 
-2. Put a Supermemory API key in `SUPERMEMORY_CODEX_API_KEY`, or in
-   `supermemory.token` inside `MEMROI_SECRETS_DIR`. A dedicated
-   Supermemory account is best: the plugin also reads the account's
-   user-level memories, and every run writes to your Supermemory cloud.
-3. Run `python3 tools/run_session_baselines.py --config configs/scenarios/all-supermemory.json`.
+3. The memory model uses the run's own provider key (`MODEL_API_KEY`
+   or `meta_token`), through the metering proxy. The server's built-in
+   embedding model downloads once into `SUPERMEMORY_MODEL_CACHE_DIR`
+   (default `~/.supermemory/models`) on the first run.
+4. Run `python3 tools/run_session_baselines.py --config configs/scenarios/all-supermemory.json`.
 
-To use Supermemory's local server instead (`npx supermemory local`),
-set `service.base_url` in `configs/supermemory.json` to its
-`http://localhost` address.
+The server prints its own API key when it starts; memroi reads it from
+that banner, keeps it in memory only and redacts it from the server
+log.
 
 ## Hooks
 

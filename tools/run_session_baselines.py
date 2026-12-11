@@ -100,6 +100,7 @@ from harness.cognee_backend import (  # noqa: E402
     validate_cognee_config,
 )
 from harness.cognee_server import CogneeServer  # noqa: E402
+from harness.supermemory_server import SupermemoryLocalServer  # noqa: E402
 from harness.supermemory_backend import (  # noqa: E402
     SUPERMEMORY_INGEST_FORMAT,
     SUPERMEMORY_RENDER_DEVIATION,
@@ -745,10 +746,10 @@ def load_config(path: str | Path) -> dict[str, Any]:
             ],
         }
     # The Supermemory template is measured run configuration, read only
-    # from the scenario overlay (same pattern as hindsight_file). The API
-    # key is never stored here — only its env name/token-file reference;
-    # the backend resolves it in memory and passes it to the plugin hooks
-    # through their documented SUPERMEMORY_CODEX_API_KEY env variable.
+    # from the scenario overlay (same pattern as hindsight_file). Only
+    # Supermemory Local is used: the local server prints its own API key
+    # at start (held in memory only), and the memory LLM key is referenced
+    # by env name/token file and resolved by the server module.
     config["supermemory_file"] = overlay.get("supermemory_file")
     config["supermemory_file_sha256"] = ""
     config["supermemory_config_digest"] = ""
@@ -763,7 +764,9 @@ def load_config(path: str | Path) -> dict[str, Any]:
             supermemory_ref, path, "supermemory_file"
         )
         resolved_supermemory = validate_supermemory_config(
-            load_json(supermemory_path)
+            load_json(supermemory_path),
+            run_model=str(config.get("model") or "") or None,
+            run_base_url=str(config.get("base_url") or "") or None,
         )
         config["supermemory_file"] = supermemory_ref
         config["_supermemory_config"] = resolved_supermemory
@@ -778,15 +781,19 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "package_json_sha256": resolved_supermemory.package_json_sha256,
             "entrypoint_sha256": dict(resolved_supermemory.entrypoint_sha256),
             "node": resolved_supermemory.node,
+            "server_version": resolved_supermemory.server_version,
+            "server_binary_sha256": dict(resolved_supermemory.server_binary_sha256),
         }
         config["supermemory_plugin_sha256"] = digest_json(supermemory_plugin_pins)
         config["supermemory"] = {
             "render_deviation": SUPERMEMORY_RENDER_DEVIATION,
             "ingest_format": SUPERMEMORY_INGEST_FORMAT,
-            "service": {
-                "base_url": resolved_supermemory.base_url,
+            "server": {
+                "binary": resolved_supermemory.server_binary,
+                "version": resolved_supermemory.server_version,
+                "binary_sha256": dict(resolved_supermemory.server_binary_sha256),
+                "host": "127.0.0.1",
                 "api_version": resolved_supermemory.api_version,
-                "hosted": resolved_supermemory.hosted,
             },
             "plugin": {
                 "package": resolved_supermemory.plugin_package,
@@ -801,24 +808,31 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "plugin_config": dict(resolved_supermemory.plugin_config),
             "probe_read_path": "plugin_hook_fork_recall_only",
             "part2_format": "clean_split",
-            "topology": "vendor_service",
+            "topology": "local_server",
             "metering": {
-                "status": "vendor_billed_unmetered",
-                "note": (
-                    "extraction, embeddings, search and dreaming run inside "
-                    "Supermemory and are billed to the API key's account; the "
-                    "harness meters only the agent and judge calls"
-                ),
+                "status": "metered_proxy",
+                "llm_model": resolved_supermemory.llm_model,
+                "memory_reasoning_effort": config.get("memory_reasoning_effort"),
+                "embedding_model": "server built-in local model (developer default)",
+                "rates_usd_per_million": {
+                    "input": float(config.get("input_rate_usd_per_million") or 0.0),
+                    "cached_input": float(
+                        config.get("cached_input_rate_usd_per_million") or 0.0
+                    ),
+                    "output": float(config.get("output_rate_usd_per_million") or 0.0),
+                },
             },
             "deviations": [
+                "Supermemory Local only (pinned supermemory-server by version + sha256, one process on 127.0.0.1 for the run, fresh data dir per run); the hosted API is never used",
+                "the server's OpenAI-compatible memory LLM slot (OPENAI_BASE_URL/OPENAI_MODEL) points at the run's metering proxy: run provider model, provider.json memory_reasoning_effort, every call metered and charged to the budget; tool_choice is normalized to auto for the provider (flagged per ledger row); no other provider key is passed to the server",
+                "embeddings = the server's built-in local model (developer default); weights cached outside the per-run data dir and shared across runs",
                 "official Codex plugin hooks run as a Codex host would (SessionStart, UserPromptSubmit recall, Stop flush); the MCP server the plugin also registers is not used because the benchmark agent has no MCP tools (same as every other arm)",
-                "plugin config = installer defaults (recallMode=direct, captureEveryNTurns=0) plus projectContainerTag=memroi_sm_{run_token}_{scenario_id} (the plugin's documented override) so each scenario family is its own container",
+                "plugin config = installer defaults (recallMode=direct, captureEveryNTurns=0) plus the plugin README's local REST settings (baseUrl=local server, apiVersion=v5, key in SUPERMEMORY_CODEX_API_KEY) and projectContainerTag=memroi_sm_{run_token}_{scenario_id} (the plugin's documented override) so each scenario family is its own container",
                 "Stop (flush.js) runs synchronously and is retried once when it does not report the save (the plugin keeps the unsent delta until a save succeeds); the installer registers it async — the stage barrier waits either way",
-                "seed turns fire no UserPromptSubmit: recall only reads and its output would be discarded, and each call is a billed search on the account",
+                "seed turns fire no UserPromptSubmit: recall only reads and its output would be discarded",
                 "reflection stage = Supermemory's own dreaming: the barrier polls GET /ns/{containerTag}/document/{session id} until status=done and dreamingStatus=done on two consecutive polls, at least settle_s after the last saved Stop",
                 "probe = a fresh Codex session in a separate home: SessionStart profile block + UserPromptSubmit recall block, both verbatim as the plugin emits them (two whole chunks packed into memory_injection_budget_tokens); no Stop is ever fired from a probe",
-                "memory model and reasoning effort are Supermemory's own (hosted); provider.json memory_reasoning_effort cannot be applied to this arm",
-                "hook identity isolated per family (HOME, USER, SUPERMEMORY_USER_TAG, unique cwd) so the plugin's legacy user/project read tags resolve to empty containers and no memory of the key owner is read",
+                "hook identity isolated per family (HOME, USER, SUPERMEMORY_USER_TAG, unique cwd) so the plugin's legacy user/project read tags resolve to empty containers",
                 "the npm update check in session-start.js runs as shipped (read-only request to registry.npmjs.org)",
                 "timezone=UTC in hook env; rollout rows carry the corpus' real recorded times, the plugin's metadata.timestamp is its wall clock (product behaviour)",
             ],
@@ -1071,13 +1085,15 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "supermemory arm requires supermemory_file with a resolvable "
                 "supermemory config"
             )
-        if config["mode"] == "offline" and not config.get(
-            "_supermemory_backend_factory"
+        if config["mode"] == "offline" and not (
+            config.get("_supermemory_backend_factory")
+            and config.get("_supermemory_server_factory")
         ):
             raise SessionActionError(
-                "supermemory arm requires live mode (Supermemory API key and "
-                "plugin hook entrypoints); offline is allowed only with a "
-                "test _supermemory_backend_factory seam"
+                "supermemory arm requires live mode (Supermemory Local server, "
+                "plugin hook entrypoints and the memory LLM); offline is "
+                "allowed only with test _supermemory_server_factory and "
+                "_supermemory_backend_factory seams"
             )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
@@ -2481,17 +2497,59 @@ def _make_cognee_server(
     )
 
 
+def _make_supermemory_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path | None = None,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    factory = config.get("_supermemory_server_factory")
+    if workdir is None:
+        workdir = supermemory_work_root(config, "supermemory")
+    resolved = config["_supermemory_config"]
+    effort = config.get("memory_reasoning_effort")
+    kwargs: dict[str, Any] = {
+        "workdir": workdir,
+        "run_token": run_token,
+        "limiter": limiter,
+        "gateway": gateway,
+        "memory_reasoning_effort": str(effort) if effort is not None else None,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        return factory(resolved, **accepted)
+    return SupermemoryLocalServer(
+        resolved,
+        rates=_hindsight_rates(config),
+        **kwargs,
+    )
+
+
 def _make_supermemory_backend(
     config: Mapping[str, Any],
     scenario_id: str,
     *,
+    server: Any,
     run_counter: dict[str, Any],
     run_lock: threading.Lock,
     run_token: str,
+    guard: BudgetGuard | None = None,
     workdir: str | Path | None = None,
 ) -> Any:
     factory = config.get("_supermemory_backend_factory")
     kwargs: dict[str, Any] = {
+        "server": server,
+        "guard": guard,
         "scenario_id": str(scenario_id),
         "workdir": workdir
         if workdir is not None
@@ -2886,6 +2944,8 @@ def _update_hindsight_manifest_server(
 def _hindsight_telescope_reconciles(
     server: Any,
     run_counter: Mapping[str, Any],
+    *,
+    prefix: str = "hindsight",
 ) -> bool | None:
     """Arm-end telescoping reconciliation for the hindsight route.
 
@@ -2904,9 +2964,9 @@ def _hindsight_telescope_reconciles(
     recall embeddings legitimately are not.
     """
 
-    if "hindsight_settled_llm_calls" not in run_counter:
+    if f"{prefix}_settled_llm_calls" not in run_counter:
         return None
-    baseline0 = run_counter.get("hindsight_proxy_baseline0")
+    baseline0 = run_counter.get(f"{prefix}_proxy_baseline0")
     if not isinstance(baseline0, Mapping) or not baseline0:
         baseline0 = getattr(server, "proxy_baseline0", None)
     if not isinstance(baseline0, Mapping) or not baseline0:
@@ -2927,12 +2987,7 @@ def _hindsight_telescope_reconciles(
         "llm_completion_tokens",
         "llm_cached_tokens",
     )
-    settled_keys = {
-        "llm_calls": "hindsight_settled_llm_calls",
-        "llm_prompt_tokens": "hindsight_settled_llm_prompt_tokens",
-        "llm_completion_tokens": "hindsight_settled_llm_completion_tokens",
-        "llm_cached_tokens": "hindsight_settled_llm_cached_tokens",
-    }
+    settled_keys = {key: f"{prefix}_settled_{key}" for key in int_keys}
     for key in int_keys:
         try:
             expected = int(float(final_snapshot.get(key) or 0.0)) - int(
@@ -2948,7 +3003,7 @@ def _hindsight_telescope_reconciles(
             baseline0.get("llm_cost_usd") or 0.0
         )
         settled_cost = float(
-            run_counter.get("hindsight_settled_llm_cost_usd", 0.0) or 0.0
+            run_counter.get(f"{prefix}_settled_llm_cost_usd", 0.0) or 0.0
         )
     except (TypeError, ValueError):
         return False
@@ -3190,6 +3245,12 @@ def _aggregate_supermemory_stats(
     def total(key: str) -> int:
         return sum(int(row.get(key) or 0) for row in arm_memory_stats)
 
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    metering_complete = all(
+        bool(row.get("metering_complete")) for row in arm_memory_stats
+    )
     family_errors = []
     for row in arm_memory_stats:
         parts: list[str] = []
@@ -3225,12 +3286,16 @@ def _aggregate_supermemory_stats(
             sum(float(row.get("barrier_wait_s") or 0.0) for row in arm_memory_stats),
             3,
         ),
-        "extraction_calls": 0,
-        "extraction_cost_usd": 0.0,
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "embedding_cost_usd": 0.0,
         "mcp_tool_calls": 0,
-        # Supermemory bills its own processing to the API key's account;
-        # nothing of it passes the run's gateway, so it is never complete.
-        "metering_complete": False,
+        "metering_complete": metering_complete,
         "family_errors": family_errors,
         "caps": {
             "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
@@ -3241,7 +3306,7 @@ def _aggregate_supermemory_stats(
             for row in arm_memory_stats
             if row.get("cap_exceeded")
         ],
-        "status": "vendor_billed_unmetered",
+        "status": "metered_proxy",
     }
 
 
@@ -3609,6 +3674,8 @@ def run_arm(
             guard,
             generation_gate,
             quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
         )
     if _workers_of(config) > 1:
         return _run_arm_parallel(
@@ -3872,6 +3939,8 @@ def _run_arm_parallel(
             guard,
             generation_gate,
             quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
         )
     limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
     thread_state = threading.local()
@@ -5871,12 +5940,15 @@ def _run_supermemory_family_parallel(
     guard: BudgetGuard,
     generation_gate: GenerationGate | None = None,
     quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
 ) -> dict[str, Any]:
     """Family-parallel Supermemory execution (one container per family).
 
-    No local server: the official plugin hooks talk to the Supermemory
-    service configured in ``supermemory_file`` (hosted API v5 by
-    default). One backend per family seeds cumulatively (Stop per
+    One Supermemory Local server (``SupermemoryLocalServer``; its memory
+    LLM registered on the gateway as route ``supermemory``) serves every
+    family; the official plugin hooks talk to it over loopback REST v5.
+    One backend per family seeds cumulatively (Stop per
     answered segment, stage barrier on the session document's
     processing + dreaming inside ``ingest_rounds``); probes read through
     a fresh hook session that never fires Stop. Failure semantics
@@ -5922,14 +5994,17 @@ def _run_supermemory_family_parallel(
     workdir = supermemory_work_root(config, arm)
     prepared: dict[str, Any] = {}
     family_backends: dict[str, Any] = {}
+    server_holder: list[Any] = []
 
     def new_backend(scenario_id: str) -> Any:
         return _make_supermemory_backend(
             config,
             scenario_id,
+            server=server_holder[0],
             run_counter=run_counter,
             run_lock=run_lock,
             run_token=run_token,
+            guard=guard,
             workdir=workdir,
         )
 
@@ -6079,8 +6154,21 @@ def _run_supermemory_family_parallel(
         _update_supermemory_manifest_families(
             config, families, expected_captures=expected_captures, run_token=run_token
         )
+        server = _make_supermemory_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        block = config.get("supermemory") if isinstance(config, dict) else None
+        manifest_fn = getattr(server, "manifest", None)
+        if isinstance(block, dict) and callable(manifest_fn):
+            block.setdefault("server", {})["started"] = dict(manifest_fn())
         if families:
-            # Fail fast on pins, interpreter and API key before any probe.
+            # Fail fast on pins, interpreter and server key before any probe.
             first_id = str(families[0]["scenario_id"])
             backend = new_backend(first_id)
             prepare = getattr(backend, "prepare", None)
@@ -6092,7 +6180,53 @@ def _run_supermemory_family_parallel(
             futures = [pool.submit(process_family, family) for family in families]
             for future in as_completed(futures):
                 results.update(future.result())
-        manifest_errors: dict[str, str] = {}
+        # Arm-end final settle (same scheme as hindsight): book any
+        # memory LLM tail that landed after a family's last per-probe
+        # settle (late dreaming) into that family's last stage row.
+        arm_end_errors: dict[str, str] = {}
+        for family_id, fam_backend in family_backends.items():
+            settle_after = getattr(fam_backend, "settle_after_probes", None)
+            if not callable(settle_after):
+                continue
+            try:
+                settle_after()
+            except MemoryBackendError as exc:
+                arm_end_errors[family_id] = f"{type(exc).__name__}: {exc}"
+                continue
+            after_stats = fam_backend.stats()
+            fam_rows = [
+                row
+                for _trace, _calls, row in results.values()
+                if isinstance(row, dict)
+                and str(row.get("scenario_id") or "") == family_id
+            ]
+            if not fam_rows:
+                continue
+            for key in (
+                "extraction_calls",
+                "extraction_prompt_tokens",
+                "extraction_completion_tokens",
+                "extraction_cached_tokens",
+                "embedding_calls",
+                "embedding_tokens",
+            ):
+                residual = int(after_stats.get(key) or 0) - sum(
+                    int(row.get(key) or 0) for row in fam_rows
+                )
+                if residual:
+                    fam_rows[-1][key] = int(fam_rows[-1].get(key) or 0) + residual
+            residual_cost = float(after_stats.get("extraction_cost_usd") or 0.0) - sum(
+                float(row.get("extraction_cost_usd") or 0.0) for row in fam_rows
+            )
+            if residual_cost:
+                fam_rows[-1]["extraction_cost_usd"] = (
+                    float(fam_rows[-1].get("extraction_cost_usd") or 0.0)
+                    + residual_cost
+                )
+            fam_rows[-1]["metering_complete"] = bool(
+                after_stats.get("metering_complete")
+            )
+        manifest_errors: dict[str, str] = dict(arm_end_errors)
         for family_id, fam_backend in family_backends.items():
             stats_fn = getattr(fam_backend, "stats", None)
             if not callable(stats_fn):
@@ -6104,7 +6238,11 @@ def _run_supermemory_family_parallel(
             for item in fam_stats.get("fork_errors") or []:
                 parts.append(str(item))
             if parts:
-                manifest_errors[family_id] = "; ".join(parts)
+                manifest_errors[family_id] = "; ".join(
+                    [manifest_errors[family_id]] + parts
+                    if family_id in manifest_errors
+                    else parts
+                )
         if manifest_errors:
             continuous = (config.get("supermemory") or {}).get("continuous") or {}
             for entry in continuous.get("families") or []:
@@ -6113,6 +6251,23 @@ def _run_supermemory_family_parallel(
                     and str(entry.get("scenario_id")) in manifest_errors
                 ):
                     entry["error"] = manifest_errors[str(entry["scenario_id"])]
+            for _trace, _calls, row in results.values():
+                if (
+                    isinstance(row, dict)
+                    and str(row.get("scenario_id") or "") in arm_end_errors
+                ):
+                    row["metering_complete"] = False
+        # Arm-end reconciliation: settled run-wide LLM totals must equal
+        # the route's final snapshot minus baseline0.
+        if (
+            _hindsight_telescope_reconciles(
+                server_holder[0], run_counter, prefix="supermemory"
+            )
+            is False
+        ):
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
     finally:
         for backend in prepared.values():
             try:
@@ -6122,6 +6277,11 @@ def _run_supermemory_family_parallel(
             except Exception:
                 pass
         prepared.clear()
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
         for provider in created_providers:
             close = getattr(provider, "close", None)
             if callable(close):
@@ -6187,6 +6347,17 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             cognee_family_rows = _cognee_families(jobs)
             derived_calls += sum(
                 int(row["rounds_planned"]) for row in cognee_family_rows
+            )
+        # Supermemory captures reserve one guard call per planned
+        # segment; the /supermemory/ gateway route is registered by the
+        # server module at arm start (same pattern as hindsight).
+        if (
+            "supermemory" in config["arms"]
+            and config.get("_supermemory_config") is not None
+        ):
+            supermemory_family_rows = _supermemory_families(jobs)
+            derived_calls += sum(
+                int(row["rounds_planned"]) for row in supermemory_family_rows
             )
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):

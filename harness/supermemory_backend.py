@@ -1,6 +1,9 @@
-"""Supermemory memory arm (``supermemory``) via its official Codex plugin.
+"""Supermemory memory arm (``supermemory``): Supermemory Local + its Codex plugin.
 
-The adapter emulates a Codex CLI host for the pinned official
+Everything runs on the operator's machine. One pinned Supermemory Local
+server (``supermemory-server`` 0.0.9, the developer's self-hosted
+binary; started by ``harness/supermemory_server.py``) serves the whole
+run, and the adapter emulates a Codex CLI host for the pinned official
 Supermemory Codex plugin (npm ``codex-supermemory`` 1.2.1, published
 by Supermemory, MIT; pins in ``configs/supermemory.json``): it spawns
 the plugin's real hook entrypoints (``dist/hooks/session-start.js`` /
@@ -12,35 +15,40 @@ write or search API itself: memory is written only by the plugin's
 Stop hook (``flush.js``) and read only by the plugin's SessionStart
 (profile) and UserPromptSubmit (recall) hooks. The one direct HTTP
 call made here is the stage barrier's read-only document status
-lookup (``GET /ns/{containerTag}/document/{id}``), which the
-Supermemory API docs name as the way to wait for processing.
+lookup (``GET /ns/{containerTag}/document/{id}``).
 
-How the developer ships it (read from the plugin source and the
-Supermemory docs, 2026-12-11) and what the harness keeps:
+How the developer ships it (read from the plugin README "Configure
+local REST", the Supermemory Local docs and the 0.0.9 release,
+2026-12-11) and what the harness keeps:
 
-- API v5 against the hosted service (``https://api.supermemory.ai``,
-  the plugin default). The plugin authenticates with
-  ``SUPERMEMORY_CODEX_API_KEY`` (its documented env override; the
-  browser sign-in is never started when the key is set).
+- the plugin points at the local server with ``baseUrl`` (here the
+  run's ``http://127.0.0.1:<port>``), ``apiVersion: "v5"`` (required
+  for server 0.0.9+) and the key the local server prints on first boot
+  (passed as ``SUPERMEMORY_CODEX_API_KEY``, the plugin's own env
+  override). The hosted MCP transport is never started (all-local
+  setup; the plugin README's "REST-hooks-only memory").
 - installer defaults in ``~/.codex/supermemory.json``:
   ``recallMode="direct"`` and ``captureEveryNTurns=0`` (capture at
-  session end / Stop). The harness writes exactly those plus one
-  ``projectContainerTag`` per family (the plugin's documented override
-  for the canonical write/read container), so each scenario family is
-  its own memory space.
+  session end / Stop), plus one ``projectContainerTag`` per family
+  (the plugin's documented override), so each scenario family is its
+  own memory space on the shared server.
 - write path: every Codex Stop runs ``flush.js``, which reads the raw
   rollout delta since its own cursor from ``transcript_path`` and
   POSTs it to ``/ns/{containerTag}/document`` with ``id`` = the Codex
-  session id (later Stops append to the same document). The rollout
-  rows carry the corpus' real recorded times; the plugin's own
-  ``metadata.timestamp`` is its wall clock (product behaviour, kept).
-- consolidation: Supermemory's own "dreaming" runs server-side after
-  ingestion (default ``dreaming=dynamic``). The docs say to wait on
-  ``system.dreamingStatus`` when the next step reads memories, so the
-  stage barrier waits for ``system.status == done`` and
-  ``system.dreamingStatus == done`` before the probe reads.
-- read path: SessionStart injects the profile (up to
-  ``maxProfileItems`` static + dynamic facts) and UserPromptSubmit
+  session id and ``dreaming: "dynamic"``. The rollout rows carry the
+  corpus' real recorded times; the plugin's own ``metadata.timestamp``
+  is its wall clock (product behaviour, kept).
+- consolidation: the server's deferred memory inference ("dreaming",
+  ``system.dreamingStatus``) runs after ingestion, so the stage barrier
+  waits for ``system.status == done`` and ``dreamingStatus == done``
+  before the probe reads.
+- memory model: the server's own OpenAI-compatible LLM slot
+  (``OPENAI_BASE_URL``/``OPENAI_MODEL``) points at the run's metering
+  proxy, which forwards to the run's provider model and sets the run's
+  single ``memory_reasoning_effort``; every memory LLM call is metered
+  and charged to the budget. Embeddings are the server's built-in
+  local model (``Xenova/bge-base-en-v1.5``, the default).
+- read path: SessionStart injects the profile and UserPromptSubmit
   injects up to 5 fresh search results (``maxMemories``), each cut to
   300 characters by the plugin; both blocks reach the agent verbatim.
 """
@@ -73,6 +81,7 @@ from harness.codex_transcript import (
 from harness.config_env import ConfigEnvError, expand_config_env
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds
 from harness.run_retention import KEEP_STORE_DEFAULT
+from harness.session_action_providers import BudgetGuard
 from harness.session_action_baselines import (
     MemoryContext,
     SessionActionError,
@@ -87,7 +96,7 @@ SUPERMEMORY_RENDER_DEVIATION = (
     "verbatim to one transcript per family; the pinned plugin's Stop hook "
     "(flush.js) reads the raw delta since its own cursor and uploads it as the "
     "session document, so what Supermemory keeps is decided by the plugin and "
-    "the service. part2 of a mid-round checkpoint is the clean continuation "
+    "the local server. part2 of a mid-round checkpoint is the clean continuation "
     "(no row is written twice)"
 )
 
@@ -103,7 +112,7 @@ _DONE = "done"
 _FAILED = "failed"
 
 _TOP_KEYS = frozenset(
-    {"schema_version", "plugin", "service", "plugin_config", "limits"}
+    {"schema_version", "plugin", "server", "llm", "plugin_config", "limits"}
 )
 _PLUGIN_KEYS = frozenset(
     {
@@ -118,9 +127,10 @@ _PLUGIN_KEYS = frozenset(
     }
 )
 _ENTRYPOINT_KEYS = frozenset({"session_start", "user_prompt_submit", "stop"})
-_SERVICE_KEYS = frozenset(
-    {"base_url", "api_version", "api_key_env", "api_key_token_file"}
-)
+_SERVER_KEYS = frozenset({"binary", "version", "binary_sha256", "model_cache_dir"})
+_SERVER_PLATFORMS = frozenset({"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"})
+_LLM_KEYS = frozenset({"model", "base_url", "api_key_env", "api_key_token_file"})
+SUPERMEMORY_API_VERSION = "v5"
 _PLUGIN_CONFIG_KEYS = frozenset({"recallMode", "captureEveryNTurns"})
 _LIMITS_KEYS = frozenset(
     {
@@ -133,6 +143,7 @@ _LIMITS_KEYS = frozenset(
         "poll_interval_s",
         "settle_s",
         "status_timeout_s",
+        "startup_timeout_s",
     }
 )
 _ENTRYPOINT_FOR_EVENT = {
@@ -264,6 +275,7 @@ class SupermemoryLimits:
     poll_interval_s: float
     settle_s: float
     status_timeout_s: float
+    startup_timeout_s: float
 
 
 @dataclass(frozen=True)
@@ -276,10 +288,14 @@ class ResolvedSupermemoryConfig:
     entrypoints: dict[str, str]
     entrypoint_sha256: dict[str, str]
     node: str
-    base_url: str
-    api_version: str
-    api_key_env: str | None
-    api_key_token_file: str | None
+    server_binary: str
+    server_version: str
+    server_binary_sha256: dict[str, str]
+    server_model_cache_dir: str
+    llm_model: str
+    llm_base_url: str
+    llm_api_key_env: str | None
+    llm_api_key_token_file: str | None
     plugin_config: dict[str, Any]
     limits: SupermemoryLimits
 
@@ -293,9 +309,12 @@ class ResolvedSupermemoryConfig:
     def resolved_node_path(self) -> Path:
         return Path(self.node).expanduser()
 
+    def resolved_server_binary(self) -> Path:
+        return Path(self.server_binary).expanduser()
+
     @property
-    def hosted(self) -> bool:
-        return self.base_url.rstrip("/") == "https://api.supermemory.ai"
+    def api_version(self) -> str:
+        return SUPERMEMORY_API_VERSION
 
     def redacted_dict(self) -> dict[str, Any]:
         """Digest input: secret references only, never values."""
@@ -311,11 +330,17 @@ class ResolvedSupermemoryConfig:
                 "entrypoint_sha256": dict(self.entrypoint_sha256),
                 "node": self.node,
             },
-            "service": {
-                "base_url": self.base_url,
-                "api_version": self.api_version,
-                "api_key_env": self.api_key_env,
-                "api_key_token_file": self.api_key_token_file,
+            "server": {
+                "binary": self.server_binary,
+                "version": self.server_version,
+                "binary_sha256": dict(self.server_binary_sha256),
+                "model_cache_dir": self.server_model_cache_dir,
+            },
+            "llm": {
+                "model": self.llm_model,
+                "base_url": self.llm_base_url,
+                "api_key_env": self.llm_api_key_env,
+                "api_key_token_file": self.llm_api_key_token_file,
             },
             "plugin_config": dict(self.plugin_config),
             "limits": {
@@ -328,12 +353,23 @@ class ResolvedSupermemoryConfig:
                 "poll_interval_s": self.limits.poll_interval_s,
                 "settle_s": self.limits.settle_s,
                 "status_timeout_s": self.limits.status_timeout_s,
+                "startup_timeout_s": self.limits.startup_timeout_s,
             },
         }
 
 
-def validate_supermemory_config(raw: Mapping[str, Any]) -> ResolvedSupermemoryConfig:
-    """Validate the supermemory template strictly (env refs expanded)."""
+def validate_supermemory_config(
+    raw: Mapping[str, Any],
+    *,
+    run_model: str | None = None,
+    run_base_url: str | None = None,
+) -> ResolvedSupermemoryConfig:
+    """Validate the supermemory template strictly (env refs expanded).
+
+    ``llm.model``/``llm.base_url`` set to null inherit the run's
+    provider model and endpoint (configs/provider.json), as the other
+    self-hosted arms do.
+    """
 
     if not isinstance(raw, Mapping):
         raise _err("expected a JSON object")
@@ -374,29 +410,54 @@ def validate_supermemory_config(raw: Mapping[str, Any]) -> ResolvedSupermemoryCo
         )
     node = _absolute_path(_required_string(plugin.get("node"), "plugin.node"), "plugin.node")
 
-    service = _section(raw, "service")
-    _check_keys(service, _SERVICE_KEYS, "service")
-    base_url = _required_string(service.get("base_url"), "service.base_url").rstrip("/")
-    parsed = urllib.parse.urlparse(base_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise _err("service.base_url must be an http(s) URL")
-    if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1"):
-        raise _err("service.base_url must be https unless it is a local server")
-    api_version = _required_string(service.get("api_version"), "service.api_version")
-    if api_version != "v5":
-        raise _err(
-            "service.api_version must be 'v5' (the plugin's whole-session "
-            "capture and the document status barrier are API v5; v3/v4 shut "
-            "down on 2026-12-31)"
-        )
-    api_key_env = _optional_string(service.get("api_key_env"), "service.api_key_env")
-    api_key_token_file = _optional_string(
-        service.get("api_key_token_file"), "service.api_key_token_file"
+    server = _section(raw, "server")
+    _check_keys(server, _SERVER_KEYS, "server")
+    server_binary = _absolute_path(
+        _required_string(server.get("binary"), "server.binary"), "server.binary"
     )
-    if api_key_token_file is not None:
-        _absolute_path(api_key_token_file, "service.api_key_token_file")
-    if api_key_env is None and api_key_token_file is None:
-        raise _err("service needs api_key_env or api_key_token_file")
+    server_version = _required_string(server.get("version"), "server.version")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", server_version):
+        raise _err("server.version must be a release version like 0.0.9")
+    if tuple(int(part) for part in server_version.split(".")) < (0, 0, 9):
+        raise _err(
+            "server.version must be 0.0.9 or newer (API v5, which the plugin's "
+            "whole-session capture and the status barrier use, starts there)"
+        )
+    sha_raw = _section(server, "binary_sha256")
+    _check_keys(sha_raw, _SERVER_PLATFORMS, "server.binary_sha256")
+    if not sha_raw:
+        raise _err("server.binary_sha256 must pin at least one platform")
+    server_binary_sha256 = {
+        key: _sha256_value(value, f"server.binary_sha256.{key}")
+        for key, value in sorted(sha_raw.items())
+    }
+    server_model_cache_dir = _absolute_path(
+        _required_string(server.get("model_cache_dir"), "server.model_cache_dir"),
+        "server.model_cache_dir",
+    )
+
+    llm = _section(raw, "llm")
+    _check_keys(llm, _LLM_KEYS, "llm")
+    llm_model = llm.get("model")
+    if llm_model is None:
+        if not run_model:
+            raise _err("llm.model is null and there is no run model to inherit")
+        llm_model = run_model
+    llm_model = _required_string(llm_model, "llm.model")
+    llm_base_url = llm.get("base_url")
+    if llm_base_url is None:
+        if not run_base_url:
+            raise _err("llm.base_url is null and there is no run base_url to inherit")
+        llm_base_url = run_base_url
+    llm_base_url = _required_string(llm_base_url, "llm.base_url").rstrip("/")
+    llm_key_env = _optional_string(llm.get("api_key_env"), "llm.api_key_env")
+    llm_key_file = _optional_string(
+        llm.get("api_key_token_file"), "llm.api_key_token_file"
+    )
+    if llm_key_file is not None:
+        _absolute_path(llm_key_file, "llm.api_key_token_file")
+    if llm_key_env is None and llm_key_file is None:
+        raise _err("llm needs api_key_env or api_key_token_file")
 
     plugin_config_raw = _section(raw, "plugin_config")
     _check_keys(plugin_config_raw, _PLUGIN_CONFIG_KEYS, "plugin_config")
@@ -444,6 +505,9 @@ def validate_supermemory_config(raw: Mapping[str, Any]) -> ResolvedSupermemoryCo
         status_timeout_s=_positive_float(
             limits_raw.get("status_timeout_s"), "limits.status_timeout_s"
         ),
+        startup_timeout_s=_positive_float(
+            limits_raw.get("startup_timeout_s"), "limits.startup_timeout_s"
+        ),
     )
     return ResolvedSupermemoryConfig(
         plugin_root=plugin_root,
@@ -454,10 +518,14 @@ def validate_supermemory_config(raw: Mapping[str, Any]) -> ResolvedSupermemoryCo
         entrypoints=entrypoints,
         entrypoint_sha256=entrypoint_sha256,
         node=node,
-        base_url=base_url,
-        api_version=api_version,
-        api_key_env=api_key_env,
-        api_key_token_file=api_key_token_file,
+        server_binary=server_binary,
+        server_version=server_version,
+        server_binary_sha256=server_binary_sha256,
+        server_model_cache_dir=server_model_cache_dir,
+        llm_model=llm_model,
+        llm_base_url=llm_base_url,
+        llm_api_key_env=llm_key_env,
+        llm_api_key_token_file=llm_key_file,
         plugin_config=plugin_config,
         limits=limits,
     )
@@ -550,8 +618,10 @@ def _urllib_status_fetcher(
     """GET ``url``; ``(http_status, json_body)``; 404 is ``(404, {})``."""
 
     request = urllib.request.Request(url, headers=dict(headers), method="GET")
+    # The server is on loopback: never route it through an env proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             body = response.read().decode("utf-8", errors="replace")
             status = int(response.status)
     except urllib.error.HTTPError as exc:
@@ -587,6 +657,14 @@ class _Counters:
     barrier_waits: int = 0
     barrier_wait_s: float = 0.0
     cap_exceeded: bool = False
+    extraction_calls: int = 0
+    extraction_prompt_tokens: int = 0
+    extraction_completion_tokens: int = 0
+    extraction_cached_tokens: int = 0
+    extraction_cost_usd: float = 0.0
+    embedding_calls: int = 0
+    embedding_tokens: int = 0
+    metering_complete: bool = False
 
 
 _STATS_INT_KEYS = (
@@ -605,7 +683,27 @@ _STATS_INT_KEYS = (
     "recall_unavailable",
     "barrier_polls",
     "barrier_waits",
+    "extraction_calls",
+    "extraction_prompt_tokens",
+    "extraction_completion_tokens",
+    "extraction_cached_tokens",
+    "embedding_calls",
+    "embedding_tokens",
 )
+
+# Telescoping settle over the shared metering-proxy route counters
+# (same scheme as harness/hindsight_backend.py): each settle books
+# ``now - baseline`` under the run lock and advances the baseline, so
+# parallel families partition the route ledger exactly once.
+_TELESCOPE_SETTLED_KEYS: dict[str, str] = {
+    "llm_calls": "supermemory_settled_llm_calls",
+    "llm_prompt_tokens": "supermemory_settled_llm_prompt_tokens",
+    "llm_completion_tokens": "supermemory_settled_llm_completion_tokens",
+    "llm_cached_tokens": "supermemory_settled_llm_cached_tokens",
+    "llm_cost_usd": "supermemory_settled_llm_cost_usd",
+    "embedding_calls": "supermemory_settled_embedding_calls",
+    "embedding_tokens": "supermemory_settled_embedding_tokens",
+}
 
 
 class SupermemoryBackend:
@@ -613,8 +711,13 @@ class SupermemoryBackend:
 
     Retention follows ``KEEP_STORE_DEFAULT`` (``harness/run_retention.py``)
     for the local family directory (transcript, seed/fork homes). The
-    memories themselves live in the Supermemory account behind the API
-    key, in one container per family; this module never deletes them.
+    memories live in the run's Supermemory Local data directory (owned
+    by ``SupermemoryLocalServer``), one container per family.
+
+    ``server`` is the run's started ``SupermemoryLocalServer`` (or a
+    test double): ``base_url``, ``api_key`` (the key the local server
+    printed), ``proxy`` (the metering proxy with ``snapshot()``) and
+    optionally ``proxy_baseline0``.
     """
 
     name = "supermemory"
@@ -632,7 +735,8 @@ class SupermemoryBackend:
         run_token: str | None = None,
         run_counter: dict[str, Any] | None = None,
         run_lock: threading.Lock | None = None,
-        api_key: str | None = None,
+        server: Any = None,
+        guard: BudgetGuard | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
@@ -655,7 +759,13 @@ class SupermemoryBackend:
             run_counter if run_counter is not None else {"rounds": 0}
         )
         self._run_lock = run_lock if run_lock is not None else threading.Lock()
-        self._api_key = api_key
+        if server is None:
+            raise SessionActionError(
+                "supermemory backend requires the run's Supermemory Local server"
+            )
+        self.server = server
+        self.guard = guard
+        self._api_key: str | None = None
         self._sleep = sleep_fn or time.sleep
         self._clock = clock or time.monotonic
         self._stats = _Counters()
@@ -725,10 +835,15 @@ class SupermemoryBackend:
     def _plugin_config(self) -> dict[str, Any]:
         config: dict[str, Any] = dict(self.config.plugin_config)
         config["projectContainerTag"] = self.container_tag
-        if not self.config.hosted:
-            config["baseUrl"] = self.config.base_url
-            config["apiVersion"] = self.config.api_version
+        # Plugin README "Configure local REST": baseUrl + apiVersion v5
+        # for server 0.0.9+; the key goes in SUPERMEMORY_CODEX_API_KEY.
+        config["baseUrl"] = self.base_url
+        config["apiVersion"] = self.config.api_version
         return config
+
+    @property
+    def base_url(self) -> str:
+        return str(getattr(self.server, "base_url", "") or "").rstrip("/")
 
     def _hooks_registration(self) -> dict[str, Any]:
         def entry(event: str, key: str) -> list[dict[str, Any]]:
@@ -799,12 +914,17 @@ class SupermemoryBackend:
             raise SessionActionError(
                 f"supermemory: node interpreter is missing: {self.config.node}"
             )
-        if self._api_key is None:
-            self._api_key = resolve_secret(
-                self.config.api_key_env,
-                self.config.api_key_token_file,
-                "Supermemory API key",
+        if not self.base_url:
+            raise SessionActionError(
+                "supermemory: the Supermemory Local server is not started"
             )
+        if self._api_key is None:
+            key = str(getattr(self.server, "api_key", "") or "")
+            if not key:
+                raise SessionActionError(
+                    "supermemory: the Supermemory Local server gave no API key"
+                )
+            self._api_key = key
         for path in (self.family_dir, self._cwd, self._tmp):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._write_home(self._seed_home)
@@ -852,12 +972,17 @@ class SupermemoryBackend:
             "GIT_CONFIG_NOSYSTEM": "1",
             "SUPERMEMORY_CODEX_API_KEY": str(self._api_key or ""),
         }
-        if not self.config.hosted:
-            env["SUPERMEMORY_API_URL"] = self.config.base_url
-            env["SUPERMEMORY_API_VERSION"] = self.config.api_version
+        env["SUPERMEMORY_API_URL"] = self.base_url
+        env["SUPERMEMORY_API_VERSION"] = self.config.api_version
         for key in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS"):
             if os.environ.get(key):
                 env[key] = os.environ[key]
+        # The memory server is on loopback; keep any env proxy off it.
+        no_proxy = [p for p in env.get("NO_PROXY", "").split(",") if p.strip()]
+        for host in ("127.0.0.1", "localhost"):
+            if host not in no_proxy:
+                no_proxy.append(host)
+        env["NO_PROXY"] = ",".join(no_proxy)
         for key, value in os.environ.items():
             if key.startswith(_TELEMETRY_ENV_PREFIXES):
                 env[key] = value
@@ -933,6 +1058,7 @@ class SupermemoryBackend:
     def _fail(self, message: str, exc: BaseException | None = None) -> Any:
         error = MemoryBackendError(message)
         self._error = error
+        self._stats.metering_complete = False
         raise error from exc
 
     def _record_fork_error(self, text: str) -> None:
@@ -956,6 +1082,15 @@ class SupermemoryBackend:
                 )
             self._run_counter["rounds"] = used + 1
         self._stats.rounds_claimed += 1
+        if self.guard is not None:
+            try:
+                self.guard.reserve()
+            except Exception as exc:
+                self._fail(
+                    f"supermemory: budget guard rejected round for scenario "
+                    f"{self.scenario_id}: {type(exc).__name__}: {exc}",
+                    exc,
+                )
 
     # -- ingest ----------------------------------------------------------------------
 
@@ -1074,6 +1209,7 @@ class SupermemoryBackend:
             )
         if stage_captures > 0:
             self._wait_barrier()
+        self._settle_proxy(stage_captures=stage_captures)
         return self.stats()
 
     # -- barrier ---------------------------------------------------------------------
@@ -1081,7 +1217,7 @@ class SupermemoryBackend:
     def _document_url(self) -> str:
         namespace = urllib.parse.quote(self.container_tag, safe="")
         doc_id = urllib.parse.quote(self._seed_session_id(), safe="")
-        return f"{self.config.base_url}/ns/{namespace}/document/{doc_id}"
+        return f"{self.base_url}/ns/{namespace}/document/{doc_id}"
 
     def _fetch_state(self) -> tuple[str, str] | None:
         try:
@@ -1101,7 +1237,7 @@ class SupermemoryBackend:
         if int(http_status) in (401, 403):
             self._fail(
                 f"supermemory: document status refused ({http_status}) for "
-                f"scenario {self.scenario_id}; check the API key"
+                f"scenario {self.scenario_id}; the local server refused its own key"
             )
         if int(http_status) >= 400 or not isinstance(body, Mapping):
             return None
@@ -1157,6 +1293,130 @@ class SupermemoryBackend:
         self._document_state = last_state
         self._stats.barrier_wait_s += self._clock() - started
 
+    # -- metering settle -------------------------------------------------------------
+
+    def _proxy_snapshot(self) -> dict[str, Any]:
+        proxy = getattr(self.server, "proxy", None)
+        snapshot = getattr(proxy, "snapshot", None)
+        if not callable(snapshot):
+            return {}
+        try:
+            result = snapshot()
+        except Exception:
+            return {}
+        return dict(result) if isinstance(result, Mapping) else {}
+
+    def _ensure_telescope_baseline_locked(self) -> dict[str, Any]:
+        existing = self._run_counter.get("supermemory_proxy_baseline")
+        if isinstance(existing, Mapping) and existing:
+            return dict(existing)
+        baseline0 = getattr(self.server, "proxy_baseline0", None)
+        if callable(baseline0):
+            baseline0 = baseline0()
+        if not (isinstance(baseline0, Mapping) and baseline0):
+            baseline0 = self._proxy_snapshot()
+        if not (isinstance(baseline0, Mapping) and baseline0):
+            return {}
+        stored = dict(baseline0)
+        self._run_counter["supermemory_proxy_baseline0"] = dict(stored)
+        self._run_counter["supermemory_proxy_baseline"] = stored
+        return stored
+
+    def _settle_proxy(self, *, stage_captures: int) -> None:
+        """Book the memory LLM calls since the last settle (telescoping).
+
+        Under the run lock: ``now - baseline`` goes to this family and
+        the run-wide totals, then ``baseline = now``. A missing or
+        backwards snapshot is a loud failure, never a delta from zero.
+        Metered zero is judged run-wide: captures were saved but the
+        run's settled LLM calls are still zero.
+        """
+
+        with self._run_lock:
+            baseline = self._ensure_telescope_baseline_locked()
+            now = self._proxy_snapshot()
+            if not baseline or not now:
+                self._fail(
+                    f"supermemory: proxy snapshot unavailable at settle for "
+                    f"scenario {self.scenario_id}; refusing delta from zero"
+                )
+            missing = [
+                key for key in _TELESCOPE_SETTLED_KEYS if key not in now or key not in baseline
+            ]
+            if missing:
+                self._fail(
+                    f"supermemory: proxy snapshot missing counters {missing} "
+                    f"at settle for scenario {self.scenario_id}"
+                )
+            deltas = {
+                key: float(now.get(key) or 0.0) - float(baseline.get(key) or 0.0)
+                for key in _TELESCOPE_SETTLED_KEYS
+            }
+            negative = [key for key, value in deltas.items() if value < 0]
+            if negative:
+                self._fail(
+                    f"supermemory: proxy counters moved backwards {negative} at "
+                    f"settle for scenario {self.scenario_id}"
+                )
+            self._run_counter["supermemory_proxy_baseline"] = dict(now)
+            for key, settled_key in _TELESCOPE_SETTLED_KEYS.items():
+                if key == "llm_cost_usd":
+                    total = float(self._run_counter.get(settled_key, 0.0) or 0.0)
+                    self._run_counter[settled_key] = total + deltas[key]
+                else:
+                    total_int = int(self._run_counter.get(settled_key, 0) or 0)
+                    self._run_counter[settled_key] = total_int + int(deltas[key])
+            global_llm_calls = int(
+                self._run_counter.get("supermemory_settled_llm_calls", 0) or 0
+            )
+            baseline0 = self._run_counter.get("supermemory_proxy_baseline0")
+            reconciles = isinstance(baseline0, Mapping) and bool(baseline0)
+            if reconciles:
+                for key, settled_key in _TELESCOPE_SETTLED_KEYS.items():
+                    expected = float(now.get(key) or 0.0) - float(
+                        baseline0.get(key) or 0.0
+                    )
+                    settled_total = float(self._run_counter.get(settled_key, 0) or 0)
+                    if key == "llm_cost_usd":
+                        if abs(settled_total - expected) > 1e-9:
+                            reconciles = False
+                            break
+                    elif int(settled_total) != int(expected):
+                        reconciles = False
+                        break
+        llm_cost = float(deltas["llm_cost_usd"])
+        self._stats.extraction_calls += int(deltas["llm_calls"])
+        self._stats.extraction_prompt_tokens += int(deltas["llm_prompt_tokens"])
+        self._stats.extraction_completion_tokens += int(deltas["llm_completion_tokens"])
+        self._stats.extraction_cached_tokens += int(deltas["llm_cached_tokens"])
+        self._stats.extraction_cost_usd += llm_cost
+        self._stats.embedding_calls += int(deltas["embedding_calls"])
+        self._stats.embedding_tokens += int(deltas["embedding_tokens"])
+        if llm_cost > 0 and self.guard is not None:
+            self.guard.record_cost(llm_cost)
+        if stage_captures > 0 and global_llm_calls == 0:
+            self._fail(
+                f"supermemory: metered zero for scenario {self.scenario_id} "
+                f"(stage_captures={stage_captures}, settled_llm_calls_run_wide=0); "
+                "the server's memory model never went through the metering proxy"
+            )
+        self._stats.metering_complete = bool(reconciles) and (
+            stage_captures == 0 or global_llm_calls > 0
+        )
+
+    def settle_after_probes(self) -> None:
+        """Final settle after probe reads (search-time LLM calls, late dreaming)."""
+
+        self._settle_proxy(stage_captures=0)
+
+    def _settle_after_probes_quiet(self, context: str) -> None:
+        try:
+            self._settle_proxy(stage_captures=0)
+        except Exception as exc:  # noqa: BLE001 - recorded, not masking
+            self._record_fork_error(
+                f"{context}: post-probe settle failed: {type(exc).__name__}: {exc}"
+            )
+
     # -- recall ------------------------------------------------------------------
 
     def recall(self, query: str, *, probe_id: str | None = None) -> MemoryContext:
@@ -1209,6 +1469,7 @@ class SupermemoryBackend:
             timeout=self.config.limits.hook_timeout_s,
         )
         if not prompt_ok:
+            self._settle_after_probes_quiet(f"fork UserPromptSubmit failed for probe {label}")
             text = f"supermemory: fork UserPromptSubmit failed for probe {label}"
             self._record_fork_error(text)
             raise MemoryBackendError(text)
@@ -1228,6 +1489,13 @@ class SupermemoryBackend:
             )
             self._record_fork_error(text)
             raise MemoryBackendError(text)
+        try:
+            self.settle_after_probes()
+        except MemoryBackendError as exc:
+            self._record_fork_error(
+                f"supermemory: post-probe settle failed for probe {label}: {exc}"
+            )
+            raise
         if unavailable:
             self._stats.recall_unavailable += 1
         if unavailable and not profile_block and not recall_block:
@@ -1292,11 +1560,17 @@ class SupermemoryBackend:
             "barrier_polls": s.barrier_polls,
             "barrier_waits": s.barrier_waits,
             "barrier_wait_s": round(s.barrier_wait_s, 3),
-            # Memory processing runs inside Supermemory and is billed to
-            # the API key's account; the harness cannot meter it.
-            "extraction_calls": 0,
-            "extraction_cost_usd": 0.0,
-            "metering_complete": False,
+            # The local server's memory model goes through the run's
+            # metering proxy; settled per family by the telescope.
+            "extraction_calls": s.extraction_calls,
+            "extraction_prompt_tokens": s.extraction_prompt_tokens,
+            "extraction_completion_tokens": s.extraction_completion_tokens,
+            "extraction_cached_tokens": s.extraction_cached_tokens,
+            "extraction_cost_usd": s.extraction_cost_usd,
+            "embedding_calls": s.embedding_calls,
+            "embedding_tokens": s.embedding_tokens,
+            "embedding_cost_usd": 0.0,
+            "metering_complete": bool(s.metering_complete),
             "cap_exceeded": bool(s.cap_exceeded),
             "mcp_tool_calls": 0,
             "error": (
@@ -1322,10 +1596,12 @@ class SupermemoryBackend:
             3,
         )
         row["rounds_submitted"] = row["captures"]
-        row["extraction_calls"] = 0
-        row["extraction_cost_usd"] = 0.0
+        row["extraction_cost_usd"] = float(after.get("extraction_cost_usd") or 0.0) - float(
+            before.get("extraction_cost_usd") or 0.0
+        )
+        row["embedding_cost_usd"] = 0.0
         row["mcp_tool_calls"] = 0
-        row["metering_complete"] = False
+        row["metering_complete"] = bool(after.get("metering_complete"))
         row["cap_exceeded"] = bool(after.get("cap_exceeded"))
         row["error"] = after.get("error")
         before_errors = before.get("fork_errors") or []

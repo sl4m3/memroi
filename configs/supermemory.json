@@ -18,11 +18,22 @@
     },
     "node": "/usr/bin/node"
   },
-  "service": {
-    "base_url": "https://api.supermemory.ai",
-    "api_version": "v5",
-    "api_key_env": "SUPERMEMORY_CODEX_API_KEY",
-    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/supermemory.token"
+  "server": {
+    "binary": "${SUPERMEMORY_SERVER_BIN:-~/.supermemory/bin/supermemory-server}",
+    "version": "0.0.9",
+    "binary_sha256": {
+      "linux-x64": "d7987ecbf2b024c6de9d167becbcfcaabce447169b41d6f56db86f87d5187984",
+      "linux-arm64": "b789be16cd7192b3c08e882396c0a94ba330ea467d5a7fb1b39ac3684abf5374",
+      "darwin-arm64": "b908080270df6d2eb5712637cb833ebd4fc99a6ee15771d38a555084961332e8",
+      "darwin-x64": "c1e6f60ddcee243dece33d8888f49c3daf3401429e89f16b9d1b0cdd2bf403a3"
+    },
+    "model_cache_dir": "${SUPERMEMORY_MODEL_CACHE_DIR:-~/.supermemory/models}"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null
   },
   "plugin_config": {
     "recallMode": "direct",
@@ -34,9 +45,10 @@
     "hook_timeout_s": 60,
     "stop_timeout_s": 60,
     "stop_attempts": 2,
-    "barrier_timeout_s": 1800,
+    "barrier_timeout_s": 3600,
     "poll_interval_s": 5.0,
     "settle_s": 10,
-    "status_timeout_s": 30
+    "status_timeout_s": 30,
+    "startup_timeout_s": 600
   }
 }
