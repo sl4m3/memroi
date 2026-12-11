@@ -118,15 +118,19 @@ Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl`, and
 labels only; to check that a bundle's score actually follows from its
 evidence, run the scoring audit, which replays every probe's actions
 through the simulator, re-scores them against the published rubric
-(re-applying stored judge verdicts) and recomputes `metrics.json`:
+(re-applying stored judge verdicts) and recomputes the score-bearing
+evaluation keys and metrics listed in `harness/bundle_audit.py`:
 
 ```bash
 python tools/audit_bundle.py <out_dir>/<name> \
   --data-dir data/memory-lifecycle-2026-11-22
 ```
 
-It exits non-zero if any evaluation, metric or data digest does not
-re-derive, and never calls a provider.
+It exits non-zero if the probe set, any re-derived evaluation key,
+judge aggregate, token total or data digest does not re-derive, and
+never calls a provider. `costs.cost_usd` is not re-derived: the
+runner's guard total also settles judge and memory-backend spend that
+never enters `calls.jsonl` (see `harness/bundle_audit.py`).
 
 Launching is always `--config <one file>` — there are no other CLI
 arguments. Exactly six canonical scenario configs are shipped, all of
@@ -228,7 +232,8 @@ operator code — no sandbox is promised. See
   Chat Completions providers, budget guard, quota limiter.
 - `tools/run_session_baselines.py` — the only runner.
 - `harness/bundle_audit.py`, `tools/audit_bundle.py` — scoring audit
-  that re-derives a bundle's evaluations and metrics.
+  that replays a bundle and re-derives its score-bearing evaluations
+  and metrics.
 - `configs/provider.json` — the one model/provider preset;
   `configs/scenarios/*.json` — the six canonical run configs
   (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,

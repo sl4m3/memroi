@@ -4,8 +4,11 @@
 ``harness.verify_action_bundle`` checks layout only. This tool replays
 every probe's step decisions through the deterministic simulator,
 re-scores them against the published rubric (re-applying stored judge
-verdicts where present) and recomputes ``metrics.json``. It exits 0 only
-when every number in the bundle re-derives, and never calls a provider.
+verdicts where present) and recomputes the score-bearing evaluations
+and metrics (see ``harness/bundle_audit.py`` for exactly which keys are
+re-derived; ``costs.cost_usd`` is not one of them). It exits 0 only when
+the probe set, evaluations and re-derived metrics all match, and never
+calls a provider.
 
 Usage::
 
