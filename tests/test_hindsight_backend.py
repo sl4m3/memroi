@@ -428,6 +428,7 @@ def make_backend(
     hook_runner=None,
     run_counter=None,
     run_lock=None,
+    budget_tokens: int = 4096,
 ):
     plugin_root = write_fake_plugin(tmp_path)
     state_path = tmp_path / "state.json"
@@ -439,7 +440,7 @@ def make_backend(
         resolved,
         scenario_id="E1",
         workdir=tmp_path / "work",
-        budget_tokens=4096,
+        budget_tokens=budget_tokens,
         top_k=top_k,
         server=server,
         guard=guard,
@@ -504,7 +505,11 @@ def test_template_config_validates_and_inherits_run_model_base_url(tmp_path):
     assert cfg.llm_model == "muse-ember-1.1"
     assert cfg.llm_base_url == "https://api.meta.ai/v1"
     assert cfg.embedding_dimensions == 2048
-    assert cfg.reranker_provider == "rrf"
+    # Hindsight ships a reranker on by default; the arm points it at the
+    # operator's running reranker through the cohere-compatible API.
+    assert cfg.reranker_provider == "cohere"
+    assert cfg.reranker_endpoint == "http://127.0.0.1:8768/rerank"
+    assert cfg.reranker_model == "Qwen/Qwen3-Reranker-0.6B"
     assert cfg.vector_extension == "pgvectorscale"
     digest = cfg.redacted_dict()
     assert digest["embedding"]["dimensions"] == 2048
@@ -1041,16 +1046,19 @@ def test_stats_delta_sums_to_cumulative(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_probe_fork_parses_chunks_and_truncates_to_top_k(tmp_path, monkeypatch):
+def test_probe_fork_delivers_reflect_answer_whole(tmp_path, monkeypatch):
+    # The reflect synthesis is the plugin's answer: it reaches the agent
+    # whole, with no harness top_k cut (top_k=3 here must not bind).
     facts = "\n".join(f"- FACT-{i} detail (sources: 1)" for i in range(10))
     monkeypatch.setenv("FAKE_HINDSIGHT_CONTEXT", facts)
     backend, _s, runner, _state, _root = make_backend(tmp_path, monkeypatch, top_k=3)
     ctx = backend.recall("what is the deploy window?", probe_id="E1-P1")
-    assert ctx.item_count == 3
-    assert ctx.diagnostics["returned_count"] == 10
-    assert ctx.diagnostics["omitted_count"] == 7
+    assert ctx.item_count == 1
+    assert "FACT-0" in ctx.text and "FACT-9" in ctx.text
+    assert ctx.diagnostics["reflect_delivered_whole"] is True
+    assert ctx.diagnostics["reflect_clipped_to_budget"] is False
+    assert ctx.diagnostics["context_limit"] is None
     assert ctx.diagnostics["probe_read_path"] == "plugin_hook_fork_recall_only"
-    assert "FACT-0" in ctx.text and "FACT-9" not in ctx.text
     fork_stops = [
         row for row in runner.log if row[0] == "Stop" and "fork" in str(row[3] or "")
     ]
@@ -1074,9 +1082,8 @@ def test_probe_fork_config_is_product_default_reflect(tmp_path, monkeypatch):
     assert cfg["gitIngest"] == "none"
     assert cfg["codebaseSurvey"] is False
     assert cfg["autoUpdate"] is False
-    assert cfg["recallOptions"]["types"] == ["world", "observation", "experience"]
-    assert cfg["recallOptions"]["budget"] == "mid"
-    assert cfg["recallOptions"]["max_tokens"] == 8192
+    # recallOptions stay at the plugin defaults: no harness override.
+    assert "recallOptions" not in cfg
     # Retry5 defect 1: pinned product default is 15s; the fork
     # carries the declared latency accommodation.
     assert cfg["reflectTimeoutMs"] == 240000
@@ -1149,6 +1156,50 @@ def test_probe_fork_reflect_failed_fallback_delivers_and_flags(tmp_path, monkeyp
     assert ctx.diagnostics["reflect_failed"] is True
     assert "reflect_fallback_observations" in ctx.diagnostics["fork_diag_events"]
     assert "FACT-ONE" in ctx.text
+
+
+def test_probe_fork_reflect_answer_clipped_only_at_shared_budget(tmp_path, monkeypatch):
+    facts = "\n".join(f"- FACT-{i} " + "detail " * 40 for i in range(40))
+    monkeypatch.setenv("FAKE_HINDSIGHT_CONTEXT", facts)
+    backend, _s, _r, _state, _root = make_backend(
+        tmp_path, monkeypatch, budget_tokens=200
+    )
+    ctx = backend.recall("deploy window?", probe_id="E1-P5")
+    assert ctx.item_count == 1
+    assert ctx.diagnostics["reflect_clipped_to_budget"] is True
+    assert "FACT-0" in ctx.text and "FACT-39" not in ctx.text
+    assert hb.token_count(ctx.text) <= 200
+
+
+def test_probe_fork_fallback_items_have_no_top_k_cap(tmp_path, monkeypatch):
+    facts = "\n".join(f"- FALLBACK-{i} detail" for i in range(10))
+    monkeypatch.setenv("FAKE_HINDSIGHT_CONTEXT", facts)
+    monkeypatch.setenv("FAKE_HINDSIGHT_REFLECT_FAIL_WITH_FALLBACK", "1")
+    backend, _s, _r, _state, _root = make_backend(tmp_path, monkeypatch, top_k=3)
+    ctx = backend.recall("anything", probe_id="E1-P6")
+    assert ctx.diagnostics["reflect_failed"] is True
+    assert ctx.item_count == 10
+    assert "FALLBACK-0" in ctx.text and "FALLBACK-9" in ctx.text
+
+
+@pytest.mark.parametrize(
+    "reranker",
+    [
+        {"provider": "cohere", "model": "m"},
+        {"provider": "cohere", "endpoint": "ftp://x/rerank", "model": "m"},
+        {"provider": "cohere", "endpoint": "http://127.0.0.1:8768/rerank"},
+        {"provider": "rrf", "endpoint": "http://127.0.0.1:8768/rerank"},
+        {"provider": "local"},
+    ],
+)
+def test_reranker_config_rejections(tmp_path, reranker):
+    plugin_root = write_fake_plugin(tmp_path)
+
+    def patch(raw):
+        raw["reranker"] = reranker
+
+    with pytest.raises(SessionActionError):
+        resolved_config(plugin_root, raw_patch=patch)
 
 
 def test_probe_fork_does_not_mutate_bank_ops(tmp_path, monkeypatch):
@@ -1346,7 +1397,9 @@ def test_server_env_and_naming_with_fake_docker(tmp_path, monkeypatch):
         "HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL=",
         "HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS=2048",
         "HINDSIGHT_API_EMBEDDINGS_MAX_INPUT_TOKENS=32768",
-        "HINDSIGHT_API_RERANKER_PROVIDER=rrf",
+        "HINDSIGHT_API_RERANKER_PROVIDER=cohere",
+        "HINDSIGHT_API_RERANKER_COHERE_BASE_URL=http://",
+        "HINDSIGHT_API_RERANKER_COHERE_MODEL=Qwen/Qwen3-Reranker-0.6B",
         "HINDSIGHT_API_SKIP_LLM_VERIFICATION=true",
         "HINDSIGHT_API_VECTOR_EXTENSION=pgvectorscale",
         "HINDSIGHT_ENABLE_CP=false",

@@ -51,7 +51,7 @@ from harness.cognee_backend import (
     resolve_secret,
 )
 from harness.metering_proxy import GatewayProxy, MeteringProxy
-from harness.session_action_baselines import SessionActionError
+from harness.session_action_baselines import SessionActionError, reasoning_style
 
 DockerRunner = Callable[[Sequence[str]], tuple[int, str, str]]
 
@@ -105,8 +105,10 @@ class CogneeServer:
         http_timeout_s: float = 30.0,
         limiter: Any | None = None,
         gateway: GatewayProxy | None = None,
+        memory_reasoning_effort: str | None = None,
     ) -> None:
         self.config = resolved
+        self._memory_reasoning_effort = memory_reasoning_effort
         self.workdir = Path(workdir).expanduser().resolve()
         self.run_token = str(run_token)
         self._rates = dict(rates) if rates else dict(_DEFAULT_RATES)
@@ -218,6 +220,9 @@ class CogneeServer:
             # embedding engine sends encoding_format="float" itself;
             # no proxy-side normalization on this route.
             normalize_embedding_encoding_format=False,
+            # One memory reasoning effort for every arm (provider.json).
+            reasoning_effort=self._memory_reasoning_effort,
+            reasoning_style=reasoning_style(cfg.llm_base_url),
         )
         self.proxy_baseline0 = self.proxy.snapshot()
         if embedded:

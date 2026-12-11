@@ -2021,6 +2021,37 @@ def build_manifest(
         manifest["cognee"] = (
             dict(cognee_block) if isinstance(cognee_block, Mapping) else {}
         )
+    if config.get("langmem_file_sha256"):
+        manifest["langmem_file_sha256"] = str(config["langmem_file_sha256"])
+        manifest["langmem_config_digest"] = str(
+            config.get("langmem_config_digest") or ""
+        )
+        manifest["langmem_version"] = str(config.get("langmem_version") or "")
+        langmem_block = config.get("langmem")
+        manifest["langmem"] = (
+            dict(langmem_block) if isinstance(langmem_block, Mapping) else {}
+        )
+    if config.get("graphiti_file_sha256"):
+        manifest["graphiti_file_sha256"] = str(config["graphiti_file_sha256"])
+        manifest["graphiti_config_digest"] = str(
+            config.get("graphiti_config_digest") or ""
+        )
+        graphiti_block = config.get("graphiti")
+        manifest["graphiti"] = (
+            dict(graphiti_block) if isinstance(graphiti_block, Mapping) else {}
+        )
+    if config.get("supermemory_file_sha256"):
+        manifest["supermemory_file_sha256"] = str(config["supermemory_file_sha256"])
+        manifest["supermemory_config_digest"] = str(
+            config.get("supermemory_config_digest") or ""
+        )
+        manifest["supermemory_plugin_sha256"] = str(
+            config.get("supermemory_plugin_sha256") or ""
+        )
+        supermemory_block = config.get("supermemory")
+        manifest["supermemory"] = (
+            dict(supermemory_block) if isinstance(supermemory_block, Mapping) else {}
+        )
     if config.get("letta_file_sha256"):
         manifest["letta_file_sha256"] = str(config["letta_file_sha256"])
         manifest["letta_config_digest"] = str(config.get("letta_config_digest") or "")
@@ -2208,7 +2239,7 @@ def aggregate_metrics(
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
     if (
-        arm in ("reme", "hindsight", "cognee", "ledgermind")
+        arm in ("reme", "hindsight", "cognee", "ledgermind", "graphiti", "supermemory")
         and memory_stats is not None
     ):
         # Additive reme split (finding F4): the guard's spent USD
@@ -2229,6 +2260,16 @@ def aggregate_metrics(
         metrics["costs"]["memory_cost_status"] = (
             "metered_gateway_jev_telemetry" if arm == "ledgermind" else "metered_proxy"
         )
+    if arm == "langmem" and memory_stats is not None:
+        # LangMem manager generations settle through the arm guard via the
+        # in-process counting-only GenerationGate (same as mem0
+        # extraction), so the guard's spent USD already includes them.
+        memory_cost = float(memory_stats.get("extraction_cost_usd") or 0.0)
+        metrics["costs"]["memory_cost_usd"] = round(memory_cost, 8)
+        metrics["costs"]["agent_and_judge_cost_usd"] = round(
+            float(cost_usd) - memory_cost, 8
+        )
+        metrics["costs"]["memory_cost_status"] = "metered_generation_gate"
     return metrics
 
 
@@ -2481,6 +2522,48 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         cognee_block = manifest.get("cognee")
         if cognee_block is not None and not isinstance(cognee_block, Mapping):
             errors.append("manifest cognee is not an object")
+    # Additive langmem checks: only branch on langmem keys, so bundles
+    # without the langmem arm verify exactly as before.
+    if "langmem_file_sha256" in manifest:
+        digest_value = manifest.get("langmem_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest langmem_file_sha256 is not a 64-hex digest")
+        config_digest = manifest.get("langmem_config_digest")
+        if config_digest is not None:
+            core = (
+                config_digest[len("sha256:") :]
+                if isinstance(config_digest, str)
+                and config_digest.startswith("sha256:")
+                else config_digest
+            )
+            if not (isinstance(core, str) and hex_digest.match(core)):
+                errors.append("manifest langmem_config_digest is not a sha256 digest")
+        version_value = manifest.get("langmem_version")
+        if version_value is not None and not isinstance(version_value, str):
+            errors.append("manifest langmem_version is not a string")
+        langmem_block = manifest.get("langmem")
+        if langmem_block is not None and not isinstance(langmem_block, Mapping):
+            errors.append("manifest langmem is not an object")
+    # Additive supermemory checks: only branch on supermemory keys, so
+    # bundles without the supermemory arm verify exactly as before.
+    if "supermemory_file_sha256" in manifest:
+        digest_value = manifest.get("supermemory_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest supermemory_file_sha256 is not a 64-hex digest")
+        for digest_key in ("supermemory_config_digest", "supermemory_plugin_sha256"):
+            config_digest = manifest.get(digest_key)
+            if config_digest is not None:
+                core = (
+                    config_digest[len("sha256:") :]
+                    if isinstance(config_digest, str)
+                    and config_digest.startswith("sha256:")
+                    else config_digest
+                )
+                if not (isinstance(core, str) and hex_digest.match(core)):
+                    errors.append(f"manifest {digest_key} is not a sha256 digest")
+        supermemory_block = manifest.get("supermemory")
+        if supermemory_block is not None and not isinstance(supermemory_block, Mapping):
+            errors.append("manifest supermemory is not an object")
     # Additive semantic-judge checks (protocol stays v5, rubric stays v3):
     # only branch on the manifest judge block / per-probe judge keys, so
     # literal bundles verify exactly as before.

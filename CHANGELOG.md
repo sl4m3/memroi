@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **New arm `supermemory`:** Supermemory Local (`supermemory-server`
+  0.0.9, pinned by version and sha256 per platform) with the official
+  `codex-supermemory` plugin (1.2.1) over local REST v5, run the way the
+  developer ships it: the plugin's Stop hook saves each turn (real
+  message times in the transcript), the barrier waits until the server
+  has processed the session and finished dreaming, and each probe opens
+  a fresh session and gets the plugin's profile and recall blocks
+  verbatim inside the 4096-token budget. The server's memory model is
+  the run's model through the metering proxy with
+  `memory_reasoning_effort`, so its cost is metered; embeddings are the
+  server's built-in local model. No cloud service is used. New
+  `harness/supermemory_server.py`, `configs/supermemory.json` and
+  `configs/scenarios/all-supermemory.json`.
+- **New arm `langmem` (LangChain LangMem 0.0.30):** the background
+  memory manager (`create_memory_store_manager`, background-quickstart
+  wiring: fixed `("memories",)` namespace instead of the factory's
+  per-user template, every other factory argument at its shipped
+  default) processes each finished turn (user, assistant, tool calls
+  and tool results in OpenAI chat format) into a LangGraph
+  `InMemoryStore` with an embedding index on the shared embedder;
+  probes read `store.search` at the shipped default limit 10 (the
+  scenario `top_k=8` is not applied by this arm) inside the 4096-token
+  budget. Manager generations
+  use the run model, temperature and `memory_reasoning_effort`, and are
+  metered on the arm guard. Install with `pip install '.[langmem]'`; run
+  `configs/scenarios/all-langmem.json`.
 - **Real message times for every arm:** history messages carry the
   recorded source time from the corpus. `raw_history` shows a `time`
   field, `sqlite_fts5` shows the time on each recalled row (not indexed),
