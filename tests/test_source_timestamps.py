@@ -70,6 +70,58 @@ def test_message_without_source_time_is_left_alone() -> None:
     assert "timestamp" not in out[1]
 
 
+def test_iso_string_source_timestamps_are_parsed_to_epoch() -> None:
+    # Mini-corpus style: every source timestamp is an ISO string, not epoch.
+    scenario = {"meta": [{"source_key": str(i)} for i in range(1, 7)]}
+    sources = {
+        "1": {"timestamp": "2026-11-22T10:01:00Z"},
+        "2": {"timestamp": "2026-11-22T10:02:00Z"},
+        # Naive ISO is treated as UTC, offsets are honoured.
+        "3": {"timestamp": "2026-11-22T10:03:00"},
+        "4": {"timestamp": "2026-11-22T12:04:00+02:00"},
+        # Unparsable / non-numeric, non-string values keep the old fallback:
+        # the message is returned unchanged, nothing is invented.
+        "5": {"timestamp": "not-a-timestamp"},
+        "6": {"timestamp": True},
+    }
+    out = sab.attach_source_timestamps(
+        [{"role": "user", "content": str(i)} for i in range(6)],
+        scenario,
+        sources,
+    )
+    assert out[0]["timestamp"] == _epoch("2026-11-22T10:01:00Z")
+    assert out[1]["timestamp"] == _epoch("2026-11-22T10:02:00Z")
+    assert out[2]["timestamp"] == _epoch("2026-11-22T10:03:00Z")
+    assert out[3]["timestamp"] == _epoch("2026-11-22T10:04:00Z")
+    assert [m["timestamp"] for m in out[:4]] == sorted(m["timestamp"] for m in out[:4])
+    assert "timestamp" not in out[4]
+    assert "timestamp" not in out[5]
+
+
+def test_iso_string_timestamps_keep_renderer_monotonic() -> None:
+    scenario = {"meta": [{"source_key": "1"}, {"source_key": "2"}, {"source_key": "3"}]}
+    sources = {
+        "1": {"timestamp": "2026-11-22T10:01:00Z"},
+        "2": {"timestamp": "2026-11-22T10:02:00Z"},
+        "3": {"timestamp": "2026-11-22T10:03:00Z"},
+    }
+    messages = sab.attach_source_timestamps(
+        [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"},
+        ],
+        scenario,
+        sources,
+    )
+    rendered = render_codex_rollout(messages, turn_id="t", session_id="s", base_ts=9e9)
+    stamps = [_epoch(row["timestamp"]) for row in rendered.records]
+    assert rendered.real_time is True
+    assert stamps == sorted(stamps)
+    assert abs(stamps[0] - _epoch("2026-11-22T10:01:00Z")) < 1e-6
+    assert all(s < _epoch("2026-11-22T10:04:00Z") for s in stamps)
+
+
 def test_raw_history_shows_time_and_fts5_shows_but_does_not_index_it() -> None:
     messages = [
         {"role": "user", "content": "deploy the pipeline", "timestamp": 1782176775.4},

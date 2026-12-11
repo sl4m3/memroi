@@ -316,6 +316,29 @@ def test_rubric_rule_forbidden_not_rescued_and_not_sent():
     assert fake.calls == []
 
 
+def test_canonical_forbidden_value_not_rescued_even_by_permissive_judge():
+    # Regression (PR #3 review): forbidden matching must use the same
+    # canonical_literal_v3 as accepted/literal matching. The recorded
+    # presentation variant "`bad-value`." canonicalizes to the forbidden
+    # "bad-value", so it must never reach even a permissive judge.
+    rubric = rubric_v3(
+        {
+            "choice": {
+                "type": "closed_literal",
+                "accepted": ["good-value"],
+                "forbidden": ["bad-value"],
+            }
+        }
+    )
+    fake = FakeJudge(verdicts(choice="correct"))
+    _, result = apply_judge(fake, rubric, {"choice": "`bad-value`."})
+    assert result["field_statuses"]["choice"] == "incorrect"
+    assert result["forbidden_current_fields"] == ["choice"]
+    assert result["success"] is False
+    assert fake.calls == []
+    assert result["judge"]["fields"] == {}
+
+
 # ---------------------------------------------------------------------------
 # §7.4 monotonicity
 # ---------------------------------------------------------------------------

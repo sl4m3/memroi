@@ -32,9 +32,9 @@ from typing import Any, Protocol, runtime_checkable
 
 from .session_action_baselines import (
     SessionActionError,
+    canonical_literal_v3,
     compact_json,
     digest_text,
-    normalize_literal,
 )
 
 JUDGE_VERSION = "semantic-judge-v1"
@@ -113,10 +113,10 @@ def _forbidden_values_for(
         if source is None:
             continue
         if isinstance(source, str):
-            values.add(normalize_literal(source))
+            values.add(canonical_literal_v3(source))
         elif isinstance(source, Iterable):
             for item in source:
-                values.add(normalize_literal(str(item)))
+                values.add(canonical_literal_v3(str(item)))
     values.discard("")
     return values
 
@@ -140,7 +140,7 @@ def forbidden_fields(
         forbidden = _forbidden_values_for(
             field, rule if isinstance(rule, Mapping) else None, forbidden_by_field
         )
-        if forbidden and normalize_literal(value) in forbidden:
+        if forbidden and canonical_literal_v3(value) in forbidden:
             result.append(field)
     return result
 
@@ -178,7 +178,7 @@ def adjudicable_fields(
         value = recorded.get(field) if isinstance(recorded, Mapping) else None
         if not isinstance(value, str):
             continue
-        normalized = normalize_literal(value)
+        normalized = canonical_literal_v3(value)
         if normalized == "" or normalized == "unknown":
             continue
         result.append(field)

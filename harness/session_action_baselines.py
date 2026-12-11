@@ -1393,6 +1393,43 @@ def iso_utc(epoch_seconds: float) -> str:
     )
 
 
+def _source_timestamp_epoch(value: Any) -> float | None:
+    """Epoch seconds for a corpus source ``timestamp``, or None if unusable.
+
+    Numeric timestamps pass through as float. ISO-8601 strings (as shipped
+    in the mini corpus, e.g. ``2026-11-22T10:01:00Z``) are parsed with
+    ``datetime.fromisoformat`` after replacing a trailing ``Z`` with
+    ``+00:00``; a naive value is treated as UTC. Anything else — including
+    unparsable strings — yields None so the caller leaves the message
+    unchanged, exactly as before.
+    """
+
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+
+    from datetime import datetime, timezone
+
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def attach_source_timestamps(
     messages: Sequence[Mapping[str, Any]],
     scenario: Mapping[str, Any],
@@ -1402,10 +1439,11 @@ def attach_source_timestamps(
 
     ``sessions.json`` messages carry no time; ``meta[i].source_key`` names
     the corpus source row they were converted from, and that row carries
-    the original epoch ``timestamp``. The value is attached as
-    ``timestamp`` (epoch seconds, float) so every arm can see when a
-    message happened instead of a run-time clock. Messages whose source has
-    no timestamp are returned unchanged; nothing is invented.
+    the original ``timestamp`` — epoch seconds or an ISO-8601 string. The
+    value is attached as ``timestamp`` (epoch seconds, float) so every arm
+    can see when a message happened instead of a run-time clock. Messages
+    whose source has no usable timestamp are returned unchanged; nothing
+    is invented.
     """
 
     meta = scenario.get("meta") or []
@@ -1417,8 +1455,9 @@ def attach_source_timestamps(
         key = str(item.get("source_key")) if isinstance(item, Mapping) else ""
         source = rows.get(key) if key else None
         value = source.get("timestamp") if isinstance(source, Mapping) else None
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            clean["timestamp"] = float(value)
+        epoch = _source_timestamp_epoch(value)
+        if epoch is not None:
+            clean["timestamp"] = epoch
         result.append(clean)
     return result
 
