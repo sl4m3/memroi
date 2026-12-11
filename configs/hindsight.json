@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "image": {
+    "name": "images.hindsight.ai/hindsight",
+    "tag": "0.10.2-slim",
+    "digest": "sha256:5b4211d97f75a0ab2f72b454d96b052815043f818b35abf46a4de77b2a1f46fc"
+  },
+  "database": {
+    "name": "timescale/timescaledb-ha",
+    "tag": "pg17",
+    "digest": "sha256:92e315f96bfcaa0cf2a9d59040c92529fb7960d457a6485b6e9df7b45a72de14",
+    "vector_extension": "pgvectorscale"
+  },
+  "plugin": {
+    "root": "/home/stanislav/Проекты/hindsight-coding-agents-0.9.1",
+    "package": "@vectorize-io/hindsight-coding-agents",
+    "version": "0.9.1",
+    "tarball_sha256": "690bb5c89af352be13c9590ed4cf030b41b92fa9e3843c8dd55cd25dad2657b6",
+    "plugin_json_sha256": "ccf2b6fd9de3067cd13ed5e12ffce7bb3a65c320514248067c48782f0d295c72",
+    "hooks_json_sha256": "1d0617fd75a5729fa5b5fdb67b248384eaa74bf2c647c3b494b2fe05d83e292e",
+    "entrypoints": {
+      "session_start": "dist/codex-sessionstart-hook.js",
+      "user_prompt_submit": "dist/codex-hook.js",
+      "stop": "dist/codex-stop-hook.js",
+      "mcp_server": "dist/mcp-server.js"
+    },
+    "entrypoint_sha256": {
+      "session_start": "46a6344772e643d984c61e4458c184ad217be5514b05f18c34506aa10b1c7eed",
+      "user_prompt_submit": "54e7d6c31c6e9b6af7ee5aca38e71c44da5eb30f5fc6f4c0703674e942696030",
+      "stop": "2fcb6c33bc3af99b333df4ec28c3b7cc944ff28285f2e3b036065dfa9aa49bb8",
+      "mcp_server": "e5428b142ba2977416bdce4ae5b08975224d0ee7ddd44e62a95233900f8f2cae"
+    },
+    "node": "/usr/bin/node"
+  },
+  "service": {
+    "port": 8888,
+    "timezone": "UTC"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "temperature": 0.0,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null,
+    "max_concurrent": 12
+  },
+  "embedding": {
+    "upstream_base_url": "http://127.0.0.1:8766/v1",
+    "model": "nemotron-3-embed-1b-bf16",
+    "dimensions": 2048,
+    "max_input_tokens": 32768,
+    "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
+    "api_key_token_file": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/deploy/secrets/inference.token"
+  },
+  "reranker": {
+    "provider": "rrf"
+  },
+  "limits": {
+    "max_rounds_per_probe": 240,
+    "max_rounds_per_run": 4000,
+    "hook_timeout_s": 125,
+    "capture_timeout_s": 30,
+    "async_timeout_s": 3600,
+    "barrier_timeout_s": 600,
+    "barrier_turn_allowance_s": 90,
+    "poll_interval_s": 1.0,
+    "settle_s": 15,
+    "startup_timeout_s": 180
+  }
+}
