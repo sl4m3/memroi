@@ -100,6 +100,20 @@ from harness.cognee_backend import (  # noqa: E402
     validate_cognee_config,
 )
 from harness.cognee_server import CogneeServer  # noqa: E402
+# Import-light: langmem/langgraph/langchain-openai are imported lazily
+# only inside the adapter's production engine factory.
+from harness.langmem_backend import (  # noqa: E402
+    LANGMEM_CALLS_PER_INVOKE_RESERVE,
+    LANGMEM_MANAGER_DEFAULTS,
+    LANGMEM_RENDER_DEVIATION,
+    LANGMEM_SEARCH_LIMIT,
+    LangMemBackend,
+    dependency_versions as langmem_dependency_versions,
+    expected_manager_calls as langmem_expected_manager_calls,
+    langmem_installed_version,
+    resolve_secret as resolve_langmem_secret,
+    validate_langmem_config,
+)
 from harness.reme_server import RemeShardServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
@@ -125,6 +139,7 @@ VALID_ARMS = (
     "reme",
     "hindsight",
     "cognee",
+    "langmem",
 )
 LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
@@ -220,6 +235,12 @@ DEFAULTS: dict[str, Any] = {
     "cognee_image_digest": "",
     "cognee": {},
     "_cognee_config": None,
+    "langmem_file": None,
+    "langmem_file_sha256": "",
+    "langmem_config_digest": "",
+    "langmem_version": "",
+    "langmem": {},
+    "_langmem_config": None,
 }
 
 
@@ -823,6 +844,54 @@ def load_config(path: str | Path) -> dict[str, Any]:
     config["input_rate_usd_per_million"] = float(config["input_rate_usd_per_million"])
     config["output_rate_usd_per_million"] = float(config["output_rate_usd_per_million"])
     config["mock_reject_probe_ids"] = sorted(set(config["mock_reject_probe_ids"] or []))
+    # The LangMem template is measured run configuration, read only from
+    # the scenario overlay (same pattern as mem0_file). It runs after the
+    # numeric normalization so the shared run temperature and
+    # memory_reasoning_effort (provider.json) are final when frozen into
+    # the resolved config. Secret values are never stored here.
+    config["langmem_file"] = overlay.get("langmem_file")
+    config["langmem_file_sha256"] = ""
+    config["langmem_config_digest"] = ""
+    config["langmem_version"] = ""
+    config["langmem"] = {}
+    config.pop("_langmem_config", None)
+    if config["langmem_file"] is not None:
+        langmem_ref = config["langmem_file"]
+        if not isinstance(langmem_ref, str) or not langmem_ref.strip():
+            raise SessionActionError("langmem_file must be a non-empty string")
+        langmem_path = _resolve_sidecar_file(langmem_ref, path, "langmem_file")
+        resolved_langmem = dataclasses.replace(
+            validate_langmem_config(
+                load_json(langmem_path),
+                run_base_url=str(config.get("base_url") or "") or None,
+                run_model=str(config.get("model") or "") or None,
+            ),
+            temperature=float(config["temperature"]),
+            reasoning_effort=(
+                str(config["memory_reasoning_effort"])
+                if config.get("memory_reasoning_effort")
+                else None
+            ),
+        )
+        config["langmem_file"] = langmem_ref
+        config["_langmem_config"] = resolved_langmem
+        config["langmem_file_sha256"] = digest_file(langmem_path)
+        config["langmem_config_digest"] = digest_json(
+            resolved_langmem.redacted_dict()
+        )
+        config["langmem_version"] = langmem_installed_version()
+        config["langmem"] = {
+            "render_deviation": LANGMEM_RENDER_DEVIATION,
+            "integration": "background memory manager (create_memory_store_manager)",
+            "manager_defaults": dict(LANGMEM_MANAGER_DEFAULTS),
+            "store": "langgraph InMemoryStore, embedding index, one per family",
+            "search_limit": LANGMEM_SEARCH_LIMIT,
+            "reasoning_effort": resolved_langmem.reasoning_effort,
+            "temperature": resolved_langmem.temperature,
+            "timestamps_passed": False,
+            "dependency_versions": langmem_dependency_versions(),
+            "timeout_s": resolved_langmem.timeout_s,
+        }
     validate_config(config)
     return config
 
@@ -955,6 +1024,17 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "plugin hook entrypoints and inference services); "
                 "offline is allowed only with a test "
                 "_hindsight_server_factory or _hindsight_backend_factory seam"
+            )
+    if "langmem" in config["arms"]:
+        if not config.get("_langmem_config"):
+            raise SessionActionError(
+                "langmem arm requires langmem_file with a resolvable langmem config"
+            )
+        if config["mode"] == "offline" and not config.get("_langmem_engine_factory"):
+            raise SessionActionError(
+                "langmem arm requires live mode (manager model and local "
+                "embedding service); offline is allowed only with a test "
+                "_langmem_engine_factory"
             )
     if "cognee" in config["arms"]:
         if not config.get("_cognee_config"):
@@ -2976,6 +3056,8 @@ def _aggregate_memory_stats(
         return _aggregate_hindsight_stats(config, arm_memory_stats)
     if arm == "cognee":
         return _aggregate_cognee_stats(config, arm_memory_stats)
+    if arm == "langmem":
+        return _aggregate_langmem_stats(config, arm_memory_stats)
     resolved_mem0 = config["_mem0_config"]
 
     def total(key: str) -> int:
@@ -3113,6 +3195,18 @@ def _make_runner_egress_route_proxy(
             )
         except Exception:
             pass
+    langmem_cfg = config.get("_langmem_config")
+    if langmem_cfg is not None:
+        try:
+            additional_keys.append(
+                resolve_langmem_secret(
+                    langmem_cfg.llm_api_key_env,
+                    langmem_cfg.llm_api_key_token_file,
+                    "llm",
+                )
+            )
+        except Exception:
+            pass
     proxy = MeteringProxy(
         upstream_llm_base_url=upstream,
         upstream_embedding_base_url="",
@@ -3190,6 +3284,11 @@ def _apply_provider_egress_routing(
     mem0_cfg = config.get("_mem0_config")
     if mem0_cfg is not None:
         config["_mem0_config"] = dataclasses.replace(mem0_cfg, llm_base_url=runner_url)
+    langmem_cfg = config.get("_langmem_config")
+    if langmem_cfg is not None:
+        config["_langmem_config"] = dataclasses.replace(
+            langmem_cfg, llm_base_url=runner_url
+        )
     if core_routed:
         lm_cfg = config.get("_ledgermind_config")
         if lm_cfg is not None:
@@ -3305,6 +3404,19 @@ def run_arm(
             quota_limiter=quota_limiter,
             proxy_limiter=proxy_limiter,
             gateway=gateway,
+        )
+    if arm == "langmem":
+        # One continuous LangMem store per scenario family; probes only read.
+        return _run_langmem_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
         )
     if _workers_of(config) > 1:
         return _run_arm_parallel(
@@ -3557,6 +3669,19 @@ def _run_arm_parallel(
             quota_limiter=quota_limiter,
             proxy_limiter=proxy_limiter,
             gateway=gateway,
+        )
+    if arm == "langmem":
+        # One continuous LangMem store per scenario family; probes only read.
+        return _run_langmem_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
         )
     limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
     thread_state = threading.local()
@@ -4424,6 +4549,340 @@ def _run_mem0_family_parallel(
                     pass
     return _assemble_and_write_arm_bundle(
         config, arm, jobs, hashes, derived, guard, extraction_gate, results
+    )
+
+
+def _make_langmem_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    run_counter: dict[str, int],
+    run_lock: threading.Lock | None = None,
+    generation_gate: GenerationGate | None = None,
+) -> LangMemBackend:
+    return LangMemBackend(
+        config["_langmem_config"],
+        scenario_id=str(scenario_id),
+        budget_tokens=config["memory_injection_budget_tokens"],
+        engine_factory=config.get("_langmem_engine_factory"),
+        run_counter=run_counter,
+        run_lock=run_lock,
+        generation_gate=generation_gate,
+    )
+
+
+def _langmem_expected_calls(families: list[dict[str, Any]]) -> int:
+    """Offline count of manager invokes for the continuous LangMem plan."""
+
+    return sum(
+        langmem_expected_manager_calls(entry["segments"])
+        for family in families
+        for entry in family["entries"]
+    )
+
+
+def _update_langmem_manifest_families(
+    config: Any, families: list[dict[str, Any]], *, expected_calls: int
+) -> None:
+    """Record the continuous family plan in ``config["langmem"]["continuous"]``."""
+
+    block = config.get("langmem") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "one InMemoryStore per scenario_id, namespace ('memories',)",
+        "probe_read_path": "store_search_only",
+        "part2_format": "clean_split",
+        "turn_unit": "one manager invoke per planner record",
+        "expected_manager_calls": int(expected_calls),
+        "calls_per_invoke_reserve": LANGMEM_CALLS_PER_INVOKE_RESERVE,
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def _aggregate_langmem_stats(
+    config: Mapping[str, Any], arm_memory_stats: list[dict[str, Any]]
+) -> dict[str, Any]:
+    resolved = config["_langmem_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    return {
+        "manager_calls": total("manager_calls"),
+        "retried_manager_calls": total("retried_manager_calls"),
+        "search_calls": total("search_calls"),
+        "retried_search_calls": total("retried_search_calls"),
+        "records_submitted": total("records_submitted"),
+        "empty_records": total("empty_records"),
+        "messages_fed": total("messages_fed"),
+        "tool_calls_fed": total("tool_calls_fed"),
+        "tool_results_fed": total("tool_results_fed"),
+        "system_dropped": total("system_dropped"),
+        "tool_results_without_id": total("tool_results_without_id"),
+        "fed_benchmark_tokens": total("fed_benchmark_tokens"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": sum(
+            float(row.get("extraction_cost_usd") or 0.0) for row in arm_memory_stats
+        ),
+        "caps": {
+            "max_manager_calls_per_family": resolved.max_manager_calls_per_family,
+            "max_manager_calls_per_run": resolved.max_manager_calls_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_generation_gate",
+    }
+
+
+def _run_langmem_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+) -> dict[str, Any]:
+    """Continuous family LangMem execution (one store + manager per scenario).
+
+    Same family contract as mem0: stage records are submitted once
+    (clean-split part 2) through ``ingest_rounds``, whose return is the
+    barrier (every manager invoke and its store writes finished), and
+    the probe only reads via ``recall`` (``store.search``). An ingest
+    failure poisons the rest of the family; a search failure marks only
+    that probe. Manager generations are metered through a counting-only
+    gate on the arm guard, exactly like mem0 extraction.
+    """
+
+    workers = _workers_of(config)
+    families = _scenario_families(jobs, part2_full_round=False)
+    expected_calls = _langmem_expected_calls(families)
+    run_counter: dict[str, int] = {"manager_calls": 0}
+    run_lock = threading.Lock()
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    manager_gate = (
+        generation_gate
+        if generation_gate is not None
+        else make_generation_gate(config, guard, unlimited=True, limiter=limiter)
+    )
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+
+    def stage_row(
+        backend: LangMemBackend, before: dict[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        row = backend.stats_delta(before)
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any], backend: LangMemBackend
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        scenario_id = str(family["scenario_id"])
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = backend.recall(query)
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            backend.close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    prepared: dict[str, LangMemBackend] = {}
+    try:
+        # Fail-fast prepare: config/package/embedder-dimension failures
+        # abort the run instead of producing per-probe memory_error rows.
+        for family in families:
+            backend = _make_langmem_backend(
+                config,
+                str(family["scenario_id"]),
+                run_counter=run_counter,
+                run_lock=run_lock,
+                generation_gate=manager_gate,
+            )
+            backend.prepare()
+            prepared[str(family["scenario_id"])] = backend
+        _update_langmem_manifest_families(
+            config, families, expected_calls=expected_calls
+        )
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [
+                pool.submit(
+                    process_family,
+                    family,
+                    prepared.pop(str(family["scenario_id"])),
+                )
+                for family in families
+            ]
+            for future in as_completed(futures):
+                results.update(future.result())
+    finally:
+        for backend in prepared.values():
+            try:
+                backend.close()
+            except Exception:
+                pass
+        prepared.clear()
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, manager_gate, results
     )
 
 
@@ -5600,6 +6059,15 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             cognee_family_rows = _cognee_families(jobs)
             derived_calls += sum(
                 int(row["rounds_planned"]) for row in cognee_family_rows
+            )
+        # LangMem manager generations draw on the guard through the
+        # counting-only manager gate: reserve = expected manager invokes
+        # * K (LANGMEM_CALLS_PER_INVOKE_RESERVE, trustcall attempts).
+        if "langmem" in config["arms"] and config.get("_langmem_config") is not None:
+            langmem_families = _scenario_families(jobs, part2_full_round=False)
+            derived_calls += (
+                _langmem_expected_calls(langmem_families)
+                * LANGMEM_CALLS_PER_INVOKE_RESERVE
             )
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):

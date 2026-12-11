@@ -12,6 +12,8 @@ dependencies = []
 
 [project.optional-dependencies]
 mem0 = ["mem0ai==2.2.1"]
+# orjson: imported by langmem 0.0.30 but not declared in its metadata.
+langmem = ["langmem==0.0.30", "orjson"]
 
 [tool.pytest.ini_options]
 markers = [

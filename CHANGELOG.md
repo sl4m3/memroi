@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **New arm `langmem` (LangChain LangMem 0.0.30):** the shipped
+  background memory manager (`create_memory_store_manager`, all defaults)
+  processes each finished turn (user, assistant, tool calls and tool
+  results in OpenAI chat format) into a LangGraph `InMemoryStore` with an
+  embedding index on the shared embedder; probes read `store.search`
+  (default limit 10) inside the 4096-token budget. Manager generations
+  use the run model, temperature and `memory_reasoning_effort`, and are
+  metered on the arm guard. Install with `pip install '.[langmem]'`; run
+  `configs/scenarios/all-langmem.json`.
 - **Real message times for every arm:** history messages carry the
   recorded source time from the corpus. `raw_history` shows a `time`
   field, `sqlite_fts5` shows the time on each recalled row (not indexed),
