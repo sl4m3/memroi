@@ -60,7 +60,13 @@ Phase-0 facts frozen here (cognee plan gates G0-G6, 2026-12-11):
   registered yet. There is no global proxy-quiet condition (retry2
   defect 2) and no canary search. A re-sync flush is issued only
   when the receipt is missing (no improve run / terminal error /
-  absent status) with no live writers, at most once per signature.
+  absent status) with no live writers, at most once per signature —
+  except a transient sync-hook failure (``hook_failed`` / drain
+  error diag under server saturation, tools1 I1-P2): while the
+  receipt is still missing it repeats with backoff (at most once
+  per ``_HOOK_FAILED_RESYNC_BACKOFF_S``) until the barrier budget
+  is exhausted; a successful sync (``sync_reason == ""``) is never
+  retried.
 - Accounting settles telescopically exactly like the hindsight arm:
   one run-wide baseline seeded from the server's pre-preflight
   ``proxy_baseline0``, advanced under the run lock at each settle,
@@ -157,13 +163,23 @@ COGNEE_RENDER_DEVIATION = (
     "waiting between spawns (Stop spawned after the round's "
     "PostToolUse spawns, no harness gluing); plugin recall trim "
     "stays at product defaults (passage 2000 chars / context "
-    "12000 chars / top_k 5), no harness env overrides; the stage "
+    "12000 chars / top_k 5), no harness env overrides; fork recall "
+    "retries the lookup hook up to 2 times with 5s/15s backoff only "
+    "when the lookup diag reports recall_error / "
+    "context_lookup_exception (transient server saturation, tools1 "
+    "R2-P1) — a legitimate empty recall (no error diag) is not "
+    "retried; the stage "
     "barrier waits for this "
     "dataset's improve receipt (pipeline-runs operation succeeded "
     "after the sync submit) + dataset status COMPLETED stable for "
     "settle_s + health + no live writers of this family (no global "
     "proxy-quiet condition, no canary search; a re-sync flush only "
-    "when the receipt is missing, never while processing); "
+    "when the receipt is missing, never while processing; a "
+    "transient sync failure — hook_failed, a drain_error diag or "
+    "incomplete_drain — "
+    "repeats the sync with backoff, at most once per 60s, until the "
+    "barrier budget is exhausted instead of the once-per-signature "
+    "flush, while a successful sync is not retried); "
     "extraction runs inside the Cognee server beyond memroi "
     "GenerationGate (counted via the metering proxy gateway route, "
     "BudgetGuard.reserve per capture + record_cost settle; proxy "
@@ -192,6 +208,19 @@ _BARRIER_REAP_SLICE_S = 2.0
 _TERMINAL_RUN_OUTCOMES = frozenset(
     {"succeeded", "errored", "failed", "cancelled", "error"}
 )
+# Transient barrier-sync failures (tools1 I1-P2: the sync hook timed
+# out / drain errored under server saturation while the dataset
+# signature stayed stale-COMPLETED): re-submit the sync with backoff
+# until the barrier budget runs out instead of the once-per-
+# signature flush. A successful sync (reason "") is never retried.
+_HOOK_FAILED_RESYNC_BACKOFF_S = 60.0
+_SYNC_RETRYABLE_REASONS = frozenset({"hook_failed", "drain_error", "incomplete_drain"})
+# Fork-recall lookup retries (tools1 R2-P1: graph-scope read deadline
+# exhausted -> recall_error diag, hit minutes later): retry the
+# lookup hook only on an error diag, never on a legitimate empty
+# recall. Each attempt is its own hook subprocess bounded by
+# limits.hook_timeout_s.
+_RECALL_ERROR_RETRY_BACKOFFS_S = (5.0, 15.0)
 
 _TELESCOPE_SETTLED_KEYS: dict[str, str] = {
     "llm_calls": "cognee_settled_llm_calls",
@@ -2077,6 +2106,9 @@ class CogneeBackend:
             timeout=self.config.limits.hook_timeout_s,
         )
         text = stderr or ""
+        # Consume this sync's diag lines on every outcome so the
+        # drain classification below only sees events from this sync.
+        diag_events = self._new_diag_events(self._seed_home)
         if "wrote=True" in text:
             return True, ""
         reason = ""
@@ -2084,13 +2116,27 @@ class CogneeBackend:
             "busy",
             "unreachable",
             "incomplete_drain",
+            "drain_error",
             "failed",
             "unsupported",
         ):
             if f"reason={token}" in text:
                 reason = token
                 break
-        return False, reason or ("hook_failed" if not ok else "not_written")
+        reason = reason or ("hook_failed" if not ok else "not_written")
+        if reason == "not_written":
+            # The sync hook swallowed the failure (exit 0, no wrote=
+            # line) but its own warmup drain errored under server
+            # saturation (tools1 I1-P2 hook.log: warmup_drain_error /
+            # improve_incomplete_drain): classify it as the retryable
+            # drain failure so the barrier re-submits with backoff
+            # instead of giving up after one flush per signature.
+            if any(
+                event.endswith("drain_error") or event == "improve_incomplete_drain"
+                for event in diag_events
+            ):
+                reason = "drain_error"
+        return False, reason
 
     def _wait_barrier(
         self,
@@ -2112,8 +2158,16 @@ class CogneeBackend:
         receipt is missing (sync wrote=False without an in-flight
         newer run, dataset status absent/terminal-error, or no
         improve run yet) and no writer is live — pending PROCESSING
-        alone never spawns a flush. Detached handles are reaped in
-        slices so a live writer never eats the budget in one wait.
+        alone never spawns a flush. Exception (tools1 I1-P2): a
+        transient sync failure (``hook_failed`` / drain-error diag /
+        ``incomplete_drain``) with the receipt still missing repeats
+        the sync with backoff (at most once per
+        ``_HOOK_FAILED_RESYNC_BACKOFF_S``) until the barrier budget
+        is exhausted, instead of the once-per-signature flush; a
+        successful sync (``sync_reason == ""``) is never retried.
+        The receipt criterion itself is unchanged. Detached handles
+        are reaped in slices so a live writer never eats the budget
+        in one wait.
         """
 
         limits = self.config.limits
@@ -2131,6 +2185,7 @@ class CogneeBackend:
         stable_since = self._clock()
         flushed_signatures: set[Any] = set()
         flush_streak = 0
+        next_retry_sync_at = 0.0
         last_status = ""
         last_receipt = False
         last_live_handles = 0
@@ -2143,6 +2198,8 @@ class CogneeBackend:
                 _wrote, sync_reason = self._sync_now()
                 sync_done = True
                 now = self._clock()
+                if sync_reason in _SYNC_RETRYABLE_REASONS:
+                    next_retry_sync_at = now + float(_HOOK_FAILED_RESYNC_BACKOFF_S)
             status = self._dataset_status()
             runs = self._pipeline_runs()
             improve_rows = self._improve_runs(runs)
@@ -2194,16 +2251,34 @@ class CogneeBackend:
                 flush_streak += 1
             else:
                 flush_streak = 0
-            flush_warranted = flush_candidate and flush_streak >= 2
-            if (
-                flush_warranted
-                and now < deadline
-                and signature not in flushed_signatures
-            ):
-                flushed_signatures.add(signature)
+            # Transient sync failures (hook_failed / drain_error /
+            # incomplete_drain) bypass the once-per-signature guard
+            # but are rate-limited by the backoff schedule until the
+            # barrier budget expires; every other reason keeps the
+            # once-per-signature flush, and a successful sync ("")
+            # is never a flush candidate at all.
+            retryable_sync_failure = bool(
+                sync_done and not receipt_ok and sync_reason in _SYNC_RETRYABLE_REASONS
+            )
+            signature_blocked = (
+                signature in flushed_signatures and not retryable_sync_failure
+            )
+            backoff_blocked = bool(retryable_sync_failure and now < next_retry_sync_at)
+            flush_warranted = bool(
+                flush_candidate
+                and flush_streak >= 2
+                and not signature_blocked
+                and not backoff_blocked
+            )
+            if flush_warranted and now < deadline:
+                if not retryable_sync_failure:
+                    flushed_signatures.add(signature)
                 self._stats.flush_calls += 1
                 _wrote, sync_reason = self._sync_now()
                 flush_streak = 0
+                now = self._clock()
+                if sync_reason in _SYNC_RETRYABLE_REASONS:
+                    next_retry_sync_at = now + float(_HOOK_FAILED_RESYNC_BACKOFF_S)
                 signature = (
                     status,
                     str((receipt_run or {}).get("created_at") or ""),
@@ -2211,7 +2286,6 @@ class CogneeBackend:
                     sync_done,
                     sync_reason,
                 )
-                now = self._clock()
             last_status = status
             last_receipt = receipt_ok
             last_live_handles = live_handles
@@ -2369,32 +2443,49 @@ class CogneeBackend:
             raise MemoryBackendError(
                 f"cognee: fork SessionStart failed for probe {probe_id or fork_session}"
             )
-        result, prompt_ok = self._call_hook_result(
-            "UserPromptSubmitLookup",
-            {
-                "hook_event_name": "UserPromptSubmit",
-                "session_id": fork_session,
-                "turn_id": fork_turn,
-                "prompt": query,
-                "cwd": str(self._cwd),
-                "transcript_path": str(self._transcript_path),
-            },
-            home=self._fork_home,
-            tmp=self._fork_tmp,
-            session_key=fork_session,
-            timeout=self.config.limits.hook_timeout_s,
-        )
-        new_events = self._new_diag_events(self._fork_home)
-        if not prompt_ok:
-            raise MemoryBackendError(
-                f"cognee: fork UserPromptSubmit failed for probe {probe_id or fork_session}"
+        # Transient saturation (tools1 R2-P1: graph-scope read
+        # deadline exhausted -> recall_error diag, a hit minutes
+        # later) retries the lookup hook with backoff; a legitimate
+        # empty recall (hits=0, no error diag) is returned as-is and
+        # never retried. Each attempt is its own hook subprocess
+        # bounded by limits.hook_timeout_s.
+        backoffs = tuple(float(value) for value in _RECALL_ERROR_RETRY_BACKOFFS_S)
+        result: dict[str, Any] = {}
+        lookup_attempts = 0
+        for attempt_index in range(len(backoffs) + 1):
+            lookup_attempts = attempt_index + 1
+            result, prompt_ok = self._call_hook_result(
+                "UserPromptSubmitLookup",
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": fork_session,
+                    "turn_id": fork_turn,
+                    "prompt": query,
+                    "cwd": str(self._cwd),
+                    "transcript_path": str(self._transcript_path),
+                },
+                home=self._fork_home,
+                tmp=self._fork_tmp,
+                session_key=fork_session,
+                timeout=self.config.limits.hook_timeout_s,
             )
-        failed = [e for e in new_events if e.endswith("_failed") or e == "recall_error"]
-        if "recall_error" in new_events or "context_lookup_exception" in new_events:
-            raise MemoryBackendError(
-                f"cognee: fork recall failed for probe {probe_id or fork_session} "
-                f"(diag: {failed})"
-            )
+            new_events = self._new_diag_events(self._fork_home)
+            if not prompt_ok:
+                raise MemoryBackendError(
+                    f"cognee: fork UserPromptSubmit failed for probe {probe_id or fork_session}"
+                )
+            failed = [
+                e for e in new_events if e.endswith("_failed") or e == "recall_error"
+            ]
+            if "recall_error" in new_events or "context_lookup_exception" in new_events:
+                if attempt_index < len(backoffs):
+                    self._sleep(backoffs[attempt_index])
+                    continue
+                raise MemoryBackendError(
+                    f"cognee: fork recall failed for probe {probe_id or fork_session} "
+                    f"(diag: {failed})"
+                )
+            break
         items_all, foreign = _cognee_recall_items(
             _extract_additional_context(result), own_dataset=self.dataset_name
         )
@@ -2419,6 +2510,7 @@ class CogneeBackend:
             "dataset_name": self.dataset_name,
             "foreign_datasets_observed": int(foreign),
             "cognify_mode": self.config.cognify_mode,
+            "recall_lookup_attempts": int(lookup_attempts),
         }
         return MemoryContext(
             text=packed_text,

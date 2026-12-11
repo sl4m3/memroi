@@ -262,6 +262,7 @@ class FakeHookRunner:
         self.envs: list[dict] = []
         self.handles: list[_FakeHandle] = []
         self.calls: list[dict] = []
+        self._fork_recall_seen: dict[str, int] = {}
 
     # state helpers ---------------------------------------------------------
 
@@ -327,6 +328,32 @@ class FakeHookRunner:
         mode = env.get("FAKE_COGNEE_SYNC_MODE") or "ok"
         sync_no = ds["syncs"]
         self.log.append(("sync", env.get("COGNEE_PLUGIN_DATASET", ""), sync_no))
+        if (
+            mode == "hook_fail_always"
+            or (mode == "hook_fail_twice" and sync_no <= 2)
+            or (mode == "hook_fail_once" and sync_no == 1)
+        ):
+            _save_state(path, state)
+            return False, "__hook_failed__"
+        if mode == "drain_error_twice" and sync_no <= 2:
+            # Sync hook exits 0 with wrote=False and no reason token,
+            # but its warmup drain errored (diag line) — the backend
+            # must classify this as the retryable drain failure.
+            home = Path(env.get("HOME") or ".")
+            log_path = home / ".cognee-plugin" / "codex" / "hook.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "event": "warmup_drain_error",
+                            "detail": {"error": "timed out", "drained": 0},
+                        }
+                    )
+                    + "\n"
+                )
+            _save_state(path, state)
+            return False, ""
         if mode == "fail_always" or (mode == "fail_once" and sync_no == 1):
             _save_state(path, state)
             return False, "failed"
@@ -398,6 +425,11 @@ class FakeHookRunner:
             return 0, "", ""
         if script == "sync-session-to-graph.py":
             wrote, reason = self.apply_sync(env)
+            if reason == "__hook_failed__":
+                # Hook subprocess itself failed (e.g. timeout under
+                # server saturation): the backend sees ok=False and
+                # classifies sync_reason='hook_failed'.
+                return 1, "", "cognee-sync: hook subprocess failed (fake)\n"
             ds_name = env.get("COGNEE_PLUGIN_DATASET", "")
             session_id = session_key
             err = (
@@ -411,7 +443,13 @@ class FakeHookRunner:
             home = Path(env.get("HOME") or ".")
             log_path = home / ".cognee-plugin" / "codex" / "hook.log"
             is_fork = "-fork" in session_key
-            if env.get("FAKE_COGNEE_RECALL_ERROR") and is_fork:
+            if is_fork:
+                seen = self._fork_recall_seen.get(session_key, 0) + 1
+                self._fork_recall_seen[session_key] = seen
+            else:
+                seen = 0
+            error_times = int(env.get("FAKE_COGNEE_RECALL_ERROR_TIMES") or 0)
+            if is_fork and (env.get("FAKE_COGNEE_RECALL_ERROR") or seen <= error_times):
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 with log_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"event": "recall_error"}) + "\n")
@@ -1068,6 +1106,68 @@ def test_flush_not_repeated_for_same_signature(tmp_path, plugin_root, monkeypatc
     assert len(syncs) == 2  # initial submit + exactly one flush
 
 
+def test_barrier_hook_failed_resync_repeats_with_backoff_then_receipt(
+    tmp_path, plugin_root, monkeypatch
+):
+    """(a) tools1 I1-P2: hook_failed sync is retried past the old
+    once-per-signature guard, spaced by the backoff, until a sync
+    lands and its improve receipt arrives."""
+    monkeypatch.setenv("FAKE_COGNEE_SYNC_MODE", "hook_fail_twice")
+    backoff_s = 0.2
+    monkeypatch.setattr(cb, "_HOOK_FAILED_RESYNC_BACKOFF_S", backoff_s)
+    runner = FakeHookRunner()
+    backend, _server, _state = make_backend(tmp_path, plugin_root, runner=runner)
+    sync_times: list[float] = []
+    orig_sync_now = backend._sync_now
+
+    def timed_sync_now():
+        sync_times.append(time.monotonic())
+        return orig_sync_now()
+
+    backend._sync_now = timed_sync_now  # type: ignore[method-assign]
+    stats = backend.ingest_rounds(_segments(("q1", "a1")))
+    assert stats["captures"] == 1
+    assert stats["dataset_completed_last"] is True
+    assert stats["flush_calls"] == 2
+    syncs = [e for e in runner.log if e[0] == "sync"]
+    assert len(syncs) == 3  # initial + 2 backoff retries (3rd lands)
+    assert len(sync_times) == 3
+    for earlier, later in zip(sync_times, sync_times[1:]):
+        assert later - earlier >= backoff_s - 0.03
+
+
+def test_barrier_drain_error_diag_resync_repeats_then_receipt(
+    tmp_path, plugin_root, monkeypatch
+):
+    """(a, diag variant) a sync that only reports warmup_drain_error
+    in hook.log (no reason token) is classified drain_error and
+    repeated with backoff instead of once-per-signature."""
+    monkeypatch.setenv("FAKE_COGNEE_SYNC_MODE", "drain_error_twice")
+    monkeypatch.setattr(cb, "_HOOK_FAILED_RESYNC_BACKOFF_S", 0.1)
+    runner = FakeHookRunner()
+    backend, _server, _state = make_backend(tmp_path, plugin_root, runner=runner)
+    stats = backend.ingest_rounds(_segments(("q1", "a1")))
+    assert stats["captures"] == 1
+    assert stats["dataset_completed_last"] is True
+    assert stats["flush_calls"] == 2
+    syncs = [e for e in runner.log if e[0] == "sync"]
+    assert len(syncs) == 3
+
+
+def test_barrier_successful_sync_never_retried(tmp_path, plugin_root, monkeypatch):
+    """(b) sync_reason='' (sync wrote) is not retried while its
+    improve is still in flight — exactly one submit, zero flushes."""
+    monkeypatch.setenv("FAKE_COGNEE_SLOW_RECEIPT", "0.25")
+    monkeypatch.setattr(cb, "_HOOK_FAILED_RESYNC_BACKOFF_S", 0.05)
+    runner = FakeHookRunner()
+    backend, _server, _state = make_backend(tmp_path, plugin_root, runner=runner)
+    stats = backend.ingest_rounds(_segments(("q1", "a1")))
+    assert stats["captures"] == 1
+    assert stats["flush_calls"] == 0
+    syncs = [e for e in runner.log if e[0] == "sync"]
+    assert len(syncs) == 1
+
+
 def test_transient_absent_status_does_not_flush(tmp_path, plugin_root, monkeypatch):
     """Measured live race: first status poll after submit reads absent.
 
@@ -1299,21 +1399,62 @@ def test_recall_fork_never_stops_and_never_mutates(tmp_path, plugin_root):
     assert scripts == ["session-start.py", "session-context-lookup.py"]
 
 
+def _fork_lookup_calls(runner: FakeHookRunner) -> list[dict]:
+    return [
+        call
+        for call in runner.calls
+        if call["script"] == "session-context-lookup.py"
+        and "-fork" in str(call["session_key"])
+    ]
+
+
 def test_recall_fork_error_surfaces(tmp_path, plugin_root, monkeypatch):
     monkeypatch.setenv("FAKE_COGNEE_RECALL_ERROR", "1")
-    backend, _server, _state = make_backend(tmp_path, plugin_root)
+    monkeypatch.setattr(cb, "_RECALL_ERROR_RETRY_BACKOFFS_S", (0.0, 0.0))
+    runner = FakeHookRunner()
+    backend, _server, _state = make_backend(tmp_path, plugin_root, runner=runner)
     backend.ingest_rounds(_segments(("q1", "a1")))
     with pytest.raises(MemoryBackendError, match="fork recall failed"):
         backend.recall("probe query", probe_id="E2-P1")
+    # Initial lookup + 2 retries, then the loud failure surfaces.
+    assert len(_fork_lookup_calls(runner)) == 3
+
+
+def test_recall_error_retried_then_hits_on_second_attempt(
+    tmp_path, plugin_root, monkeypatch
+):
+    """(c) tools1 R2-P1: a transient recall_error diag retries the
+    lookup with backoff and delivers context on the next attempt."""
+    monkeypatch.setenv("FAKE_COGNEE_RECALL_ERROR_TIMES", "1")
+    monkeypatch.setattr(cb, "_RECALL_ERROR_RETRY_BACKOFFS_S", (0.01, 0.02))
+    runner = FakeHookRunner()
+    backend, _server, _state = make_backend(tmp_path, plugin_root, runner=runner)
+    backend.ingest_rounds(_segments(("q1", "a1")))
+    sleeps: list[float] = []
+    backend._sleep = sleeps.append  # type: ignore[method-assign]
+    memory = backend.recall("probe query", probe_id="E2-P1")
+    assert memory.chunks == ["FACT-ONE alpha detail", "FACT-TWO beta detail"]
+    assert memory.diagnostics["recall_lookup_attempts"] == 2
+    assert len(_fork_lookup_calls(runner)) == 2
+    assert sleeps == [0.01]
 
 
 def test_recall_empty_context_is_empty_memory(tmp_path, plugin_root, monkeypatch):
+    """(г) legitimate empty recall (no error diag) is returned
+    as-is with exactly one lookup — never retried."""
     monkeypatch.setenv("FAKE_COGNEE_FORK_CTX", "")
-    backend, _server, _state = make_backend(tmp_path, plugin_root)
+    monkeypatch.setattr(cb, "_RECALL_ERROR_RETRY_BACKOFFS_S", (0.01, 0.02))
+    runner = FakeHookRunner()
+    backend, _server, _state = make_backend(tmp_path, plugin_root, runner=runner)
+    sleeps: list[float] = []
+    backend._sleep = sleeps.append  # type: ignore[method-assign]
     memory = backend.recall("probe query", probe_id="E2-P1")
     assert memory.text == ""
     assert memory.item_count == 0
     assert memory.omitted_count == 0
+    assert memory.diagnostics["recall_lookup_attempts"] == 1
+    assert len(_fork_lookup_calls(runner)) == 1
+    assert sleeps == []
 
 
 def test_stats_delta_converges(tmp_path, plugin_root):
