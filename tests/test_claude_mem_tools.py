@@ -397,6 +397,17 @@ def test_chroma_lag_follows_the_products_watermarks(tmp_path) -> None:
     assert backend._chroma_lag() == 11
 
 
+def test_chroma_lag_is_busy_when_a_table_kind_is_unreadable(tmp_path) -> None:
+    backend, _ = _backend(tmp_path)
+    # A valid SQLite file with none of the expected tables: every
+    # per-kind query errors. Fail closed (busy), never drained.
+    backend.data_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(backend.data_dir / "claude-mem.db")
+    conn.close()
+    assert backend._chroma_lag() == 1
+    assert backend._idle_now() is False
+
+
 def test_barrier_waits_for_chroma_to_index_every_row(tmp_path) -> None:
     worker = FakeWorker(None)
     backend, _ = _backend(tmp_path, worker=worker)

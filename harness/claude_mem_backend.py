@@ -1090,6 +1090,9 @@ class _Stats:
     mcp_tool_errors: int = 0
     mcp_tool_limit_hits: int = 0
     chroma_waits: int = 0
+    discarded_observer_inputs: int = 0
+    expired_observer_inputs: int = 0
+    abandoned_stall_sessions: int = 0
     cap_exceeded: bool = False
     error: str | None = None
 
@@ -1118,7 +1121,23 @@ _ADDITIVE = (
     "mcp_tool_errors",
     "mcp_tool_limit_hits",
     "chroma_waits",
+    "discarded_observer_inputs",
+    "expired_observer_inputs",
+    "abandoned_stall_sessions",
 )
+
+# Cumulative worker counters on /api/processing-status (claude-mem
+# 17.3.5 DataRoutes); growth during a stage is silent partial loss.
+_LOSS_COUNTERS = (
+    "discardedObserverInputs",
+    "expiredObserverInputs",
+    "abandonedStallSessions",
+)
+_LOSS_STAT_FIELDS = {
+    "discardedObserverInputs": "discarded_observer_inputs",
+    "expiredObserverInputs": "expired_observer_inputs",
+    "abandonedStallSessions": "abandoned_stall_sessions",
+}
 
 
 def session_id_for(run_token: str, scenario_id: str, suffix: str) -> str:
@@ -1681,7 +1700,9 @@ class ClaudeMemBackend:
                 try:
                     projects = [r[0] for r in conn.execute(projects_sql).fetchall()]
                 except sqlite3.Error:
-                    continue
+                    # Fail closed: an unreadable kind is busy, never
+                    # silently drained (the lag would be undercounted).
+                    return 1
                 for project in projects:
                     marks = state.get(project)
                     marks = marks if isinstance(marks, Mapping) else {}
@@ -1707,7 +1728,27 @@ class ClaudeMemBackend:
         finally:
             conn.close()
 
-    def _wait_barrier(self) -> None:
+    def _loss_snapshot(self) -> dict[str, int] | None:
+        """Cumulative loss counters from /api/processing-status, if readable."""
+
+        try:
+            status = self._status_fetcher(
+                f"{self.base_url}/api/processing-status",
+                timeout=self.config.status_timeout_s,
+            )
+        except Exception:
+            return None
+        if not isinstance(status, Mapping):
+            return None
+        counters: dict[str, int] = {}
+        for key in _LOSS_COUNTERS:
+            try:
+                counters[key] = int(status.get(key) or 0)
+            except (TypeError, ValueError):
+                counters[key] = 0
+        return counters
+
+    def _wait_barrier(self, loss_before: Mapping[str, int] | None = None) -> None:
         cfg = self.config
         started = self._clock()
         deadline = started + cfg.barrier_timeout_s
@@ -1725,6 +1766,29 @@ class ClaudeMemBackend:
                     f"{cfg.barrier_timeout_s}s (stage barrier)"
                 )
             self._sleep(cfg.poll_interval_s)
+        if loss_before is not None:
+            loss_after = self._loss_snapshot()
+            if loss_after is not None:
+                grown = {
+                    key: loss_after[key] - int(loss_before.get(key) or 0)
+                    for key in _LOSS_COUNTERS
+                    if loss_after[key] > int(loss_before.get(key) or 0)
+                }
+                with self._lock:
+                    for key, delta in grown.items():
+                        field = _LOSS_STAT_FIELDS[key]
+                        setattr(
+                            self._stats, field, int(getattr(self._stats, field)) + delta
+                        )
+                if grown:
+                    detail = ", ".join(
+                        f"{key} +{delta}" for key, delta in sorted(grown.items())
+                    )
+                    raise self._error(
+                        f"claude_mem: observer inputs lost during the stage "
+                        f"for {self.scenario_id} ({detail}); a partially "
+                        f"lost stage is not drained"
+                    )
         waited = self._clock() - started
         counts = self._db_counts()
         with self._lock:
@@ -1741,6 +1805,7 @@ class ClaudeMemBackend:
 
         self.prepare()
         before = self._meter_snapshot()
+        loss_before = self._loss_snapshot()
         fired = 0
         try:
             self._reserve_stage()
@@ -1782,7 +1847,7 @@ class ClaudeMemBackend:
                         elif item.event == "Stop":
                             s.stops += 1
             if fired:
-                self._wait_barrier()
+                self._wait_barrier(loss_before)
         except MemoryBackendError as exc:
             self._settle(before)
             with self._lock:

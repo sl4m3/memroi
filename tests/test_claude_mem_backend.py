@@ -751,6 +751,58 @@ def test_barrier_timeout_is_memory_backend_error(tmp_path) -> None:
         backend.ingest_rounds([_round("r1")])
 
 
+class _LossWorker(FakeWorker):
+    """Processing-status whose loss counters are scripted per call."""
+
+    def __init__(self, meter, scripted):  # noqa: ANN001
+        super().__init__(meter)
+        self.scripted = list(scripted)
+        self.polls = 0
+
+    def status(self, url: str, *, timeout: float) -> dict[str, Any]:
+        if url.endswith("/api/processing-status"):
+            index = min(self.polls, len(self.scripted) - 1)
+            self.polls += 1
+            payload = {
+                "isProcessing": False,
+                "queueDepth": 0,
+                "parkedSessions": 0,
+                "discardedObserverInputs": 0,
+                "expiredObserverInputs": 0,
+                "abandonedStallSessions": 0,
+            }
+            payload.update(self.scripted[index])
+            return payload
+        return super().status(url, timeout=timeout)
+
+
+def test_barrier_fails_when_observer_inputs_are_discarded(tmp_path) -> None:
+    meter = FakeMeter()
+    worker = _LossWorker(meter, [{}, {"discardedObserverInputs": 2}])
+    backend, _ = _backend(tmp_path, worker=worker, meter=meter)
+    with pytest.raises(MemoryBackendError, match="discardedObserverInputs \\+2"):
+        backend.ingest_rounds([_round("r1")])
+    assert backend.stats()["discarded_observer_inputs"] == 2
+
+
+def test_barrier_fails_when_stall_sessions_are_abandoned(tmp_path) -> None:
+    meter = FakeMeter()
+    worker = _LossWorker(meter, [{}, {"abandonedStallSessions": 1}])
+    backend, _ = _backend(tmp_path, worker=worker, meter=meter)
+    with pytest.raises(MemoryBackendError, match="abandonedStallSessions \\+1"):
+        backend.ingest_rounds([_round("r1")])
+
+
+def test_barrier_accepts_unchanged_loss_counters(tmp_path) -> None:
+    meter = FakeMeter()
+    worker = _LossWorker(meter, [{"expiredObserverInputs": 3}])
+    backend, _ = _backend(tmp_path, worker=worker, meter=meter)
+    backend.ingest_rounds([_round("r1")])
+    stats = backend.stats()
+    assert stats["discarded_observer_inputs"] == 0
+    assert stats["expired_observer_inputs"] == 0
+
+
 def test_family_and_run_event_caps(tmp_path) -> None:
     backend, _ = _backend(
         tmp_path / "a", resolved=_resolved(max_hook_events_per_family=3)

@@ -7243,6 +7243,11 @@ def _aggregate_claude_mem_stats(
         "mcp_max_calls_per_probe": resolved.mcp_max_calls_per_probe,
         "chroma_enabled": resolved.chroma_enabled,
         "chroma_waits": total("chroma_waits"),
+        # Worker-side observer loss during the stages (growth is a
+        # stage failure at the barrier; recorded here when zero).
+        "discarded_observer_inputs": total("discarded_observer_inputs"),
+        "expired_observer_inputs": total("expired_observer_inputs"),
+        "abandoned_stall_sessions": total("abandoned_stall_sessions"),
         "metering_complete": all(
             bool(row.get("metering_complete")) for row in arm_memory_stats
         ),
