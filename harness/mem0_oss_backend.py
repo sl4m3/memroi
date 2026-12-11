@@ -95,7 +95,8 @@ MEM0_RENDER_DEVIATION = (
 )
 
 # ---------------------------------------------------------------------------
-# mem0 Codex plugin profile (upstream main integrations/codex-plugin,
+# mem0 Codex plugin profile (upstream integrations/codex-plugin, plugin
+# version 0.3.3, mem0 commit 50d6f4435b39a94fcc410fc25b45e237849d3bc5,
 # core/memory_core.py + core/hook_runner.py, read 2026-12-11). Copied
 # verbatim so the arm extracts and recalls the way the plugin's authors
 # designed it. Only what mem0 OSS can express is used; see
@@ -142,6 +143,15 @@ MEM0_PLUGIN_MAX_CONTEXT_CHARS = 4000
 MEM0_PLUGIN_CONTEXT_HEADING = (
     "Mem0 found these relevant memories from earlier work in this repository:"
 )
+# Source pin of the profile above (the plugin has no release tags; its
+# .codex-plugin/plugin.json version at this commit is 0.3.3).
+MEM0_PLUGIN_VERSION = "0.3.3"
+MEM0_PLUGIN_COMMIT = "50d6f4435b39a94fcc410fc25b45e237849d3bc5"
+# first_prompt_memory_output: no search for a prompt shorter than
+# MEM0_CODE_MIN_QUERY_CHARS (default 20) after strip(); the query is
+# bounded(prompt, 6000) (cut with a "...[truncated N chars]" note).
+MEM0_PLUGIN_MIN_QUERY_CHARS = 20
+MEM0_PLUGIN_MAX_QUERY_CHARS = 6000
 MEM0_PLUGIN_PROFILE_DEVIATION = (
     "codex_plugin profile on mem0 OSS: the plugin talks to the hosted Mem0 "
     "Platform; mem0 OSS 2.2.1 has no custom_categories (the plugin's five "
@@ -150,7 +160,9 @@ MEM0_PLUGIN_PROFILE_DEVIATION = (
     "and no latest_only search filter. Checkpoint cadence, the "
     "estimated 24000-token add budget (harness heuristic token "
     "estimate, evidence included), top_k=5 without rerank and the "
-    "4000-char context format follow the plugin. Evidence is built "
+    "4000-char context format follow the plugin, as do its first-prompt "
+    "guards (no search below 20 query chars, query bounded to 6000 chars); "
+    "source pinned to plugin 0.3.3 at mem0 commit 50d6f44. Evidence is built "
     "per checkpoint block (the plugin's flush packet), not per "
     "harness segment: the 20-path cap, the 8000-char evidence cap and "
     "the failed-command condition are block-level, and a single "
@@ -2482,6 +2494,18 @@ class Mem0OssBackend:
         self.prepare()
         cfg = self.config
         scope = self._scope()
+        if cfg.plugin_profile == "codex_plugin":
+            # hook_runner.first_prompt_memory_output: a short prompt gets
+            # no search; a long one is bounded before the search.
+            query = query.strip()
+            if len(query) < MEM0_PLUGIN_MIN_QUERY_CHARS:
+                return self._plugin_context([])
+            if len(query) > MEM0_PLUGIN_MAX_QUERY_CHARS:
+                cut = len(query) - MEM0_PLUGIN_MAX_QUERY_CHARS
+                query = (
+                    query[:MEM0_PLUGIN_MAX_QUERY_CHARS]
+                    + f"\n...[truncated {cut} chars]"
+                )
         attempts = 0
         while True:
             started = time.perf_counter()

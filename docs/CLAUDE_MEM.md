@@ -3,8 +3,9 @@
 [claude-mem](https://github.com/thedotmack/claude-mem) (npm `claude-mem`,
 Apache-2.0) is a persistent-memory plugin for coding agents with official
 Codex CLI support. memroi runs it the way it runs under Codex: through the
-hooks it registers with Codex, its own local worker, its own MCP search
-tools for the agent and its local Chroma vector search. Nothing here uses a
+hooks it registers with Codex, its own local worker and its local Chroma
+vector search. memroi measures active memory only, so the agent gets no
+MCP tools (as for every arm). Nothing here uses a
 cloud service; at run time the only network egress is the memroi metering
 route to the run's model endpoint (plus the one-time Chroma download below).
 
@@ -17,11 +18,11 @@ route to the run's model endpoint (plus the one-time Chroma download below).
   (`<dir>/claude-mem-17.3.5.tgz` next to `package/`; see Setup) — a
   present-but-wrong tarball stops the run before any worker starts.
   When the tarball is absent (only the unpacked tree was kept) the
-  pin is recorded in the manifest only, and the four plugin-file pins
+  pin is recorded in the manifest only, and the three plugin-file pins
   below are the enforced integrity check.
 - sha256 of every plugin file the adapter runs, checked at prepare:
   `scripts/worker-service.cjs`, `scripts/bun-runner.js`,
-  `scripts/mcp-server.cjs`, `hooks/codex-hooks.json`
+  `hooks/codex-hooks.json`
   (`configs/claude_mem.json`). A different build
   stops the run before any spend. The worker's `/api/health` version must
   also be 17.3.5.
@@ -96,30 +97,6 @@ shipped context settings) is the memory the agent sees, packed whole line by
 line into the shared 4096-token budget. This hook only reads (row counts are
 recorded before and after each probe).
 
-**Search tools.** The probe agent also gets claude-mem's own MCP search
-tools, served by the plugin's `scripts/mcp-server.cjs` (started the way the
-plugin's `.mcp.json` starts it, one per family, talking to that family's
-worker). The agent sees them next to the task's tools, with the server's own
-names, descriptions and input schemas:
-
-| Tool | What it does (server's description, short) |
-|---|---|
-| `search` | Smart search, step 1: an index of matching observations, sessions and prompts (SQLite full text plus Chroma) |
-| `timeline` | Step 2: context around a result |
-| `get_observations` | Step 3: full observations for chosen ids |
-| `dumb_search` | One-call lookup, fast but shallow |
-| `get_tool_uses` | Raw recorded tool input and output for chosen ids |
-| `important_workflow` | The three-step workflow, as text |
-
-Only tools the server marks `readOnlyHint: true` can be listed in
-`mcp.tools`; memroi checks this against the live server. Searches run
-locally (SQLite and Chroma with local embeddings) and make no memory-LLM
-calls. Each search is one more agent turn: its tokens and cost are counted
-with the rest of the agent's calls. Searches do not use the task's action
-budget (12 actions); a probe may make up to 8 (`mcp.max_calls_per_probe`),
-and a search past that counts as an invalid task action. The 4096-token
-budget still applies to the context injected at the start.
-
 **Memory LLM.** `CLAUDE_MEM_PROVIDER=openai-compatible`, pointed at the
 family's metering route (`claude-mem-<scenario>`), with the run's model and
 endpoint. The route sets the run's `memory_reasoning_effort` on every call,
@@ -132,18 +109,12 @@ without it (one refused call per worker, counted as `rejected_stream_calls`).
 
 ## Deviations (also in the manifest)
 
-- The agent gets only the read-only search tools above. Not offered:
-  write tools (`save_memory`, `work_state_write`, `import_review_cards`,
-  the corpus tools), because one probe must not change the next probe's
-  memory; the code-outline tools (`smart_search`, `smart_unfold`,
-  `smart_outline`), which read source files, not memory; Review Stack and
-  `session_start_context` (the injected context already covers it).
-- The MCP server's instructions and the plugin's skills (`mem-search` and
-  others) are not added to the agent prompt. The instructions are mostly
-  about the work-state write tools; the search workflow is in the tools'
-  own descriptions.
-- Tool arguments reach memroi as strings (the probe protocol) and are
-  converted to the type each tool's own schema declares.
+- Active memory only: the plugin's MCP server (`.mcp.json`,
+  `scripts/mcp-server.cjs`) and its skills are not offered to the agent.
+  Like every other arm, the agent sees only what claude-mem injects on its
+  own. The injected context does not read Chroma: claude-mem's semantic
+  injection is off by default (`CLAUDE_MEM_SEMANTIC_INJECT=false`), so
+  Chroma stays on as shipped but does not change what the agent sees.
 - Hooks take no timestamps: claude-mem stamps events with its own clock, so
   the dates in its index are run dates, not the corpus' dates.
 - `PreToolUse` (`file-context`) is not fired during replay: it only injects

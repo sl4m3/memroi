@@ -66,8 +66,9 @@ LEDGERMIND_RENDER_DEVIATION = (
     "(intermediate assistant texts preserved as non-final message events, "
     "exactly one final assistant); tool calls/results restored from source "
     "messages; rounds without any assistant text get a bridge-synthesized "
-    "final close; live phase: one UserPromptSubmit (recall) + Pre/PostToolUse "
-    "per executed step + Stop; extraction runs inside LedgerMind Core beyond "
+    "final close; probe: SessionStart(clear) + one UserPromptSubmit (recall) "
+    "in a discarded fork session, no Pre/PostToolUse capture of the probe's "
+    "steps and no Stop; extraction runs inside LedgerMind Core beyond "
     "memroi GenerationGate (rounds counted via BudgetGuard reserve; muse "
     "generation money settled telescopically from the shared "
     "ledgermind-core gateway route ledger — snapshot deltas booked under "
@@ -81,7 +82,8 @@ LEDGERMIND_RENDER_DEVIATION = (
 
 LEDGERMIND_INGEST_FORMAT = (
     "codex-hook: UserPromptSubmit+Stop(transcript_path) seeding; "
-    "live UserPromptSubmit recall; Pre/PostToolUse live capture"
+    "probe recall = SessionStart(clear)+UserPromptSubmit in a discarded "
+    "fork session (no live capture)"
 )
 
 # Money-source disjointness: the ONLY telemetry transport whose reported

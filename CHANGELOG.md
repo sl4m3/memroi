@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Memory-arm audit fixes (active memory only):** no arm offers the probe
+  agent memory tools any more; the generic `memory_tools` seam in the probe
+  loop and claude-mem's MCP search tools are removed (memroi measures only
+  what a memory injects on its own). ReMe runs Auto Dream once per
+  transcript day a stage spans, in day order, as ReMe's own LongMemEval
+  runner does. The mem0 `codex_plugin` profile follows the plugin's own
+  query guards (skip under 20 characters, cut at 6000). Stale deviation
+  texts for LedgerMind and Memobase corrected; Hindsight's reranker
+  endpoint takes `MEMROI_RERANKER_URL` like LedgerMind's; a race in the
+  claude-mem stray-reaper test is fixed.
+
 - **New arm `claude_mem`:** claude-mem 17.3.5 (thedotmack/claude-mem,
   npm `claude-mem`, Apache-2.0) run the way it runs under Codex: the
   recorded sessions are replayed through its own Codex hooks
@@ -10,12 +21,9 @@
   summaries; a probe reads the SessionStart context of a fresh session,
   packed into the shared 4096-token budget. Observer calls go through a
   per-family metering route with the run's `memory_reasoning_effort`.
-  The probe agent also gets claude-mem's own read-only MCP search tools
-  (`search`, `timeline`, `get_observations`, `dumb_search`,
-  `get_tool_uses`, `important_workflow`; up to 8 calls per probe, counted
-  as agent calls), and Chroma vector search is on as shipped (local
-  chroma-mcp via uvx, downloaded once into a shared cache). A generic
-  per-arm tools seam in the probe loop is off for every other arm.
+  Chroma vector search is on as shipped (local chroma-mcp via uvx,
+  downloaded once into a shared cache). Like every arm, the probe agent
+  gets no MCP tools: memroi measures active memory only.
   Package and plugin files are pinned by sha256. Deviations are listed in
   the manifest and in `docs/CLAUDE_MEM.md`.
 - **New arm `memobase` (self-hosted Memobase):** runs the developer's own

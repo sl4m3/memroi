@@ -805,13 +805,16 @@ REME_PLUGIN_AUTO_MEMORY_INTERVAL = 5
 # every day change and once more before the questions. A benchmark run
 # never reaches the wall-clock 23:00 of the history's day, so the arm runs
 # the plugin's own ``execute_dream`` (scheduled origin) at each probe
-# barrier, for the day of the history written so far: the nightly
+# barrier, once for every transcript day the stage wrote, in day order
+# (as the LongMemEval runner dreams at every day change): the nightly
 # consolidation has happened before the user comes back with a question.
 # The service's own ``dream_cron`` is switched off so no wall-clock run
 # can fire in the middle of a run.
 REME_DREAM_DEVIATION = (
     "auto_dream: the plugin's execute_dream (origin=scheduled) runs at each "
-    "probe barrier for the transcript day instead of at 23:00 wall clock; "
+    "probe barrier once per transcript day the stage wrote, in day order "
+    "(ReMe's LongMemEval runner dreams at every day change), instead of at "
+    "23:00 wall clock; "
     "service jobs.dream_cron is disabled so the schedule is deterministic"
 )
 _DREAM_SNIPPET = (
@@ -1498,6 +1501,11 @@ class RemeBackend:
         seed_session = self._seed_session_id()
         attempted_complete = 0
         stage_turn_ids: list[str] = []
+        # Transcript days this stage wrote, in order: Auto Dream runs once
+        # per day, as ReMe's own LongMemEval runner dreams at every day
+        # change (a stage can span more days than the service's scan_days
+        # window, so one dream for the last day would miss earlier days).
+        stage_days: list[str] = []
         for record in records:
             turn_id = str(record["round_id"])
             built, user_text, final_text, complete, dropped = build_codex_transcript(
@@ -1534,6 +1542,9 @@ class RemeBackend:
             if not user_text:
                 self._stats.segments_incomplete += 1
                 continue
+            day = self._transcript_day()
+            if not stage_days or stage_days[-1] != day:
+                stage_days.append(day)
             self._claim_round_slot()
             # Native host order (analysis §3.1): UserPromptSubmit fires
             # for every seeded prompt; its additionalContext is
@@ -1614,12 +1625,16 @@ class RemeBackend:
                 stage_captures=stage_captures,
                 stage_turn_ids=stage_turn_ids,
             )
-            dream_before = self._proxy_snapshot()
-            self._run_auto_dream()
-            # Digest nodes written by the dream are indexed asynchronously:
-            # wait until the store is stable again and meter the dream's
-            # LLM/embedding calls like any other memory work.
-            self._wait_barrier(dream_before, stage_captures=0, stage_turn_ids=())
+            for day in stage_days or [self._transcript_day()]:
+                dream_before = self._proxy_snapshot()
+                self._run_auto_dream(day)
+                # Digest nodes written by the dream are indexed
+                # asynchronously: wait until the store is stable again
+                # and meter the dream's LLM/embedding calls like any
+                # other memory work.
+                self._wait_barrier(
+                    dream_before, stage_captures=0, stage_turn_ids=()
+                )
         return self.stats()
 
     def _transcript_day(self) -> str:
@@ -1637,10 +1652,10 @@ class RemeBackend:
             last = base + max(0.0, self._ts_tick - 1.0)
         return datetime.fromtimestamp(last, tz=timezone.utc).date().isoformat()
 
-    def _run_auto_dream(self) -> None:
+    def _run_auto_dream(self, day: str | None = None) -> None:
         """Run the plugin's own scheduled consolidation (see REME_DREAM_DEVIATION)."""
 
-        day = self._transcript_day()
+        day = day or self._transcript_day()
         plugin_dir = self.config.resolved_hook_script_path().parent.parent
         self._dream_seq += 1
         argv = [

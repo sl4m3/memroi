@@ -35,7 +35,12 @@ Run order per scenario family (one Memobase user per family):
    remaining buffer -- the product's explicit "process now" call;
 3. the probe: ``user.context(max_token_size=<shared budget>,
    chats=[{"role": "user", "content": <probe goal>}])`` with every
-   other parameter at the server default.
+   other parameter at the server default. ``chats`` is the docs'
+   context-aware retrieval (docs ``features/context``: "provide recent
+   chat messages" to make the context relevant to the conversation).
+   The developer's OpenAI patch calls ``context`` without ``chats`` and
+   with ``max_context_size=1000``; the arm uses the documented
+   ``chats`` feature and the shared 4096-token budget instead.
 
 Server configuration is the shipped default (the upstream
 ``config.yaml.example`` sets nothing but the LLM key): the default
@@ -100,7 +105,8 @@ MEMOBASE_RENDER_DEVIATION = (
     "stage the remaining buffer is processed with flush(sync=True). The "
     "probe injects user.context(max_token_size=<shared budget>, "
     "chats=[probe goal]) with every other context parameter at the server "
-    "default. Server config is the shipped default except the LLM and "
+    "default (chats = the docs' context-aware retrieval; the OpenAI patch "
+    "itself passes no chats and max_context_size=1000). Server config is the shipped default except the LLM and "
     "embedding endpoints, model names and embedding size. Inserts are "
     "retried on transient failures and are not idempotent: a blob the "
     "server committed before the reply was lost can be stored twice "

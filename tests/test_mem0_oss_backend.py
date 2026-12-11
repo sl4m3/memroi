@@ -1502,7 +1502,7 @@ def test_plugin_profile_planner_segments_submitted_counts_block_records(
 def test_plugin_profile_recall_matches_plugin_format(tmp_path, llm_key):
     script = {"search_results": [{"memory": "alpha  fact"}, {"memory": "beta fact"}]}
     backend, fake, _ = make_backend(tmp_path, raw=plugin_raw(), script=script)
-    context = backend.recall("what is current")
+    context = backend.recall("what is the current deployment window")
     call = fake.search_calls[0]
     assert call["kwargs"]["top_k"] == mob.MEM0_PLUGIN_RECALL_TOP_K == 5
     assert call["kwargs"]["rerank"] is False
@@ -1518,7 +1518,7 @@ def test_plugin_profile_recall_caps_at_4000_chars(tmp_path, llm_key):
     backend, _fake, _ = make_backend(
         tmp_path, raw=plugin_raw(), script={"search_results": rows}
     )
-    context = backend.recall("q")
+    context = backend.recall("which deployment window was agreed")
     assert len(context.text) <= mob.MEM0_PLUGIN_MAX_CONTEXT_CHARS
     assert context.item_count == 2
     assert context.omitted_count == 3
@@ -1529,10 +1529,36 @@ def test_plugin_profile_cuts_single_oversized_memory(tmp_path, llm_key):
     backend, _fake, _ = make_backend(
         tmp_path, raw=plugin_raw(), script={"search_results": rows}
     )
-    context = backend.recall("q")
+    context = backend.recall("which deployment window was agreed")
     assert len(context.text) <= mob.MEM0_PLUGIN_MAX_CONTEXT_CHARS
     assert context.text.endswith("\u2026")
     assert context.item_count == 1
+
+
+def test_plugin_profile_skips_search_for_a_short_prompt(tmp_path, llm_key):
+    # hook_runner.first_prompt_memory_output: MEM0_CODE_MIN_QUERY_CHARS=20.
+    script = {"search_results": [{"memory": "alpha fact"}]}
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw(), script=script)
+    context = backend.recall("  " + "x" * 19 + "  ")
+    assert fake.search_calls == []
+    assert context.text == ""
+    assert context.item_count == 0
+    backend.recall("x" * 20)
+    assert len(fake.search_calls) == 1
+
+
+def test_plugin_profile_bounds_the_query_like_the_plugin(tmp_path, llm_key):
+    script = {"search_results": [{"memory": "alpha fact"}]}
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw(), script=script)
+    backend.recall("y" * 6500)
+    assert fake.search_calls[0]["query"] == "y" * 6000 + "\n...[truncated 500 chars]"
+
+
+def test_default_profile_keeps_short_queries(tmp_path, llm_key):
+    script = {"search_results": [{"memory": "alpha fact"}]}
+    backend, fake, _ = make_backend(tmp_path, script=script)
+    backend.recall("q")
+    assert len(fake.search_calls) == 1
 
 
 # ---------------------------------------------------------------------------

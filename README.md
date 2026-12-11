@@ -58,8 +58,10 @@ External memory systems (live only; each has a sidecar template in
 `configs/` with secrets by reference only):
 
 - `mem0_oss` — mem0 OSS in-process (`pip install '.[mem0]'`, pinned
-  `mem0ai==2.2.1`), fed the history in order, 4096-token injection
-  budget (`configs/mem0_oss.json`);
+  `mem0ai==2.2.1`), fed the history in order, recall through the
+  `codex_plugin` profile (mem0 Codex plugin 0.3.3: no search for prompts
+  under 20 characters, query cut at 6000), 4096-token injection budget
+  (`configs/mem0_oss.json`);
 - `ledgermind` — LedgerMind through its own Codex hooks and core binary
   (`configs/ledgermind.json`);
 - `reme` — ReMe through its native Codex hook, pinned container image
@@ -69,7 +71,7 @@ External memory systems (live only; each has a sidecar template in
 - `cognee` — Cognee Codex plugin with PostToolUse feeding and a delayed
   cognify barrier, pinned image (`configs/cognee.json`);
 - `claude_mem` — claude-mem 17.3.5 (npm `claude-mem`) through its own
-  Codex hooks, local worker, read-only MCP search tools and local Chroma,
+  Codex hooks, local worker and local Chroma (no MCP tools for the agent),
   one install per scenario
   (`configs/claude_mem.json`, [docs/CLAUDE_MEM.md](docs/CLAUDE_MEM.md)).
 - `memobase` — Memobase self-hosted (the developer's own docker stack:

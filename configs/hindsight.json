@@ -54,7 +54,7 @@
   },
   "reranker": {
     "provider": "cohere",
-    "endpoint": "http://127.0.0.1:8768/rerank",
+    "endpoint": "${MEMROI_RERANKER_URL:-http://127.0.0.1:8768}/rerank",
     "model": "Qwen/Qwen3-Reranker-0.6B"
   },
   "limits": {

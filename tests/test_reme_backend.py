@@ -1372,6 +1372,29 @@ def test_auto_dream_runs_plugin_execute_dream_at_barrier(tmp_path, monkeypatch):
     assert stats["dream_failures"] == 0
 
 
+def test_auto_dream_runs_once_per_day_a_stage_spans(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    hook = _plugin_layout(tmp_path)
+    dream_log = tmp_path / "dreams.jsonl"
+    monkeypatch.setenv("FAKE_REME_DREAM_LOG", str(dream_log))
+    backend, _server, _rec, _counters = make_backend(tmp_path, monkeypatch, hook)
+    day1 = datetime(2026, 6, 27, 10, 0, tzinfo=timezone.utc).timestamp()
+    day2 = datetime(2026, 7, 4, 10, 0, tzinfo=timezone.utc).timestamp()
+    # One stage covering two days a week apart (wider than the service's
+    # two-day scan window): ReMe's own runner dreams at every day change.
+    backend.ingest_rounds(
+        [
+            _stamped(complete_segment("E2-r1"), day1),
+            _stamped(complete_segment("E2-r2"), day2),
+        ]
+    )
+    runs = [json.loads(line) for line in dream_log.read_text().splitlines()]
+    assert [run["date"] for run in runs] == ["2026-06-27", "2026-07-04"]
+    assert len({run["scheduled_at"] for run in runs}) == 2
+    assert backend.stats()["dream_runs"] == 2
+
+
 def test_auto_dream_failure_is_counted_not_fatal(tmp_path, monkeypatch):
     hook = write_fake_hook(tmp_path)  # no plugin modules next to it
     backend, _server, _rec, _counters = make_backend(tmp_path, monkeypatch, hook)
