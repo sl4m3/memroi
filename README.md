@@ -22,10 +22,15 @@ coding-agent (Codex-style) action loop:
 - memory is injected inside `action_history` immediately after
   `initial_observation` — there are no developer messages, reminder
   tags, or suffixes;
-- the simulator is deterministic; benchmark scoring is done **only**
-  by the semantic judge — literal scoring is never used for benchmark
-  results (see "Live runs" below). Typed assertion rules remain the
-  rubric inputs and hard guards to the judge. The current corpus
+- the simulator is deterministic; answers are checked by code first.
+  Deterministic matching (`canonical-v1`) ignores presentation only —
+  case, Unicode forms, quotes or backticks at either end, trailing
+  punctuation and unit spellings (`50 pixels` = `50px`) — and different
+  values stay incorrect. The semantic judge then only reviews
+  literally incorrect `closed_literal` fields and can only upgrade them;
+  every judged result keeps the literal-only outcome next to it (see
+  "Live runs" and `docs/EVALUATION_INTEGRITY.md`). Typed assertion rules
+  remain the rubric inputs and hard guards to the judge. The current corpus
   (`data/memory-lifecycle-2026-11-22/`, rubric v3, protocol v5) has no
   `manual_review`: fields are literal/typed-quantity/csv-set only and the
   sole canonical refusal is `unknown`. Legacy rubric v2 / protocol v4
@@ -193,7 +198,14 @@ benchmark results are scored only by the semantic judge
 scoring path for live configs — a missing or `false` `judge_enabled` is
 rejected at load time. Judge settings live only in the scenario overlay;
 without an explicit `judge_model` the judge falls back to the config's
-`model` (from `configs/provider.json`). The
+`model` (from `configs/provider.json`). A judge that is the agent's own
+model must be declared with `judge_allow_same_model: true` (the shipped
+configs do, because the judge only confirms format equivalence of exact
+values); the manifest records `same_model_as_agent`, and `metrics.json`
+reports `literal_probes_passed` next to `judged_probes_passed`. Set
+`repeats: <n>` to run the same configuration n times: each repeat is a
+full run named `<name>-rep<i>` (the budget cap applies per repeat), and
+`<out_dir>/<name>-repeats.json` reports pass^k and pass@k per arm. The
 canonical live configs target the direct Meta Model API
 (`https://api.meta.ai/v1`, model `muse-ember-1.1`, no route pin, flat
 `reasoning_effort`, rates input $0.07/M and output $0.35/M tokens).
@@ -293,6 +305,23 @@ operator code — no sandbox is promised. See
 
 - The real corpus is a development set, not held out; consent is
   documented by the author, without independent privacy review.
+  `tools/heldout_commit.py` supports committing to a private held-out
+  set; none is published yet.
+- Gold labels were written by one reviewer. `tools/gold_review.py`
+  produces a blind sheet for an independent second review; no second
+  review is published yet.
+- The judge defaults to the agent's own model. Its effect is bounded
+  (upgrades only, literal score kept) and auditable with
+  `tools/judge_audit.py`; publish its agreement with a human next to
+  any judged result.
+- Memory is recalled once per probe, with the probe goal as the query,
+  before the action loop starts; the agent does not query memory again
+  between actions.
+- Plugins receive each message's real recorded time. mem0 OSS `add()`
+  takes no timestamp, so the `mem0_oss` arm stores messages at ingest
+  time.
+- A single run is one sample; report `repeats` with pass^k for claims
+  about reliability.
 - Offline fixture results are self-tests, not model evaluations.
 - No public leaderboard yet; governance for one is specified in
   `GOVERNANCE.md`, and deferred divisions (forgetting/privacy,

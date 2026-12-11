@@ -31,6 +31,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+# Spacing between rows of one message under real time: keeps row order
+# without moving a message measurably away from its recorded time.
+REAL_TIME_STEP = 0.001
+
+
 def iso_ts(epoch_seconds: float) -> str:
     return (
         datetime.fromtimestamp(float(epoch_seconds), tz=timezone.utc)
@@ -113,6 +118,12 @@ class CodexRollout:
     dropped_tool_messages: int
     dropped_intermediate_assistant: int
     dropped_system_messages: int
+    # True when the rows carry the messages' real recorded times (see
+    # ``render_codex_rollout``); ``last_ts`` is the last row's timestamp,
+    # which a host passes back as ``floor_ts`` to keep its transcript
+    # monotonic across segments.
+    real_time: bool = False
+    last_ts: float = 0.0
 
 
 def render_codex_rollout(
@@ -121,22 +132,48 @@ def render_codex_rollout(
     turn_id: str = "",
     session_id: str = "",
     base_ts: float = 0.0,
+    floor_ts: float | None = None,
 ) -> CodexRollout:
     """Render one segment's messages as Codex rollout records.
 
-    Deterministic given ``(messages, turn_id, session_id, base_ts)``:
-    timestamps are logical ticks starting at ``base_ts`` (session_meta
-    first, then one tick per row). Returns the records plus the
-    adapter-facing counters/texts both products already rely on.
+    Deterministic given ``(messages, turn_id, session_id, base_ts,
+    floor_ts)``. Two clocks:
+
+    - **Real time** (any message carries a numeric ``timestamp``, the
+      recorded time attached from the corpus sources): every row of a
+      message is stamped at that message's real time, rows of one message
+      (twins, tool calls) advance by ``REAL_TIME_STEP`` (1 ms) so order is
+      kept, and the clock never goes backwards (a recorded time earlier
+      than the previous row, or than ``floor_ts``, is clamped forward).
+      ``base_ts`` is ignored: the session starts at its first message.
+    - **Logical ticks** (no message timestamps; legacy fixtures): one
+      second per row starting at ``base_ts``, byte-identical to before.
+
+    Returns the records plus the adapter-facing counters/texts both
+    products already rely on.
     """
 
     records: list[dict[str, Any]] = []
-    tick = float(base_ts)
+    stamps = [
+        float(message["timestamp"])
+        for message in messages
+        if isinstance(message, Mapping)
+        and isinstance(message.get("timestamp"), (int, float))
+        and not isinstance(message.get("timestamp"), bool)
+    ]
+    real_time = bool(stamps)
+    step = REAL_TIME_STEP if real_time else 1.0
+    if real_time:
+        tick = stamps[0]
+        if floor_ts is not None and tick < float(floor_ts) + step:
+            tick = float(floor_ts) + step
+    else:
+        tick = float(base_ts)
 
     def _session_meta() -> dict[str, Any]:
         nonlocal tick
         record = session_meta_record(session_id, timestamp=tick)
-        tick += 1.0
+        tick += step
         return record
 
     def _event(item: dict[str, Any]) -> dict[str, Any]:
@@ -150,7 +187,7 @@ def render_codex_rollout(
                 "item": item,
             },
         }
-        tick += 1.0
+        tick += step
         return record
 
     def _response(payload: dict[str, Any]) -> dict[str, Any]:
@@ -160,7 +197,7 @@ def render_codex_rollout(
             "timestamp": iso_ts(tick),
             "payload": payload,
         }
-        tick += 1.0
+        tick += step
         return record
 
     records.append(_session_meta())
@@ -183,6 +220,14 @@ def render_codex_rollout(
         if not isinstance(message, Mapping):
             dropped_system_messages += 1
             continue
+        stamp = message.get("timestamp")
+        if (
+            real_time
+            and isinstance(stamp, (int, float))
+            and not isinstance(stamp, bool)
+            and float(stamp) > tick
+        ):
+            tick = float(stamp)
         role = str(message.get("role") or "")
         text = as_text(message.get("content"))
         if role == "user":
@@ -324,4 +369,27 @@ def render_codex_rollout(
             len(assistant_texts) - 1 if assistant_texts else 0
         ),
         dropped_system_messages=dropped_system_messages,
+        real_time=real_time,
+        last_ts=tick - step,
     )
+
+
+def first_segment_timestamp(segments: Sequence[Any]) -> float | None:
+    """Earliest real recorded time in planner segments, if any.
+
+    Segments are either ``{"messages": [...]}`` records or bare message
+    lists. Used by Codex hosts to start their clock at the history's first
+    real message instead of the wall clock of the benchmark run.
+    """
+
+    for segment in segments:
+        messages = segment.get("messages") if isinstance(segment, Mapping) else segment
+        if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+            continue
+        for message in messages:
+            if not isinstance(message, Mapping):
+                continue
+            stamp = message.get("timestamp")
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                return float(stamp)
+    return None

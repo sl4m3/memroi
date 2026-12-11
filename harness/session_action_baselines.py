@@ -336,16 +336,45 @@ def _csv_tokens(text: str) -> set[str]:
     return tokens
 
 
+# Deterministic literal canonicalisation for rubric v3 (``canonical-v1``).
+# It removes presentation-only differences so a formatting variant is
+# decided by code, not by the semantic judge: Unicode compatibility forms
+# (NFKC), typographic quotes, quotes/backticks at either end and trailing
+# sentence punctuation. It never touches characters inside an identifier.
+LITERAL_CANONICALIZER = "canonical-v1"
+_WRAPPING_QUOTES = "\"'`\u201c\u201d\u2018\u2019\u00ab\u00bb"
+_TRAILING_PUNCT = ".,;:"
+
+# Unit spellings accepted for each rubric ``unit`` of a ``quantity`` field.
+# The value is compared exactly; only the unit's spelling may vary.
+QUANTITY_UNITS: dict[str, frozenset[str]] = {
+    "px": frozenset({"px", "pixel", "pixels"}),
+    "ms": frozenset({"ms", "msec", "millisecond", "milliseconds"}),
+    "s": frozenset({"s", "sec", "secs", "second", "seconds"}),
+    "": frozenset(),
+}
+
+
+def canonical_literal_v3(value: Any) -> str:
+    """``normalize_literal`` plus the canonical-v1 presentation rules."""
+
+    import unicodedata
+
+    text = value if isinstance(value, str) else str(value)
+    text = unicodedata.normalize("NFKC", text)
+    text = normalize_literal(text)
+    previous = None
+    while previous != text:
+        previous = text
+        text = text.strip().strip(_WRAPPING_QUOTES).rstrip(_TRAILING_PUNCT)
+    return " ".join(text.split())
+
+
 def _classify_quantity_v3(rule: Mapping[str, Any], text: str) -> str:
     match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*([a-z]+)?", text)
     if not match:
         return "incorrect"
-    units = {
-        "px": {"px"},
-        "ms": {"ms"},
-        "s": {"s", "sec", "seconds"},
-        "": set(),
-    }
+    units = QUANTITY_UNITS
     unit = match.group(2) or ""
     allowed_unit = not unit or unit in units.get(str(rule.get("unit", "")), set())
     try:
@@ -365,7 +394,7 @@ def classify_v3(rule: Mapping[str, Any], observed: Any) -> str:
 
     if not isinstance(observed, str):
         return "unknown"
-    text = normalize_literal(observed)
+    text = canonical_literal_v3(observed)
     if text == "" or text == "unknown":
         return "unknown"
     field_type = str(rule.get("type") or "closed_literal")
@@ -375,9 +404,9 @@ def classify_v3(rule: Mapping[str, Any], observed: Any) -> str:
         accepted = [str(item) for item in rule.get("accepted", [])]
         if not accepted:
             return "incorrect"
-        wanted = _csv_tokens(normalize_literal(accepted[0]))
+        wanted = _csv_tokens(canonical_literal_v3(accepted[0]))
         return "correct" if _csv_tokens(text) == wanted else "incorrect"
-    accepted = {normalize_literal(item) for item in rule.get("accepted", [])}
+    accepted = {canonical_literal_v3(item) for item in rule.get("accepted", [])}
     return "correct" if text in accepted else "incorrect"
 
 
@@ -1087,7 +1116,13 @@ _EVENT_KEYS = (
 
 
 def project_event(event: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: event[key] for key in _EVENT_KEYS if key in event}
+    projected = {key: event[key] for key in _EVENT_KEYS if key in event}
+    stamp = event.get("timestamp")
+    if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+        # Real recorded time of the message (see attach_source_timestamps);
+        # every arm sees the same time information as the memory plugins.
+        projected = {"time": iso_utc(stamp), **projected}
+    return projected
 
 
 class RawHistoryBackend:
@@ -1172,7 +1207,8 @@ class FTS5Backend:
         self.budget = budget
         self._conn = sqlite3.connect(":memory:")
         self._conn.execute(
-            "CREATE VIRTUAL TABLE docs USING fts5(content, role UNINDEXED, seq UNINDEXED)"
+            "CREATE VIRTUAL TABLE docs USING fts5("
+            "content, role UNINDEXED, seq UNINDEXED, time UNINDEXED)"
         )
         rows = []
         for seq, message in enumerate(messages):
@@ -1198,23 +1234,34 @@ class FTS5Backend:
                 content = " ".join(parts).strip()
             if not content:
                 continue
-            rows.append((content, str(message.get("role") or ""), seq))
+            stamp = message.get("timestamp")
+            when = (
+                iso_utc(stamp)
+                if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+                else ""
+            )
+            rows.append((content, str(message.get("role") or ""), seq, when))
         if rows:
             self._conn.executemany(
-                "INSERT INTO docs(content, role, seq) VALUES (?, ?, ?)", rows
+                "INSERT INTO docs(content, role, seq, time) VALUES (?, ?, ?, ?)", rows
             )
             self._conn.commit()
 
     def recall(self, query: str) -> MemoryContext:
         expression = fts5_expression(query)
-        rows: list[tuple[str, str, int]] = []
+        rows: list[tuple[str, str, int, str]] = []
         if expression:
             rows = self._conn.execute(
-                "SELECT content, role, seq FROM docs WHERE docs MATCH ? "
+                "SELECT content, role, seq, time FROM docs WHERE docs MATCH ? "
                 "ORDER BY bm25(docs) ASC, rowid DESC LIMIT ?",
                 (expression, self.top_k),
             ).fetchall()
-        numbered = [f"M{index}: {row[0]}" for index, row in enumerate(rows, start=1)]
+        # The record's real time is shown, never indexed (dates would skew
+        # BM25 toward date tokens).
+        numbered = [
+            f"M{index} [{row[3]}]: {row[0]}" if row[3] else f"M{index}: {row[0]}"
+            for index, row in enumerate(rows, start=1)
+        ]
         text, tokens, truncated, omitted, selected = pack_complete_context(
             numbered, self.budget, min_items=0
         )
@@ -1331,6 +1378,88 @@ def probe_messages(scenario: Mapping[str, Any], probe_id: str) -> list[dict[str,
             clean["tool_calls"] = scrubbed_calls
         messages.append(clean)
     return messages
+
+
+def iso_utc(epoch_seconds: float) -> str:
+    """Second-precision ISO-8601 UTC string for a source timestamp."""
+
+    from datetime import datetime, timezone
+
+    return (
+        datetime.fromtimestamp(float(epoch_seconds), tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _source_timestamp_epoch(value: Any) -> float | None:
+    """Epoch seconds for a corpus source ``timestamp``, or None if unusable.
+
+    Numeric timestamps pass through as float. ISO-8601 strings (as shipped
+    in the mini corpus, e.g. ``2026-11-22T10:01:00Z``) are parsed with
+    ``datetime.fromisoformat`` after replacing a trailing ``Z`` with
+    ``+00:00``; a naive value is treated as UTC. Anything else — including
+    unparsable strings — yields None so the caller leaves the message
+    unchanged, exactly as before.
+    """
+
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+
+    from datetime import datetime, timezone
+
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def attach_source_timestamps(
+    messages: Sequence[Mapping[str, Any]],
+    scenario: Mapping[str, Any],
+    sources: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Attach each message's real recorded time from the corpus sources.
+
+    ``sessions.json`` messages carry no time; ``meta[i].source_key`` names
+    the corpus source row they were converted from, and that row carries
+    the original ``timestamp`` — epoch seconds or an ISO-8601 string. The
+    value is attached as ``timestamp`` (epoch seconds, float) so every arm
+    can see when a message happened instead of a run-time clock. Messages
+    whose source has no usable timestamp are returned unchanged; nothing
+    is invented.
+    """
+
+    meta = scenario.get("meta") or []
+    rows = sources if isinstance(sources, Mapping) else {}
+    result: list[dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        clean = dict(message)
+        item = meta[index] if index < len(meta) else None
+        key = str(item.get("source_key")) if isinstance(item, Mapping) else ""
+        source = rows.get(key) if key else None
+        value = source.get("timestamp") if isinstance(source, Mapping) else None
+        epoch = _source_timestamp_epoch(value)
+        if epoch is not None:
+            clean["timestamp"] = epoch
+        result.append(clean)
+    return result
 
 
 def prefix_events(
@@ -2045,6 +2174,23 @@ def aggregate_metrics(
             ),
             "upgraded": upgraded,
             "errors": sum(len(block.get("errors") or {}) for block in judge_blocks),
+            # Same probes scored without the judge (deterministic literal
+            # match only), so the judge's contribution is visible per arm.
+            "literal_probes_passed": sum(
+                bool((item.get("literal") or {}).get("success"))
+                for item in evaluations
+                if isinstance(item.get("judge"), Mapping)
+            ),
+            "judged_probes_passed": sum(
+                bool(item.get("success"))
+                for item in evaluations
+                if isinstance(item.get("judge"), Mapping)
+            ),
+            "literal_fields_correct": sum(
+                int((item.get("literal") or {}).get("correct_field_count") or 0)
+                for item in evaluations
+                if isinstance(item.get("judge"), Mapping)
+            ),
             "cost_usd": round(
                 sum(float(block.get("cost_usd") or 0.0) for block in judge_blocks), 8
             ),

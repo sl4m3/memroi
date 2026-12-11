@@ -32,9 +32,9 @@ from typing import Any, Protocol, runtime_checkable
 
 from .session_action_baselines import (
     SessionActionError,
+    canonical_literal_v3,
     compact_json,
     digest_text,
-    normalize_literal,
 )
 
 JUDGE_VERSION = "semantic-judge-v1"
@@ -113,10 +113,10 @@ def _forbidden_values_for(
         if source is None:
             continue
         if isinstance(source, str):
-            values.add(normalize_literal(source))
+            values.add(canonical_literal_v3(source))
         elif isinstance(source, Iterable):
             for item in source:
-                values.add(normalize_literal(str(item)))
+                values.add(canonical_literal_v3(str(item)))
     values.discard("")
     return values
 
@@ -140,7 +140,7 @@ def forbidden_fields(
         forbidden = _forbidden_values_for(
             field, rule if isinstance(rule, Mapping) else None, forbidden_by_field
         )
-        if forbidden and normalize_literal(value) in forbidden:
+        if forbidden and canonical_literal_v3(value) in forbidden:
             result.append(field)
     return result
 
@@ -178,7 +178,7 @@ def adjudicable_fields(
         value = recorded.get(field) if isinstance(recorded, Mapping) else None
         if not isinstance(value, str):
             continue
-        normalized = normalize_literal(value)
+        normalized = canonical_literal_v3(value)
         if normalized == "" or normalized == "unknown":
             continue
         result.append(field)
@@ -390,7 +390,17 @@ def judge_config_from_config(config: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def judge_uses_agent_model(config: Mapping[str, Any]) -> bool:
+    """True when the judge resolves to the same model id as the agent."""
+
+    agent_model = str(config.get("model") or "").strip()
+    judge_model = judge_config_from_config(config)["model"].strip()
+    return bool(agent_model) and judge_model == agent_model
+
+
 def judge_manifest_block(config: Mapping[str, Any]) -> dict[str, Any]:
+    from .session_action_baselines import LITERAL_CANONICALIZER
+
     resolved = judge_config_from_config(config)
     return {
         "version": JUDGE_VERSION,
@@ -403,6 +413,13 @@ def judge_manifest_block(config: Mapping[str, Any]) -> dict[str, Any]:
         "adjudicable_types": sorted(ADJUDICABLE_TYPES),
         "quantity_policy": "exact",
         "fallback": "literal_on_error",
+        # Disclosure: a judge that is the agent's own model can share its
+        # blind spots. The literal-only score is kept next to the judged
+        # one (``evaluation.literal``) so the judge's effect is auditable.
+        "agent_model": str(config.get("model") or ""),
+        "same_model_as_agent": judge_uses_agent_model(config),
+        "literal_canonicalizer": LITERAL_CANONICALIZER,
+        "literal_score_preserved": True,
     }
 
 
@@ -431,6 +448,13 @@ def apply_semantic_judge(
     """
 
     result = copy.deepcopy(dict(evaluation))
+    # The deterministic literal outcome, kept verbatim next to the judged
+    # one so every judged score can be reported without the judge too.
+    result["literal"] = {
+        "success": bool(evaluation.get("success")),
+        "field_statuses": dict(evaluation.get("field_statuses") or {}),
+        "correct_field_count": int(evaluation.get("correct_field_count") or 0),
+    }
     values: Mapping[str, Any] = (
         recorded if recorded is not None else (result.get("recorded_values") or {})
     )

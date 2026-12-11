@@ -49,6 +49,7 @@ from harness.session_action_baselines import (  # noqa: E402
     iter_corpus_probes,
     load_json,
     probe_messages,
+    attach_source_timestamps,
     retrieval_query,
     run_action_probe,
     verify_action_bundle,
@@ -111,6 +112,7 @@ from harness.session_action_providers import (  # noqa: E402
 )
 from harness.session_action_judge import (  # noqa: E402
     judge_config_from_config,
+    judge_uses_agent_model,
     make_live_semantic_judge,
 )
 
@@ -178,6 +180,8 @@ DEFAULTS: dict[str, Any] = {
     "judge_reasoning_effort": "minimal",
     "judge_temperature": 0.0,
     "judge_max_output_tokens": 1024,
+    "judge_allow_same_model": False,
+    "repeats": 1,
     "mem0_file": None,
     "mem0_file_sha256": "",
     "mem0_config_digest": "",
@@ -757,6 +761,14 @@ def load_config(path: str | Path) -> dict[str, Any]:
     if int(judge_max_output) != judge_max_output or int(judge_max_output) <= 0:
         raise SessionActionError("judge_max_output_tokens must be a positive integer")
     config["judge_max_output_tokens"] = int(judge_max_output)
+    allow_same = overlay.get("judge_allow_same_model", False)
+    if not isinstance(allow_same, bool):
+        raise SessionActionError("judge_allow_same_model must be a boolean")
+    config["judge_allow_same_model"] = allow_same
+    repeats = overlay.get("repeats", 1)
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        raise SessionActionError("repeats must be a positive integer")
+    config["repeats"] = repeats
     # Memory backends in this contour are local and make no model calls:
     # reasoning effort belongs to the agent alone. Accept the explicit
     # agent_* name from provider/scenario configs.
@@ -1024,6 +1036,16 @@ def validate_config(config: Mapping[str, Any]) -> None:
         config.get("judge_model") or config.get("model")
     ):
         raise SessionActionError("judge requires a model (judge_model or model)")
+    if (
+        config.get("judge_enabled")
+        and judge_uses_agent_model(config)
+        and config.get("judge_allow_same_model") is not True
+    ):
+        raise SessionActionError(
+            "the judge resolves to the agent's own model; set judge_model to "
+            "a different model, or set judge_allow_same_model=true in the "
+            "scenario file to accept it (the manifest discloses it)"
+        )
 
 
 def scenario_events(corpus: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -1103,7 +1125,12 @@ def build_jobs(
             probe.get("assertion_rubric") is None
         )
         derived = derived or is_derived
-        messages = probe_messages(scenario, probe_id)
+        # Real recorded times ride along with each message so memory
+        # plugins, raw history and FTS5 all see when things happened
+        # (not the wall clock of the benchmark run).
+        messages = attach_source_timestamps(
+            probe_messages(scenario, probe_id), scenario, corpus.get("sources")
+        )
         jobs.append(
             {
                 "probe_id": probe_id,
@@ -5669,10 +5696,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_repeated(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the same configuration ``repeats`` times and report pass^k.
+
+    Each repeat is a complete, independent run (memory is rebuilt, the
+    budget cap applies per repeat) written as ``<name>-rep<i>`` under
+    ``out_dir``. The reliability report lands in
+    ``<out_dir>/<name>-repeats.json``. ``repeats == 1`` is a plain run.
+    """
+
+    repeats = int(config.get("repeats") or 1)
+    if repeats == 1:
+        return run(config)
+    from harness.repeat_metrics import repeat_report
+
+    names = [f"{config['name']}-rep{index}" for index in range(1, repeats + 1)]
+    summaries = []
+    for name in names:
+        summaries.append(run({**config, "name": name}))
+    report = repeat_report(Path(config["out_dir"]), names, list(config["arms"]))
+    report["name"] = config["name"]
+    report["mode"] = config["mode"]
+    report_path = Path(config["out_dir"]) / f"{config['name']}-repeats.json"
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "name": config["name"],
+        "repeats": repeats,
+        "repeat_report": str(report_path),
+        "runs": summaries,
+        "reliability": {
+            arm: entry["judged"] for arm, entry in report["arms"].items()
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     config = load_config(args.config)
-    summary = run(config)
+    summary = run_repeated(config)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

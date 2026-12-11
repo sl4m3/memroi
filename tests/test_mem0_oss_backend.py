@@ -1923,6 +1923,7 @@ def _scenario_dict(tmp_path: Path, **extra) -> Path:
         "mode": "live",
         "allow_live": True,
         "judge_enabled": True,
+        "judge_allow_same_model": True,
         "model": "muse-ember-1.1",
         "budget_cap_usd": 1.0,
         "reasoning_effort": "low",

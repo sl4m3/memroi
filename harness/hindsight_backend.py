@@ -95,7 +95,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from harness.config_env import ConfigEnvError, expand_config_env
-from harness.codex_transcript import render_codex_rollout, session_meta_record
+from harness.codex_transcript import (
+    REAL_TIME_STEP,
+    first_segment_timestamp,
+    render_codex_rollout,
+    session_meta_record,
+)
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds
 from harness.run_retention import KEEP_STORE_DEFAULT
 from harness.session_action_baselines import (
@@ -1095,6 +1100,11 @@ class HindsightBackend:
         self._fork_seq = 0
         self._ts_base: float | None = None
         self._ts_tick = 0.0
+        # Real-time clock (corpus timestamps): start of the family's
+        # history and the last real row written, so host rows never go
+        # back in time and never use the benchmark run's wall clock.
+        self._history_start: float | None = None
+        self._history_floor: float | None = None
         self._diag_offsets: dict[str, int] = {}
         self._pending_async: list[Any] = []
         # Probe-fork failure texts (home creation, SessionStart,
@@ -1144,9 +1154,16 @@ class HindsightBackend:
 
     def _next_ts(self) -> float:
         if self._ts_base is None:
-            self._ts_base = time.time()
+            self._ts_base = (
+                self._history_start
+                if self._history_start is not None
+                else time.time()
+            )
         value = self._ts_base + self._ts_tick
         self._ts_tick += 1.0
+        if self._history_floor is not None and value <= self._history_floor:
+            value = self._history_floor + REAL_TIME_STEP
+            self._history_floor = value
         return value
 
     def _api_url(self) -> str:
@@ -1680,6 +1697,8 @@ class HindsightBackend:
     def ingest_rounds(self, segments: Sequence[Any]) -> dict[str, Any]:
         """Seed planner segments through the plugin hooks + barrier."""
 
+        if self._history_start is None and self._ts_base is None:
+            self._history_start = first_segment_timestamp(list(segments))
         self.prepare()
         records = self._normalize_records(list(segments))
         captures_before = self._stats.captures
@@ -1693,7 +1712,10 @@ class HindsightBackend:
                 turn_id=turn_id,
                 session_id=seed_session,
                 base_ts=self._next_ts(),
+                floor_ts=self._history_floor,
             )
+            if rendered.real_time:
+                self._history_floor = rendered.last_ts
             if len(rendered.records) > 1:
                 self._ts_tick += float(len(rendered.records) - 1)
             # Native feeding: the whole rendered round is appended

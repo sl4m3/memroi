@@ -316,6 +316,29 @@ def test_rubric_rule_forbidden_not_rescued_and_not_sent():
     assert fake.calls == []
 
 
+def test_canonical_forbidden_value_not_rescued_even_by_permissive_judge():
+    # Regression (PR #3 review): forbidden matching must use the same
+    # canonical_literal_v3 as accepted/literal matching. The recorded
+    # presentation variant "`bad-value`." canonicalizes to the forbidden
+    # "bad-value", so it must never reach even a permissive judge.
+    rubric = rubric_v3(
+        {
+            "choice": {
+                "type": "closed_literal",
+                "accepted": ["good-value"],
+                "forbidden": ["bad-value"],
+            }
+        }
+    )
+    fake = FakeJudge(verdicts(choice="correct"))
+    _, result = apply_judge(fake, rubric, {"choice": "`bad-value`."})
+    assert result["field_statuses"]["choice"] == "incorrect"
+    assert result["forbidden_current_fields"] == ["choice"]
+    assert result["success"] is False
+    assert fake.calls == []
+    assert result["judge"]["fields"] == {}
+
+
 # ---------------------------------------------------------------------------
 # §7.4 monotonicity
 # ---------------------------------------------------------------------------
@@ -774,7 +797,16 @@ def test_run_action_probe_with_judge_upgrades_without_wire_leak():
         "fields_adjudicated": 1,
         "upgraded": 1,
         "errors": 0,
+        "literal_probes_passed": 0,
+        "judged_probes_passed": 1,
+        "literal_fields_correct": 0,
         "cost_usd": 0.001,
+    }
+    # The literal-only outcome survives next to the judged one.
+    assert evaluation["literal"] == {
+        "success": False,
+        "field_statuses": {"test_status": "incorrect"},
+        "correct_field_count": 0,
     }
     # §7.12: no expected value / judge prompt in agent wire or call records.
     wire = json.dumps(result["trace"]["conversation"], ensure_ascii=False)
