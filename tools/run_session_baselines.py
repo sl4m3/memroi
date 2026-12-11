@@ -573,7 +573,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "product_defaults": (
                 "context_limit=5 memories per prompt, reranker soft_budget=4096 "
                 "with selection_policy=adaptive_k and the jev resolution "
-                "decision are the shipped 5.5.1 defaults (model-defaults.json, "
+                "decision are the shipped defaults (model-defaults.json, "
                 "integrations lifecycle config), used as shipped"
             ),
             "generation_concurrency": resolved_ledgermind.generation_concurrency,
