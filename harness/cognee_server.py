@@ -68,7 +68,7 @@ _DEFAULT_RATES: dict[str, float] = {
 # native_adapter.py), so its per-call limit is litellm's default
 # request_timeout: DEFAULT_REQUEST_TIMEOUT_SECONDS = 6000.0 in
 # litellm/constants.py (cognee pins litellm>=1.102.2,<2.0.0; checked on
-# 1.113.2). A shorter proxy timeout would cut calls the product itself
+# 1.105.0). A shorter proxy timeout would cut calls the product itself
 # would still wait for (the ReMe/Letta pattern), so the proxy must not
 # be stricter than the product. The stage barrier budget still bounds
 # a hung upstream for the run as a whole.
