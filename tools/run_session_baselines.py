@@ -109,6 +109,7 @@ from harness.claude_mem_backend import (  # noqa: E402
     CLAUDE_MEM_RENDER_DEVIATION,
     CLAUDE_MEM_VERSION,
     ClaudeMemBackend,
+    prefetch_chroma,
     resolve_claude_mem_secret,
     validate_claude_mem_config,
 )
@@ -4966,6 +4967,12 @@ def _load_claude_mem_overlay(
         },
         "integration": "codex hooks (plugin/hooks/codex-hooks.json)",
         "probe_read_path": "SessionStart additionalContext of a fresh Codex session",
+        "agent_tools": {
+            "source": "plugin/scripts/mcp-server.cjs (stdio MCP)",
+            "tools": list(resolved.mcp_tools),
+            "max_calls_per_probe": resolved.mcp_max_calls_per_probe,
+        },
+        "chroma_enabled": resolved.chroma_enabled,
         "part2_format": "clean_split",
         "topology": "one_worker_and_data_dir_per_family",
         "settings": dict(sorted(resolved.settings.items())),
@@ -4990,13 +4997,26 @@ def _load_claude_mem_overlay(
             "in the same project (read-only; checked by row counts), split into "
             "lines and packed whole into the shared memory budget; no "
             "UserPromptSubmit for the probe (it would store the probe question)",
-            "no claude-mem MCP tools (search/timeline/get_observations) and no "
-            "mem-search skill for the probe agent: every memroi arm is recall-only; "
-            "the index lists observation titles, full observations are normally "
-            "fetched through those tools",
-            "CLAUDE_MEM_CHROMA_ENABLED=false: Chroma backs only MCP search and "
-            "semantic injection (off by default), neither reaches the probe; on "
-            "would download chroma-mcp at run time",
+            "agent-side search through claude-mem's own MCP server "
+            "(plugin/scripts/mcp-server.cjs, launched like the plugin's .mcp.json, "
+            "one per family): the probe agent gets the read-only search tools "
+            "listed in configs/claude_mem.json mcp.tools with the server's own "
+            "names, descriptions and input schemas; write tools (save_memory, "
+            "work_state_write, import_review_cards, corpus tools) are not offered "
+            "so probes stay read-only, nor are the code-outline (smart_*) and "
+            "Review Stack tools; search turns do not use the task's action budget "
+            "and are capped per probe (mcp.max_calls_per_probe); arguments travel "
+            "as strings and are typed by the tool's schema",
+            "the MCP server's instructions and the plugin's skills (mem-search and "
+            "others) are not added to the agent prompt: the instructions are mostly "
+            "about the work-state write tools, and the search workflow is in the "
+            "tools' own descriptions (important_workflow, search, timeline, "
+            "get_observations)",
+            "Chroma on (claude-mem default): chroma-mcp runs locally through uvx "
+            "with the worker's own pins and Chroma's default local ONNX embedding "
+            "model; the stage barrier also waits until Chroma has indexed every "
+            "row; the uvx environment and the model are downloaded once per run "
+            "into a shared cache before families start",
             "telemetry off (DO_NOT_TRACK=1, CLAUDE_MEM_TELEMETRY=0)",
             "observer LLM = openai-compatible provider pointed at the family "
             "metering route (run model and endpoint); the route sets the run's "
@@ -5104,7 +5124,16 @@ def _aggregate_claude_mem_stats(
             float(row.get("observer_cost_usd") or 0.0) for row in arm_memory_stats
         ),
         "rejected_stream_calls": total("rejected_stream_calls"),
-        "mcp_tool_calls": 0,
+        # Agent-side search: claude-mem's own MCP tools (local SQLite and
+        # Chroma reads, no memory-LLM calls). The agent's extra turns are
+        # billed with the rest of the agent's calls.
+        "mcp_tool_calls": total("mcp_tool_calls"),
+        "mcp_tool_errors": total("mcp_tool_errors"),
+        "mcp_tool_limit_hits": total("mcp_tool_limit_hits"),
+        "mcp_tools": list(resolved.mcp_tools),
+        "mcp_max_calls_per_probe": resolved.mcp_max_calls_per_probe,
+        "chroma_enabled": resolved.chroma_enabled,
+        "chroma_waits": total("chroma_waits"),
         "metering_complete": all(
             bool(row.get("metering_complete")) for row in arm_memory_stats
         ),
@@ -5157,6 +5186,10 @@ def _run_claude_mem_family_parallel(
     test_factory = config.get("_claude_mem_backend_factory")
     work_root = claude_mem_work_root(config) / run_token
     secret: str | None = None
+    if test_factory is None:
+        # Chroma's uvx environment and embedding model, once, before the
+        # families start in parallel (no-op with Chroma off or cached).
+        prefetch_chroma(resolved)
 
     thread_state = threading.local()
     created_providers: list[Any] = []
@@ -5269,6 +5302,11 @@ def _run_claude_mem_family_parallel(
                     continue
                 try:
                     memory = backend.recall(query)
+                    probe_tools = (
+                        backend.probe_tools()
+                        if callable(getattr(backend, "probe_tools", None))
+                        else None
+                    )
                 except (MemoryBackendError, ContextOverflow) as exc:
                     trace = (
                         _empty_overflow_trace(job, arm, exc)
@@ -5281,7 +5319,6 @@ def _run_claude_mem_family_parallel(
                         stage_row(backend, before, job),
                     )
                     continue
-                row = stage_row(backend, before, job)
                 if dispatcher is not None:
                     dispatcher.emit(
                         "memory_recalled",
@@ -5314,6 +5351,7 @@ def _run_claude_mem_family_parallel(
                         if judge_client is not None
                         else None,
                         live_capture=None,
+                        memory_tools=probe_tools,
                     )
                 except ProviderError as exc:
                     out[index] = (
@@ -5321,10 +5359,25 @@ def _run_claude_mem_family_parallel(
                             _provider_error_trace(job, arm, exc), dispatcher
                         ),
                         list(provider.records[calls_start:]),
-                        row,
+                        stage_row(backend, before, job),
                     )
                     continue
-                out[index] = (result["trace"], list(result["calls"]), row)
+                except MemoryBackendError as exc:
+                    # A search tool's transport failed mid-probe: that
+                    # probe is a memory_error, the family goes on.
+                    out[index] = (
+                        _attach_hook_events(_memory_error_trace(job, arm, exc), dispatcher),
+                        list(provider.records[calls_start:]),
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                # Stage row after the probe so its search-tool calls land
+                # in this probe's row.
+                out[index] = (
+                    result["trace"],
+                    list(result["calls"]),
+                    stage_row(backend, before, job),
+                )
         finally:
             backend.close()
         return out
@@ -6193,6 +6246,11 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             and config.get("_claude_mem_config") is not None
         ):
             derived_calls += _claude_mem_planned_stages(jobs)
+            # Its search-tool turns are extra agent calls: at most
+            # mcp.max_calls_per_probe per probe.
+            derived_calls += len(jobs) * int(
+                config["_claude_mem_config"].mcp_max_calls_per_probe
+            )
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):
             derived_calls += len(jobs)

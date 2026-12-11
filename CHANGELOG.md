@@ -10,6 +10,12 @@
   summaries; a probe reads the SessionStart context of a fresh session,
   packed into the shared 4096-token budget. Observer calls go through a
   per-family metering route with the run's `memory_reasoning_effort`.
+  The probe agent also gets claude-mem's own read-only MCP search tools
+  (`search`, `timeline`, `get_observations`, `dumb_search`,
+  `get_tool_uses`, `important_workflow`; up to 8 calls per probe, counted
+  as agent calls), and Chroma vector search is on as shipped (local
+  chroma-mcp via uvx, downloaded once into a shared cache). A generic
+  per-arm tools seam in the probe loop is off for every other arm.
   Package and plugin files are pinned by sha256. Deviations are listed in
   the manifest and in `docs/CLAUDE_MEM.md`.
 - **Real message times for every arm:** history messages carry the

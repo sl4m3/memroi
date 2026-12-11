@@ -9,11 +9,14 @@
     "file_sha256": {
       "scripts/worker-service.cjs": "f46379a80706fbeed6c7e1d648518c29fd9ff2b10095e69f8e1f5fce2c499420",
       "scripts/bun-runner.js": "9fd93810b26722462a912ae9e608846950b96f7f193d11b6957b45939b921c12",
+      "scripts/mcp-server.cjs": "ed7d12f70af1bf5a1d5c5b5ae096902c7ae0fac8e86d8daa828ce41785fa9d56",
       "hooks/codex-hooks.json": "5d8f07171b7895799028692ae3f05aa6063271ea32614f1e87f36914bc8615d0"
     }
   },
   "runtime": {
-    "node": "${MEMROI_NODE:-node}"
+    "node": "${MEMROI_NODE:-node}",
+    "uvx": "${MEMROI_UVX:-uvx}",
+    "cache_dir": "${CLAUDE_MEM_CACHE_DIR:-~/.cache/memroi/claude-mem-17.3.5/cache}"
   },
   "llm": {
     "model": null,
@@ -21,8 +24,19 @@
     "api_key_env": "MODEL_API_KEY",
     "api_key_token_file": null
   },
-  "settings": {
-    "CLAUDE_MEM_CHROMA_ENABLED": "false"
+  "settings": {},
+  "mcp": {
+    "tools": [
+      "search",
+      "timeline",
+      "get_observations",
+      "dumb_search",
+      "get_tool_uses",
+      "important_workflow"
+    ],
+    "max_calls_per_probe": 8,
+    "start_timeout_s": 30,
+    "call_timeout_s": 60
   },
   "limits": {
     "max_hook_events_per_family": 600,

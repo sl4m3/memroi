@@ -17,6 +17,7 @@ import time
 import urllib.error
 import uuid
 import urllib.request
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
@@ -124,6 +125,29 @@ def is_context_length_error(exc: BaseException) -> bool:
     return any(
         marker in text or marker in code or marker in kind for marker in _LENGTH_MARKERS
     )
+
+
+def _structured_parameters(output_contract: Any, action: str) -> frozenset[str]:
+    """Parameters of ``action`` whose contract schema is an array or object."""
+
+    if not isinstance(output_contract, Mapping):
+        return frozenset()
+    for tool in output_contract.get("tools") or ():
+        function = tool.get("function") if isinstance(tool, Mapping) else None
+        if not isinstance(function, Mapping) or function.get("name") != action:
+            continue
+        schema = function.get("parameters")
+        properties = schema.get("properties") if isinstance(schema, Mapping) else None
+        if not isinstance(properties, Mapping):
+            return frozenset()
+        out = set()
+        for name, prop in properties.items():
+            kind = prop.get("type") if isinstance(prop, Mapping) else None
+            kinds = set(kind) if isinstance(kind, list) else {kind}
+            if kinds & {"array", "object"}:
+                out.add(str(name))
+        return frozenset(out)
+    return frozenset()
 
 
 class BudgetGuard:
@@ -973,11 +997,17 @@ class OpenAICompatibleChatProvider:
             self._fail(record, "provider tool call has no function name", body=body)
             raise ProviderError("provider tool call has no function name")
         parameters: list[dict[str, str]] = []
+        structured = _structured_parameters(output_contract, action_name)
         for key, value in arguments.items():
             if isinstance(value, bool):
                 text_value = "true" if value else "false"
             elif isinstance(value, (str, int, float)):
                 text_value = str(value)
+            elif isinstance(value, (list, dict)) and key in structured:
+                # Only a tool whose own schema declares an array/object
+                # parameter (claude-mem's MCP search tools) gets one; the
+                # value travels as compact JSON text like every argument.
+                text_value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             else:
                 self._fail(record, "provider tool argument is not a scalar", body=body)
                 raise ProviderError("provider tool argument is not a scalar")

@@ -69,7 +69,8 @@ External memory systems (live only; each has a sidecar template in
 - `cognee` — Cognee Codex plugin with PostToolUse feeding and a delayed
   cognify barrier, pinned image (`configs/cognee.json`);
 - `claude_mem` — claude-mem 17.3.5 (npm `claude-mem`) through its own
-  Codex hooks and local worker, one install per scenario
+  Codex hooks, local worker, read-only MCP search tools and local Chroma,
+  one install per scenario
   (`configs/claude_mem.json`, [docs/CLAUDE_MEM.md](docs/CLAUDE_MEM.md)).
 
 The built-in arms keep the benchmark runnable with no keys and no
