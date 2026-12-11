@@ -113,8 +113,55 @@ def test_incomplete_metered_proxy_metering_is_flagged(tmp_path):
     assert "0.50*" in table and "lower bound" in table
 
 
+def test_complete_langmem_metering_is_comparable(tmp_path):
+    run_dir = _write(
+        tmp_path / "run",
+        _metrics("raw_history", 2, 3, 2.0),
+        _metrics(
+            "langmem",
+            1,
+            2,
+            0.4,
+            status="metered_generation_gate",
+            memory_extraction={"metering_complete": True},
+        ),
+    )
+    summary = summarize_run(run_dir)
+    rows = {row["arm"]: row for row in summary["arms"]}
+    langmem = rows["langmem"]
+    assert langmem["memory_cost_status"] == "metered_generation_gate"
+    assert langmem["cost_complete"] is True
+    assert langmem["vs_raw_history"]["comparable"] is True
+    assert langmem["vs_raw_history"]["cost_ratio"] == 0.2
+
+
+def test_incomplete_langmem_metering_is_a_lower_bound(tmp_path):
+    run_dir = _write(
+        tmp_path / "run",
+        _metrics("raw_history", 2, 3, 2.0),
+        _metrics(
+            "langmem",
+            1,
+            2,
+            0.4,
+            status="metered_generation_gate",
+            memory_extraction={"metering_complete": False},
+        ),
+    )
+    summary = summarize_run(run_dir)
+    rows = {row["arm"]: row for row in summary["arms"]}
+    langmem = rows["langmem"]
+    assert langmem["memory_cost_status"] == "metered_generation_gate_incomplete"
+    assert langmem["cost_complete"] is False
+    assert langmem["vs_raw_history"]["comparable"] is False
+    table = render_table(summary)
+    assert "0.20*" in table and "lower bound" in table
+
+
 def test_missing_metering_complete_is_flagged_fail_closed(tmp_path):
-    for index, status in enumerate(("metered_proxy", "metered_gateway_jev_telemetry")):
+    for index, status in enumerate(
+        ("metered_proxy", "metered_gateway_jev_telemetry", "metered_generation_gate")
+    ):
         run_dir = _write(
             tmp_path / f"run{index}",
             _metrics("ledgermind", 1, 1, 1.0, status=status),
