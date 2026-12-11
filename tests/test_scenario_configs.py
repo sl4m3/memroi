@@ -36,6 +36,7 @@ CANONICAL = {
     "all-reme.json",
     "all-hindsight.json",
     "all-cognee.json",
+    "all-graphiti.json",
 }
 LIVE_FILES = (
     "mini.json",
@@ -46,6 +47,7 @@ LIVE_FILES = (
     "all-reme.json",
     "all-hindsight.json",
     "all-cognee.json",
+    "all-graphiti.json",
 )
 LIVE_BUDGETS = {
     "mini.json": 3.0,
@@ -58,6 +60,7 @@ LIVE_BUDGETS = {
     # Owner-raised exception (2026-12-11): the tools cognify projection
     # ($6.5, range 5.2-9.4) does not fit the canonical $3.0 cap.
     "all-cognee.json": 10.0,
+    "all-graphiti.json": 3.0,
 }
 ALL_SIX_ARMS = [
     "no_memory",
@@ -76,12 +79,14 @@ LIVE_ARMS_BY_FILE = {
     "all-reme.json": ["reme"],
     "all-hindsight.json": ["hindsight"],
     "all-cognee.json": ["cognee"],
+    "all-graphiti.json": ["graphiti"],
 }
 MEM0_FILES = {"mini.json", "all.json", "all-mem0.json"}
 LEDGERMIND_FILES = {"mini.json", "all.json", "all-ledgermind.json"}
 REME_FILES = {"mini.json", "all.json", "all-reme.json"}
 HINDSIGHT_FILES = {"all-hindsight.json"}
 COGNEE_FILES = {"all-cognee.json"}
+GRAPHITI_FILES = {"all-graphiti.json"}
 
 
 def _raw(name: str) -> dict:
@@ -143,6 +148,11 @@ def test_live_scenario_configs_declare_explicit_gates(name: str) -> None:
         assert (SCENARIOS_DIR / raw["cognee_file"]).is_file()
     else:
         assert "cognee_file" not in raw
+    if name in GRAPHITI_FILES:
+        assert raw["graphiti_file"]
+        assert (SCENARIOS_DIR / raw["graphiti_file"]).is_file()
+    else:
+        assert "graphiti_file" not in raw
 
 
 @pytest.mark.parametrize("missing_key", ["workers", "budget_cap_usd"])
@@ -176,6 +186,7 @@ def _write_tmp_scenario(tmp_path: Path, raw: dict) -> Path:
         "reme_file",
         "hindsight_file",
         "cognee_file",
+        "graphiti_file",
     ):
         if ref_key in raw:
             raw[ref_key] = str(ROOT / "configs" / Path(raw[ref_key]).name)
@@ -370,3 +381,21 @@ def test_all_cognee_config_loads_with_corpus_paths() -> None:
     for key in ("corpus", "sessions", "rubric"):
         assert "memory-lifecycle-2026-11-22" in str(config[key])
         assert (ROOT / str(config[key])).is_file()
+
+
+def test_all_graphiti_config_loads_with_corpus_paths() -> None:
+    config = runner.load_config(SCENARIOS_DIR / "all-graphiti.json")
+    assert config["arms"] == ["graphiti"]
+    assert config["judge_enabled"] is True
+    assert config["workers"] == 12
+    assert config["memory_injection_budget_tokens"] == 4096
+    resolved = config["_graphiti_config"]
+    assert resolved.core_version == "0.32.0"
+    assert resolved.mcp_version == "1.1.5"
+    assert resolved.db_provider == "falkordb"
+    # llm null -> the run's provider model and endpoint (pre-routing).
+    assert resolved.llm_model == config["model"]
+    assert resolved.llm_base_url == str(config["base_url"]).rstrip("/")
+    assert config["graphiti"]["topology"] == "one_graph_per_family"
+    for key in ("corpus", "sessions", "rubric"):
+        assert (ROOT / config[key]).is_file()

@@ -2021,6 +2021,15 @@ def build_manifest(
         manifest["cognee"] = (
             dict(cognee_block) if isinstance(cognee_block, Mapping) else {}
         )
+    if config.get("graphiti_file_sha256"):
+        manifest["graphiti_file_sha256"] = str(config["graphiti_file_sha256"])
+        manifest["graphiti_config_digest"] = str(
+            config.get("graphiti_config_digest") or ""
+        )
+        graphiti_block = config.get("graphiti")
+        manifest["graphiti"] = (
+            dict(graphiti_block) if isinstance(graphiti_block, Mapping) else {}
+        )
     if config.get("judge_enabled"):
         from .session_action_judge import judge_manifest_block
 
@@ -2202,7 +2211,7 @@ def aggregate_metrics(
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
     if (
-        arm in ("reme", "hindsight", "cognee", "ledgermind")
+        arm in ("reme", "hindsight", "cognee", "ledgermind", "graphiti")
         and memory_stats is not None
     ):
         # Additive reme split (finding F4): the guard's spent USD
