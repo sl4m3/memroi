@@ -31,8 +31,5 @@
   "scenarios": [
     "LF"
   ],
-  "workers": 4,
-  "ledgermind_shards": 4,
-  "reme_shards": 4,
-  "generation_concurrency": 50
+  "workers": 12
 }

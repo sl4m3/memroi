@@ -211,6 +211,13 @@ class ProviderQuotaLimiter:
     Worker parallelism is configured elsewhere and is never reduced here;
     when the provider quota is exhausted, acquiring a call waits for
     refilled tokens, so the quota is the bottleneck.
+
+    ``burst_cap`` optionally caps the RPM bucket below ``rpm`` (cap and
+    initial fill both use it, clamped to ``rpm``): the worst-case
+    number of attempts in any 60s window then becomes
+    ``burst_cap + rpm`` instead of ``2 * rpm``. Default ``None`` keeps
+    the historical behavior (bucket starts full at ``rpm``, cap is
+    ``rpm``) for direct callers/tests. TPM bucket is unchanged.
     """
 
     def __init__(
@@ -218,6 +225,7 @@ class ProviderQuotaLimiter:
         *,
         rpm: int | None = None,
         tpm: int | None = None,
+        burst_cap: int | None = None,
         clock: Any = time.monotonic,
         sleep: Any = time.sleep,
     ) -> None:
@@ -225,12 +233,21 @@ class ProviderQuotaLimiter:
             raise SessionActionError("provider_rpm must be positive")
         if tpm is not None and int(tpm) <= 0:
             raise SessionActionError("provider_tpm must be positive")
+        if burst_cap is not None and int(burst_cap) <= 0:
+            raise SessionActionError("burst_cap must be positive")
         self.rpm = int(rpm) if rpm is not None else None
         self.tpm = int(tpm) if tpm is not None else None
+        self.burst_cap = int(burst_cap) if burst_cap is not None else None
+        if self.rpm is not None and self.burst_cap is not None:
+            self._rpm_cap = float(min(self.burst_cap, self.rpm))
+        elif self.rpm is not None:
+            self._rpm_cap = float(self.rpm)
+        else:
+            self._rpm_cap = 0.0
         self._clock = clock
         self._sleep = sleep
         self._lock = threading.Lock()
-        self._rpm_tokens = float(self.rpm) if self.rpm else 0.0
+        self._rpm_tokens = self._rpm_cap
         self._tpm_tokens = float(self.tpm) if self.tpm else 0.0
         self._last_refill = float(self._clock())
 
@@ -246,7 +263,7 @@ class ProviderQuotaLimiter:
             return
         if self.rpm is not None:
             self._rpm_tokens = min(
-                float(self.rpm), self._rpm_tokens + elapsed * self.rpm / 60.0
+                self._rpm_cap, self._rpm_tokens + elapsed * self.rpm / 60.0
             )
         if self.tpm is not None:
             self._tpm_tokens = min(
@@ -278,12 +295,31 @@ class ProviderQuotaLimiter:
 
 def make_provider_quota_limiter(
     config: dict[str, Any],
+    *,
+    burst_cap: int | None = None,
 ) -> ProviderQuotaLimiter | None:
     rpm = config.get("provider_rpm")
     tpm = config.get("provider_tpm")
     if rpm is None and tpm is None:
         return None
-    return ProviderQuotaLimiter(rpm=rpm, tpm=tpm)
+    return ProviderQuotaLimiter(rpm=rpm, tpm=tpm, burst_cap=burst_cap)
+
+
+class _UnlimitedSemaphore:
+    """No-op semaphore for counting-only gates (no concurrency cap)."""
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        del blocking, timeout
+        return True
+
+    def release(self) -> None:
+        return None
+
+    def __enter__(self) -> "_UnlimitedSemaphore":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
 
 
 class GenerationGate:
@@ -295,12 +331,17 @@ class GenerationGate:
     guard reserves one call slot + settles the USD cost. Acquisition order
     is always semaphore -> guard.reserve() -> limiter.acquire() -> HTTP, so
     a rejected reserve never touches the limiter and never leaks a slot.
+
+    ``semaphore=None`` selects the counting-only unlimited mode: the
+    semaphore becomes a no-op (workers remain the sole parallelism
+    limiter) while guard reserve/settle and cost accounting stay intact.
+    Finite-semaphore behavior is unchanged.
     """
 
     def __init__(
         self,
         *,
-        semaphore: threading.BoundedSemaphore,
+        semaphore: threading.BoundedSemaphore | _UnlimitedSemaphore | None = None,
         limiter: ProviderQuotaLimiter | None,
         guard: BudgetGuard,
         input_rate: float = 0.0,
@@ -308,17 +349,21 @@ class GenerationGate:
         output_rate: float = 0.0,
         concurrency: int | None = None,
     ) -> None:
-        self.semaphore = semaphore
-        # Nominal slot count (e.g. generation_concurrency=50), exposed so
-        # callers such as the mem0 segment pool can size themselves to the
-        # same ceiling instead of inventing a second limit. The semaphore
-        # itself remains the enforcement point; when concurrency is not
-        # passed explicitly it is recovered from the semaphore's initial
-        # value (manual gates in tests construct the semaphore directly).
-        if concurrency is not None:
-            self.concurrency = int(concurrency)
+        if semaphore is None:
+            self.semaphore = _UnlimitedSemaphore()
+            self.concurrency = None
         else:
-            self.concurrency = getattr(semaphore, "_initial_value", None)
+            self.semaphore = semaphore
+            # Nominal slot count (e.g. generation_concurrency=50), exposed so
+            # callers such as the mem0 segment pool can size themselves to the
+            # same ceiling instead of inventing a second limit. The semaphore
+            # itself remains the enforcement point; when concurrency is not
+            # passed explicitly it is recovered from the semaphore's initial
+            # value (manual gates in tests construct the semaphore directly).
+            if concurrency is not None:
+                self.concurrency = int(concurrency)
+            else:
+                self.concurrency = getattr(semaphore, "_initial_value", None)
         self.limiter = limiter
         self.guard = guard
         self.input_rate = float(input_rate)
@@ -348,21 +393,46 @@ def _validated_generation_concurrency(value: Any) -> int:
 
 
 def make_generation_gate(
-    config: dict[str, Any], guard: BudgetGuard
+    config: dict[str, Any],
+    guard: BudgetGuard,
+    *,
+    unlimited: bool = False,
+    limiter: ProviderQuotaLimiter | None = None,
 ) -> GenerationGate | None:
+    """Build a gate from config, or a counting-only unlimited gate.
+
+    Finite mode (default, unchanged): reads ``generation_concurrency``
+    from config; absent/None returns None. Unlimited mode ignores any
+    config concurrency entirely and returns a gate whose semaphore
+    never blocks (guard reserve/settle and limiter still apply; an
+    explicitly passed shared ``limiter`` is reused as-is).
+    """
+
+    cached_rate = config.get("cached_input_rate_usd_per_million")
+    rates = {
+        "input_rate": float(config.get("input_rate_usd_per_million") or 0.0),
+        "cached_input_rate": (float(cached_rate) if cached_rate is not None else None),
+        "output_rate": float(config.get("output_rate_usd_per_million") or 0.0),
+    }
+    if unlimited:
+        return GenerationGate(
+            semaphore=None,
+            limiter=limiter
+            if limiter is not None
+            else make_provider_quota_limiter(config),
+            guard=guard,
+            **rates,
+        )
     value = config.get("generation_concurrency")
     if value is None:
         return None
     concurrency = _validated_generation_concurrency(value)
-    cached_rate = config.get("cached_input_rate_usd_per_million")
     return GenerationGate(
         semaphore=threading.BoundedSemaphore(concurrency),
         limiter=make_provider_quota_limiter(config),
         guard=guard,
-        input_rate=float(config.get("input_rate_usd_per_million") or 0.0),
-        cached_input_rate=(float(cached_rate) if cached_rate is not None else None),
-        output_rate=float(config.get("output_rate_usd_per_million") or 0.0),
         concurrency=concurrency,
+        **rates,
     )
 
 
@@ -1039,13 +1109,6 @@ class OpenAICompatibleChatProvider:
 
     def close(self) -> None:
         return None
-
-
-def build_budget_guard(config: dict[str, Any]) -> BudgetGuard:
-    return BudgetGuard(
-        max_calls=int(config.get("max_calls") or 0),
-        budget_cap_usd=float(config.get("budget_cap_usd") or 0.0),
-    )
 
 
 def create_chat_provider(

@@ -28,8 +28,5 @@
   "top_k": 8,
   "budget_cap_usd": 3.0,
   "mock_reject_probe_ids": [],
-  "workers": 4,
-  "ledgermind_shards": 4,
-  "reme_shards": 4,
-  "generation_concurrency": 50
+  "workers": 12
 }

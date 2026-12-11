@@ -75,18 +75,35 @@ from harness.ledgermind_backend import (  # noqa: E402
     validate_ledgermind_config,
 )
 from harness.ledgermind_server import LedgerMindLocalServer  # noqa: E402
+from harness.metering_proxy import GatewayProxy, MeteringProxy  # noqa: E402
 from harness.reme_backend import (  # noqa: E402
     REME_INGEST_FORMAT,
     REME_RENDER_DEVIATION,
     RemeBackend,
     build_codex_transcript,
+    resolve_secret,
     validate_reme_config,
 )
+from harness.hindsight_backend import (  # noqa: E402
+    HINDSIGHT_INGEST_FORMAT,
+    HINDSIGHT_RENDER_DEVIATION,
+    HindsightBackend,
+    validate_hindsight_config,
+)
+from harness.hindsight_server import HindsightServer  # noqa: E402
+from harness.cognee_backend import (  # noqa: E402
+    COGNEE_INGEST_FORMAT,
+    COGNEE_RENDER_DEVIATION,
+    CogneeBackend,
+    validate_cognee_config,
+)
+from harness.cognee_server import CogneeServer  # noqa: E402
 from harness.reme_server import RemeShardServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
     GenerationGate,
     ProviderError,
+    ProviderQuotaLimiter,
     create_chat_provider,
     make_generation_gate,
     make_provider_quota_limiter,
@@ -103,6 +120,8 @@ VALID_ARMS = (
     "mem0_oss",
     "ledgermind",
     "reme",
+    "hindsight",
+    "cognee",
 )
 LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
@@ -127,7 +146,6 @@ DEFAULTS: dict[str, Any] = {
     "memory_injection_budget_tokens": MEMORY_INJECTION_TOKEN_BUDGET,
     "max_actions": DEFAULT_MAX_ACTIONS,
     "workers": 1,
-    "generation_concurrency": None,
     "max_output_tokens": 4096,
     "reasoning_effort": None,
     "agent_reasoning_effort": None,
@@ -170,6 +188,8 @@ DEFAULTS: dict[str, Any] = {
     "ledgermind_hook_sha256": "",
     "ledgermind_core_sha256": "",
     "ledgermind": {},
+    # None = derive effective shards from workers (see *_shards_of);
+    # an explicit value in a config is accepted as an override.
     "ledgermind_shards": None,
     "_ledgermind_config": None,
     "reme_file": None,
@@ -180,6 +200,21 @@ DEFAULTS: dict[str, Any] = {
     "reme": {},
     "reme_shards": None,
     "_reme_config": None,
+    "hindsight_file": None,
+    "hindsight_file_sha256": "",
+    "hindsight_config_digest": "",
+    "hindsight_plugin_sha256": "",
+    "hindsight_image_digest": "",
+    "hindsight_database_digest": "",
+    "hindsight": {},
+    "_hindsight_config": None,
+    "cognee_file": None,
+    "cognee_file_sha256": "",
+    "cognee_config_digest": "",
+    "cognee_plugin_sha256": "",
+    "cognee_image_digest": "",
+    "cognee": {},
+    "_cognee_config": None,
 }
 
 
@@ -227,26 +262,19 @@ def load_config(path: str | Path) -> dict[str, Any]:
         config["provider_file_sha256"] = digest_file(provider_path)
     config.update(overlay)
     canonicalize_token_file_key(config)
-    # Live runs must declare non-null workers/generation_concurrency/budget_cap_usd in the scenario file itself (missing or null is rejected) — no silent DEFAULTS for cost/throughput choices.
+    # Legacy scenario knob, retired: generation_concurrency is ignored
+    # wherever it still appears (never validated, never wired into a
+    # limit). Workers are the sole parallelism knob now.
+    config.pop("generation_concurrency", None)
+    # Live runs must declare non-null workers/budget_cap_usd in the scenario file itself (missing or null is rejected) — no silent DEFAULTS for cost/throughput choices.
     if str(config.get("mode")) == "live":
-        for key in ("workers", "generation_concurrency", "budget_cap_usd"):
+        for key in ("workers", "budget_cap_usd"):
             if overlay.get(key) is None:
                 raise SessionActionError(
                     f"live config must explicitly set {key} in the scenario file"
                 )
-        if (
-            "ledgermind" in (config.get("arms") or [])
-            and overlay.get("ledgermind_shards") is None
-        ):
-            raise SessionActionError(
-                "live config with ledgermind arm must explicitly set "
-                "ledgermind_shards in the scenario file"
-            )
-        if "reme" in (config.get("arms") or []) and overlay.get("reme_shards") is None:
-            raise SessionActionError(
-                "live config with reme arm must explicitly set "
-                "reme_shards in the scenario file"
-            )
+        # No *_shards declaration gate: effective shard counts derive
+        # from workers (see _ledgermind_shards_of/_reme_shards_of).
         if overlay.get("judge_enabled") is not True:
             raise SessionActionError(
                 "live scoring must be semantic judge (judge_enabled=true in the "
@@ -373,11 +401,23 @@ def load_config(path: str | Path) -> dict[str, Any]:
             },
             "extraction_accounting": (
                 "extraction runs inside LedgerMind Core beyond the memroi "
-                "GenerationGate; rounds counted via BudgetGuard reserve, "
-                "tokens/cost from provider telemetry when available, else "
-                "rounds_counted_tokens_unmetered; Core-side "
-                "generation_concurrency throttles extraction (RPM risk "
-                "noted in metrics)"
+                "GenerationGate; rounds counted via BudgetGuard reserve; "
+                "money sources disjoint by transport: muse generation "
+                "settled telescopically from the ledgermind-core gateway "
+                "route ledger (baseline0 pinned before the first shard "
+                "start so driver probes are included; arm-end "
+                "reconciliation settled == final_snapshot - baseline0), "
+                "jev resolution-decision egress pinned in the product "
+                "(endpoint typesafe/jev-1.14 via openrouter_decisions) "
+                "bypasses the gateway/RPM bucket by design and is booked "
+                "from provider-telemetry reported_cost only, final "
+                "telemetry drain in backend close(); extraction_cost_usd "
+                "= muse settled + jev; embeddings local $0 with "
+                "usage_unknown tokens not invented; status "
+                "metered_gateway_jev_telemetry only when the telescope "
+                "reconciles, else rounds_counted_tokens_unmetered; "
+                "Core-side generation_concurrency throttles extraction "
+                "(RPM risk noted in metrics)"
             ),
         }
     # The ReMe template is measured run configuration, read only from
@@ -456,20 +496,223 @@ def load_config(path: str | Path) -> dict[str, Any]:
             },
             "deviations": [
                 "searchLimit=8 (plugin default 5), parity with top_k=8",
-                "autoMemoryInterval=5 (product default from config.example.json @v0.4.2.3); stage barrier force-flushes via native SessionStart and waits for queue receipts",
+                "autoMemoryInterval=1: host submits rounds one by one through the hook without waiting for agent processing (detached async Stop; rounds are not glued into batches and the host does not serialize processing — the service/core processes as the product does, asynchronously); stage barrier force-flushes via native SessionStart and waits for queue receipts",
                 "timezone=UTC in plugin config and service TZ (plugin default Asia/Shanghai)",
                 "UserPromptSubmit fired during seeding replay; additionalContext discarded",
                 "probe-fork uses recall-only plugin config (autoMemoryEnabled=false, autoRecall=true) and no Stop",
-                "host transcript is Codex JSONL: first user text verbatim, intermediate assistant texts as phase=commentary (excluded by the product's own filter), final assistant text as phase=final_answer; system and tool content are never rendered",
+                "host transcript is Codex JSONL: first user text verbatim, intermediate assistant texts as phase=commentary (excluded by the pinned product capture), final assistant text as phase=final_answer; tool calls/results are rendered as native rollout twins (FunctionCall/FunctionCallOutput + function_call/function_call_output) but ignored by the pinned ReMe capture product-side; system messages are never rendered",
                 "final text rule: the host declares the last assistant text final (phase=final_answer, verbatim, regardless of tool calls in that message or tool results after it in the segment — no fabricated text); a mid-turn checkpoint interrupts the turn manually (Stop with the last assistant message as-is, verbatim) and the session continues, and part2 re-seals the full boundary turn verbatim; intermediate assistant texts render as phase=commentary and are excluded by the product",
                 "extraction runs inside the ReMe service beyond memroi GenerationGate; counted via metering proxy, BudgetGuard.reserve per capture + record_cost settle",
                 "embedding: hybrid 2048d Nemotron via metering proxy (phase-0 G1 verified: proxy base_url accepted, vector+keyword scores in recall)",
                 "one fresh /data workspace per family via container recreation; service calls from harness are observational only (health_check/status/app_config)",
                 "barrier settle_s is sustained queue-empty + health-chunk-stable + proxy-quiet (phase-0 G2: index watcher debounce/poll ~5s each; job_status does not list auto_memory executions)",
                 "embedding token counts are estimated from request inputs when the upstream returns no usage object (Nemotron endpoint returns none; USD stays 0)",
-                "async Stop delivery is detached exactly as the host's async hook (no per-segment wait; tracked processes reaped at the stage barrier, whose SessionStart flush also covers deliveries that skipped on the script writer lock or held below the batch interval)",
+                "async Stop delivery is detached exactly as the host's async hook (submission does not wait for processing; tracked processes reaped at the stage barrier, whose SessionStart flush also covers deliveries that skipped on the script writer lock)",
                 "as_llm stream=false + parameters.max_tokens=16384 + temperature=0.0 (service defaults stream=true, max_tokens=65536): transport/accounting knobs so the metering proxy can count usage deterministically (phase-0 G3); same paid model/endpoint and tool-calling loop, no feature removed",
                 "no reranker stage: the v0.4.2.3 tag schema has no rerank component or search rerank parameters (reme/config/default.yaml search_step: vector_weight/candidate_multiplier/expand_links/max_links_per_direction only); hybrid vector+BM25 RRF is the product's full retrieval",
+            ],
+        }
+    # The Hindsight template is measured run configuration, read only
+    # from the scenario overlay (same pattern as reme_file). Secret
+    # values are never stored here — only env names/token-file refs;
+    # the metering proxy resolves them in memory at server start.
+    config["hindsight_file"] = overlay.get("hindsight_file")
+    config["hindsight_file_sha256"] = ""
+    config["hindsight_config_digest"] = ""
+    config["hindsight_plugin_sha256"] = ""
+    config["hindsight_image_digest"] = ""
+    config["hindsight_database_digest"] = ""
+    config["hindsight"] = {}
+    config.pop("_hindsight_config", None)
+    if config["hindsight_file"] is not None:
+        hindsight_ref = config["hindsight_file"]
+        if not isinstance(hindsight_ref, str) or not hindsight_ref.strip():
+            raise SessionActionError("hindsight_file must be a non-empty string")
+        hindsight_path = _resolve_sidecar_file(hindsight_ref, path, "hindsight_file")
+        resolved_hindsight = validate_hindsight_config(
+            load_json(hindsight_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+            run_model=str(config.get("model") or "") or None,
+        )
+        config["hindsight_file"] = hindsight_ref
+        config["_hindsight_config"] = resolved_hindsight
+        config["hindsight_file_sha256"] = digest_file(hindsight_path)
+        config["hindsight_config_digest"] = digest_json(
+            resolved_hindsight.redacted_dict()
+        )
+        config["hindsight_image_digest"] = resolved_hindsight.image_digest
+        config["hindsight_database_digest"] = resolved_hindsight.database_digest
+        plugin_pins = {
+            "package": resolved_hindsight.plugin_package,
+            "version": resolved_hindsight.plugin_version,
+            "tarball_sha256": resolved_hindsight.tarball_sha256,
+            "plugin_json_sha256": resolved_hindsight.plugin_json_sha256,
+            "hooks_json_sha256": resolved_hindsight.hooks_json_sha256,
+            "entrypoint_sha256": dict(resolved_hindsight.entrypoint_sha256),
+            "node": resolved_hindsight.node,
+        }
+        config["hindsight_plugin_sha256"] = digest_json(plugin_pins)
+        config["hindsight"] = {
+            "render_deviation": HINDSIGHT_RENDER_DEVIATION,
+            "ingest_format": HINDSIGHT_INGEST_FORMAT,
+            "image": resolved_hindsight.image_ref,
+            "database": resolved_hindsight.database_ref,
+            "vector_extension": resolved_hindsight.vector_extension,
+            "plugin": {
+                "package": resolved_hindsight.plugin_package,
+                "version": resolved_hindsight.plugin_version,
+                "tarball_sha256": resolved_hindsight.tarball_sha256,
+                "plugin_json_sha256": resolved_hindsight.plugin_json_sha256,
+                "hooks_json_sha256": resolved_hindsight.hooks_json_sha256,
+                "entrypoint_sha256": dict(resolved_hindsight.entrypoint_sha256),
+                "entrypoints": dict(resolved_hindsight.entrypoints),
+                "node": resolved_hindsight.node,
+                "root": resolved_hindsight.plugin_root,
+            },
+            "probe_read_path": "plugin_hook_fork_recall_only",
+            "part2_format": "full_round",
+            "part2_asymmetry": (
+                "hindsight part2 = full boundary round; the plugin's "
+                "append-only session write-back then stores the "
+                "opening user turn twice in the retained document "
+                "(measured in phase 0) vs mem0 clean split; source "
+                "messages identical"
+            ),
+            "topology": "one_server",
+            "metering": {
+                "status": "metered_proxy",
+                "llm_model": resolved_hindsight.llm_model,
+                "embedding_model": resolved_hindsight.embedding_model,
+                "embedding_dimensions": resolved_hindsight.embedding_dimensions,
+                "rates_usd_per_million": {
+                    "input": float(config.get("input_rate_usd_per_million") or 0.0),
+                    "cached_input": float(
+                        config.get("cached_input_rate_usd_per_million") or 0.0
+                    ),
+                    "output": float(config.get("output_rate_usd_per_million") or 0.0),
+                },
+                "embedding_cost_usd_per_million": 0.0,
+            },
+            "deviations": [
+                "dialogue-only post-filter: commentary/tool records are dropped before the plugin sees the transcript (the plugin itself retains commentary texts and tool-call action lines; system/tool-result texts never reach it either way)",
+                "seed UserPromptSubmit fires with autoInject=none (the plugin default reflect would spend an LLM call per round on an injection the replay discards)",
+                "probe-fork uses autoInject=reflect (the pinned plugin 0.9.1 product default: server-side synthesis over the bank, exactly as on the owner's machine with the plugin installed; retry4's recall probe was a non-default ablation, superseded) with recallOptions types=[world,observation,experience], budget=mid, max_tokens=8192 (recallOptions apply on the plugin's reflect-fallback recall path; plugin default recalls observations only at low budget and misses world-only facts — measured in phase 0); fork-only latency accommodation: product default reflectTimeoutMs=15s is sized for a fast cloud, but the muse upstream here takes 2-10s per call times agent iterations, so synthesis over full banks timed out into the observations fallback in retry5 (superseded) — the fork sets reflectTimeoutMs=240000 (240s) and the harness raises only the fork UserPromptSubmit hook timeout to 300s; reflect mode unchanged, seeding timeouts unchanged",
+                "probe-fork never spawns Stop: writeTools=true (pinned-plugin product default), manageBankConfig=false; seed manageBankConfig=true configures the bank at SessionStart and seed writeTools=true too; seeding keeps autoInject=none (replay without a live agent) with autoSeed/git/survey off (no pre-existing git history/past sessions in the fork to import, past-session import would double-retain the transcript rounds, a survey spawn would bypass the gateway and make money unaccountable — on the owner's real machine seeding works for real, in the benchmark the bank starts empty for every arm alike)",
+                "pageTriggerType=manual: no cron page refreshes mutate the bank during a run",
+                "background seeding disabled verbatim in every synthesized plugin config (autoSeed=false, gitIngest=none, codebaseSurvey=false, surveyRefreshCommits=0) and --import-conversations is never used: dialogue-only ingest invariant (negative marker tests + positive git control in phase 0)",
+                "autoUpdate=false and the pinned plugin runtime copy is used offline; no live npx install in the run",
+                "server mode self-hosted against the pinned local slim image only; cloud and daemon plugin modes are never used and no MCP server is registered in the harness (hook entrypoints only, no MCP tool calls)",
+                "reranker=rrf: no reranker model is loaded (deviation from the product default local reranker; a local model would be a second model copy in the contour)",
+                "embeddings go through the metering route to the local 127.0.0.1:8766 Nemotron (2048d); the proxy normalizes embedding encoding_format base64->float on that leg only (measured phase-0 G4 incompatibility, flagged per-row in the ledger as encoding_format_rewritten)",
+                'gateway on the hindsight route only normalizes tool_choice (required/none/named function choice -> auto) on the LLM leg: the Meta upstream supports only "auto" for tool_choice and answers 400 otherwise (measured: the pinned server\'s reflect agent sends tools with tool_choice="required"; the server retried the 400s and the plugin\'s reflect timeout degraded the probe to the recall fallback); the rewrite is flagged per-row in the ledger as tool_choice_rewritten/tool_choice_original (original value as a string or compact JSON) and every other route forwards bodies byte-for-byte; this extends the same route-scoped proxy normalization as encoding_format above',
+                "database is external pinned PostgreSQL with pgvectorscale/DiskANN (plain pgvector HNSW caps at 2000 dims < 2048 — measured phase-0 G5)",
+                "barrier = plugin cursor receipts (per-id status) + retain/batch_retain/consolidation completed (per-bank pending listing, non-terminal client filter) + health + per-bank signature stable for settle_s — no global proxy-quiet condition, because the shared route stays busy with sibling families legitimately — with at most one idempotent Stop flush per incomplete signature and only when cursor receipts are missing/incomplete; never canary-search",
+                "one server for the run with one bank per family (memroi-hs-{run_token}-{scenario_id}); extraction/consolidation run inside the Hindsight server beyond memroi GenerationGate, counted via the /hindsight/ metering route (BudgetGuard.reserve per capture + record_cost settle)",
+                "startup LLM connection-check skipped (HINDSIGHT_API_SKIP_LLM_VERIFICATION=true): the product's metered verification call outside any family stage would break ledger==extraction reconciliation (measured in phase-5 smoke); server preflight (health/version/embedding probe) still gates the run",
+                "timezone=UTC in plugin configs and server TZ",
+            ],
+        }
+    # The Cognee template is measured run configuration, read only
+    # from the scenario overlay (same pattern as hindsight_file).
+    # Secret values are never stored here — only env names/token-file
+    # refs; the metering proxy resolves them in memory at server
+    # start, and the per-run server auth password is generated by the
+    # server module (never persisted in config/manifest).
+    config["cognee_file"] = overlay.get("cognee_file")
+    config["cognee_file_sha256"] = ""
+    config["cognee_config_digest"] = ""
+    config["cognee_plugin_sha256"] = ""
+    config["cognee_image_digest"] = ""
+    config["cognee"] = {}
+    config.pop("_cognee_config", None)
+    if config["cognee_file"] is not None:
+        cognee_ref = config["cognee_file"]
+        if not isinstance(cognee_ref, str) or not cognee_ref.strip():
+            raise SessionActionError("cognee_file must be a non-empty string")
+        cognee_path = _resolve_sidecar_file(cognee_ref, path, "cognee_file")
+        resolved_cognee = validate_cognee_config(
+            load_json(cognee_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+            run_model=str(config.get("model") or "") or None,
+        )
+        config["cognee_file"] = cognee_ref
+        config["_cognee_config"] = resolved_cognee
+        config["cognee_file_sha256"] = digest_file(cognee_path)
+        config["cognee_config_digest"] = digest_json(resolved_cognee.redacted_dict())
+        config["cognee_image_digest"] = resolved_cognee.image_digest
+        cognee_plugin_pins = {
+            "package": resolved_cognee.plugin_package,
+            "version": resolved_cognee.plugin_version,
+            "commit": resolved_cognee.plugin_commit,
+            "tarball_sha256": resolved_cognee.tarball_sha256,
+            "plugin_json_sha256": resolved_cognee.plugin_json_sha256,
+            "hooks_json_sha256": resolved_cognee.hooks_json_sha256,
+            "entrypoint_sha256": dict(resolved_cognee.entrypoint_sha256),
+            "runtime": resolved_cognee.runtime,
+        }
+        config["cognee_plugin_sha256"] = digest_json(cognee_plugin_pins)
+        config["cognee"] = {
+            "render_deviation": COGNEE_RENDER_DEVIATION,
+            "ingest_format": COGNEE_INGEST_FORMAT,
+            "image": resolved_cognee.image_ref,
+            "plugin": {
+                "package": resolved_cognee.plugin_package,
+                "version": resolved_cognee.plugin_version,
+                "commit": resolved_cognee.plugin_commit,
+                "tarball_sha256": resolved_cognee.tarball_sha256,
+                "plugin_json_sha256": resolved_cognee.plugin_json_sha256,
+                "hooks_json_sha256": resolved_cognee.hooks_json_sha256,
+                "entrypoint_sha256": dict(resolved_cognee.entrypoint_sha256),
+                "entrypoints": dict(resolved_cognee.entrypoints),
+                "runtime": resolved_cognee.runtime,
+                "root": resolved_cognee.plugin_root,
+            },
+            "probe_read_path": "plugin_hook_fork_recall_only",
+            "part2_format": "full_round",
+            "part2_asymmetry": (
+                "cognee part2 = full boundary round; the plugin stores "
+                "the paired QA entry per Stop and a trace entry per "
+                "completed tool pair via PostToolUse, so the opening "
+                "user turn and its completed tool traces are stored "
+                "twice in the session (part1 fragment pair + "
+                "full-round pair; server improve watermark dedups "
+                "persist by content hash) vs mem0 clean split; "
+                "source messages identical"
+            ),
+            "topology": "one_server",
+            "metering": {
+                "status": "metered_proxy",
+                "llm_model": resolved_cognee.llm_model,
+                "embedding_model": resolved_cognee.embedding_model,
+                "embedding_dimensions": resolved_cognee.embedding_dimensions,
+                "rates_usd_per_million": {
+                    "input": float(config.get("input_rate_usd_per_million") or 0.0),
+                    "cached_input": float(
+                        config.get("cached_input_rate_usd_per_million") or 0.0
+                    ),
+                    "output": float(config.get("output_rate_usd_per_million") or 0.0),
+                },
+                "embedding_cost_usd_per_million": 0.0,
+            },
+            "deviations": [
+                "native Codex hook ingest (the former dialogue-only benchmark contract is lifted for this arm by owner decision): per round the harness fires UserPromptSubmit lookup+store, then a detached PostToolUse for every completed tool call/result pair in source order (plugin capture policy, sanitize and caps apply inside the plugin as in real Codex life), then a detached Stop with the final assistant text; intermediate commentary and system/developer texts are not fed because no native hook carries them (Stop sees only last_assistant_message, PostToolUse only completed tool pairs), and orphan tool results / calls without a result in the segment are not emitted (counted as dropped)",
+                "case C delayed cognify: per-round Stop writes the session cache only; the permanent graph learns each stage through the plugin manual session sync (sync-session-to-graph improve submit) issued by the stage barrier; the server improve is watermark-incremental per session",
+                "seed UserPromptSubmit lookup fires and its injection is discarded (the pinned plugin has no off switch for the lookup hook; the spend is embedding-only)",
+                "probe-fork is recall-only: SessionStart + UserPromptSubmit lookup with COGNEE_PLUGIN_RECALL_MODE=pinned, no prompt store and no Stop ever spawned; the fork uses its own host session id so it cannot read the seed session cache",
+                "recall shaping: the plugin lookup returns only_context HYBRID_COMPLETION text; the harness strips the status/header/credit preamble, splits [dataset <name>]-marked passages into items, caps at top_k=8 and packs whole items into memory_injection_budget_tokens=4096",
+                "plugin top_k is hardcoded to 5 in the pinned lookup hook (measured phase 0): the canonical cap of 8 therefore never binds above the plugin's own 5 — host-side cap applied anyway",
+                "plugin recall trim stays at product defaults as in real Codex life (passage 2000 chars / context 12000 chars / top_k 5): the harness sets no COGNEE_RECALL_PASSAGE_CHARS / COGNEE_RECALL_CONTEXT_CHARS overrides and does not reconfigure the plugin trim",
+                "plugin-native capture caps counted per segment (prompt_truncated >4000 chars, assistant_truncated >8000 bytes; corpus-wide measured in phase 0: 1 user segment over the prompt cap, 0 assistant over the byte cap); tool params are capped per-field at 4000 bytes and tool returns at 8000 bytes natively inside the plugin (tool_fed counts fed PostToolUse events; tool_stored/tool_buffered/tool_dropped_by_policy are harvested from the plugin hook.log)",
+                "embeddings via the /cognee/ metering route to the local 127.0.0.1:8766 Nemotron (openai_compatible, 2048d); the pinned engine sends encoding_format=float itself, so no proxy-side normalization on this route (phase-0 G2 ledger proof)",
+                "server auth ON locally (ENABLE_BACKEND_ACCESS_CONTROL=true with a per-run generated default-user password): phase-0 G3 measured that dataset isolation does not hold with access control off on the pinned server; loopback only, password never persisted outside the server env file",
+                "reranker mode none_on_pin: the pinned server has no reranker provider (no local reranker model is loaded; the vLLM reranker on 8768 is untouched)",
+                "HF_HUB_OFFLINE=1 in the server env: the pinned tokenizer resolver otherwise attempts a huggingface.co lookup for the embedding tokenizer at startup",
+                "one server for the run with one dataset per family (memroi-cog-{run_token}-{scenario_id}); DATASET_QUEUE_MAX_CONCURRENT bounds concurrent dataset pipelines (no WORKER_POOLS knob exists on the pin); extraction/improve run inside the Cognee server beyond memroi GenerationGate, counted via the /cognee/ metering route (BudgetGuard.reserve per capture + record_cost settle)",
+                "barrier = this dataset's improve receipt (pipeline-runs operation succeeded after the sync submit) + dataset status COMPLETED stable for settle_s + health + no live writers of this family — no global proxy-quiet condition and no canary search; a re-sync flush only when the receipt is missing (never while processing), at most once per signature",
+                "pinned runtime copy used offline: the plugin is pinned by git commit + entrypoint sha256 (no semver tag exists for the codex plugin; the marketplace tracks main per-commit) and is never installed or updated at run time; no MCP server is registered in the harness (hook entrypoints only, no MCP tool calls, no direct remember/recall calls)",
+                "server mode self-hosted against the pinned local image only (cognee/cognee:1.6.10 by digest); Cognee Cloud is never used",
+                "timezone=UTC in hook env and server TZ",
+                "detached plugin watchers (exit/idle) are terminated at backend close so no post-run improve fires after the server closes",
             ],
         }
     # Semantic-judge settings are measured run configuration, read only
@@ -539,7 +782,6 @@ def load_config(path: str | Path) -> dict[str, Any]:
     config["language"] = str(config["language"])
     config["max_actions"] = int(config["max_actions"])
     config["workers"] = _workers_of(config)
-    config["generation_concurrency"] = _generation_concurrency_of(config)
     config["ledgermind_shards"] = _ledgermind_shards_of(config)
     config["reme_shards"] = _reme_shards_of(config)
     config["max_output_tokens"] = int(config["max_output_tokens"])
@@ -597,31 +839,33 @@ def _workers_of(config: Mapping[str, Any]) -> int:
     return int(value)
 
 
-def _generation_concurrency_of(config: Mapping[str, Any]) -> int | None:
-    value = config.get("generation_concurrency")
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise SessionActionError("generation_concurrency must be a positive integer")
-    return int(value)
+def _ledgermind_shards_of(config: Mapping[str, Any]) -> int:
+    """Effective ledgermind shard count.
 
+    Single-knob rule: shards derive from ``workers`` (shipped
+    configs declare no ``ledgermind_shards`` key). An explicit
+    ``ledgermind_shards`` value, when present (legacy/tmp configs,
+    in-memory tests), is accepted as an override and validated.
+    Offline configs without workers derive 1 via ``_workers_of``.
+    """
 
-def _ledgermind_shards_of(config: Mapping[str, Any]) -> int | None:
     value = config.get("ledgermind_shards")
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise SessionActionError("ledgermind_shards must be a positive integer")
-    return int(value)
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise SessionActionError("ledgermind_shards must be a positive integer")
+        return int(value)
+    return _workers_of(config)
 
 
-def _reme_shards_of(config: Mapping[str, Any]) -> int | None:
+def _reme_shards_of(config: Mapping[str, Any]) -> int:
+    """Effective reme shard count; same derivation as ledgermind."""
+
     value = config.get("reme_shards")
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise SessionActionError("reme_shards must be a positive integer")
-    return int(value)
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise SessionActionError("reme_shards must be a positive integer")
+        return int(value)
+    return _workers_of(config)
 
 
 def validate_config(config: Mapping[str, Any]) -> None:
@@ -641,8 +885,7 @@ def validate_config(config: Mapping[str, Any]) -> None:
             )
     if "ledgermind" in config["arms"]:
         if config.get("ledgermind_shards") is not None:
-            # Strict type (bool/str/0 rejected) — same rule as
-            # generation_concurrency below.
+            # Strict type (bool/str/0 rejected).
             _ledgermind_shards_of(config)
         if not config.get("_ledgermind_config"):
             raise SessionActionError(
@@ -675,15 +918,41 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "and inference services); offline is allowed only with a "
                 "test _reme_server_factory or _reme_backend_factory seam"
             )
+    if "hindsight" in config["arms"]:
+        if not config.get("_hindsight_config"):
+            raise SessionActionError(
+                "hindsight arm requires hindsight_file with a resolvable "
+                "hindsight config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_hindsight_server_factory")
+            or config.get("_hindsight_backend_factory")
+        ):
+            raise SessionActionError(
+                "hindsight arm requires live mode (Hindsight server, "
+                "plugin hook entrypoints and inference services); "
+                "offline is allowed only with a test "
+                "_hindsight_server_factory or _hindsight_backend_factory seam"
+            )
+    if "cognee" in config["arms"]:
+        if not config.get("_cognee_config"):
+            raise SessionActionError(
+                "cognee arm requires cognee_file with a resolvable cognee config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_cognee_server_factory")
+            or config.get("_cognee_backend_factory")
+        ):
+            raise SessionActionError(
+                "cognee arm requires live mode (Cognee server, plugin "
+                "hook entrypoints and inference services); offline is "
+                "allowed only with a test _cognee_server_factory or "
+                "_cognee_backend_factory seam"
+            )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
     if _workers_of(config) < 1:
         raise SessionActionError("workers must be >= 1")
-    if (
-        _generation_concurrency_of(config) is not None
-        and _generation_concurrency_of(config) < 1
-    ):
-        raise SessionActionError("generation_concurrency must be >= 1")
     if (
         config["context_budget_tokens"] <= 0
         or config["memory_injection_budget_tokens"] <= 0
@@ -959,6 +1228,10 @@ def _make_mem0_backend(
 # and the backend never uses the procedural-memory path. K=1 is taken
 # from that proof, and the E2 smoke re-measures the live ratio before
 # the full run.
+# Extraction generations draw on the guard through the counting-only
+# (unlimited) mem0 gate: one reserve per generation, K=1 per add
+# (see _MEM0_CALLS_PER_ADD_RESERVE proof above in git history: the
+# sync Memory.add path calls llm.generate_response exactly once).
 _MEM0_CALLS_PER_ADD_RESERVE = 1
 
 
@@ -1227,6 +1500,187 @@ def reme_work_root(
 
 
 def _reme_rates(config: Mapping[str, Any]) -> dict[str, float]:
+    return {
+        "input": float(config.get("input_rate_usd_per_million") or 0.0),
+        "cached_input": float(config.get("cached_input_rate_usd_per_million") or 0.0),
+        "output": float(config.get("output_rate_usd_per_million") or 0.0),
+    }
+
+
+_HINDSIGHT_PART2_FULL_ROUND = True
+
+_COGNEE_PART2_FULL_ROUND = True
+
+
+def _hindsight_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Hindsight family plan (thin wrapper over ``_scenario_families``)."""
+
+    return _scenario_families(jobs, part2_full_round=_HINDSIGHT_PART2_FULL_ROUND)
+
+
+def _hindsight_expected_captures(
+    config: Mapping[str, Any], families: list[dict[str, Any]]
+) -> int:
+    """Offline expected capture count for the hindsight family plan.
+
+    Same completeness rule as the other Codex-transcript arms: a
+    segment captures iff its rendering is complete (user + final
+    pair, final = last assistant text verbatim).
+    """
+
+    if config.get("_hindsight_config") is None:
+        return 0
+    total = 0
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                _records, _user, _final, complete, _dropped = build_codex_transcript(
+                    record["messages"],
+                    turn_id=str(record["round_id"]),
+                    session_id="",
+                    base_ts=0.0,
+                )
+                if complete:
+                    total += 1
+    return total
+
+
+def _update_hindsight_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_captures: int,
+) -> None:
+    """Record the continuous family plan in ``config["hindsight"]["continuous"]``."""
+
+    block = config.get("hindsight") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "hindsight-bank:{scenario_id}",
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "part2_format": "full_round",
+        "part2_asymmetry": (
+            "hindsight part2 = full boundary round; the plugin's "
+            "append-only session write-back then stores the opening "
+            "user turn twice in the retained document (measured in "
+            "phase 0) vs mem0 clean split; source messages identical"
+        ),
+        "expected_captures": int(expected_captures),
+        "calls_per_capture_reserve": 1,
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def hindsight_work_root(config: Mapping[str, Any], arm: str) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "hindsight_work"
+
+
+def _hindsight_rates(config: Mapping[str, Any]) -> dict[str, float]:
+    return {
+        "input": float(config.get("input_rate_usd_per_million") or 0.0),
+        "cached_input": float(config.get("cached_input_rate_usd_per_million") or 0.0),
+        "output": float(config.get("output_rate_usd_per_million") or 0.0),
+    }
+
+
+def _cognee_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cognee family plan (thin wrapper over ``_scenario_families``)."""
+
+    return _scenario_families(jobs, part2_full_round=_COGNEE_PART2_FULL_ROUND)
+
+
+def _cognee_expected_captures(
+    config: Mapping[str, Any], families: list[dict[str, Any]]
+) -> int:
+    """Offline expected capture count for the cognee family plan.
+
+    Same completeness rule as the other Codex-transcript arms: a
+    segment captures iff its rendering is complete (user + final
+    pair, final = last assistant text verbatim).
+    """
+
+    if config.get("_cognee_config") is None:
+        return 0
+    total = 0
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                _records, _user, _final, complete, _dropped = build_codex_transcript(
+                    record["messages"],
+                    turn_id=str(record["round_id"]),
+                    session_id="",
+                    base_ts=0.0,
+                )
+                if complete:
+                    total += 1
+    return total
+
+
+def _update_cognee_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_captures: int,
+) -> None:
+    """Record the continuous family plan in ``config["cognee"]["continuous"]``."""
+
+    block = config.get("cognee") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "cognee-dataset:{scenario_id}",
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "part2_format": "full_round",
+        "part2_asymmetry": (
+            "cognee part2 = full boundary round; the plugin stores "
+            "the paired QA entry per Stop and a trace entry per "
+            "completed tool pair via PostToolUse, so the opening "
+            "user turn and its completed tool traces are stored "
+            "twice in the session (part1 fragment pair + "
+            "full-round pair; server improve watermark dedups "
+            "persist by content hash) vs mem0 clean split; "
+            "source messages identical"
+        ),
+        "expected_captures": int(expected_captures),
+        "calls_per_capture_reserve": 1,
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def cognee_work_root(config: Mapping[str, Any], arm: str) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "cognee_work"
+
+
+def _cognee_rates(config: Mapping[str, Any]) -> dict[str, float]:
     return {
         "input": float(config.get("input_rate_usd_per_million") or 0.0),
         "cached_input": float(config.get("cached_input_rate_usd_per_million") or 0.0),
@@ -1574,6 +2028,8 @@ def _make_reme_server(
     run_token: str,
     shard_index: int,
     workdir: str | Path | None = None,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
 ) -> Any:
     factory = config.get("_reme_server_factory")
     if workdir is None:
@@ -1584,6 +2040,8 @@ def _make_reme_server(
             "shard_index": shard_index,
             "workdir": workdir,
             "run_token": run_token,
+            "limiter": limiter,
+            "gateway": gateway,
         }
         try:
             parameters = list(inspect.signature(factory).parameters.values())
@@ -1608,6 +2066,8 @@ def _make_reme_server(
         workdir=workdir,
         run_token=run_token,
         rates=_reme_rates(config),
+        limiter=limiter,
+        gateway=gateway,
     )
 
 
@@ -1658,17 +2118,194 @@ def _make_reme_backend(
     )
 
 
-def _update_ledgermind_manifest_core(config: Any, server: Any) -> None:
-    block = config.get("ledgermind") if isinstance(config, dict) else None
-    if not isinstance(block, dict):
-        return
-    core_sha = getattr(server, "core_sha256", "") or ""
-    core_source = getattr(server, "core_source", "") or ""
-    if core_sha:
-        block["core_binary_sha256"] = core_sha
-        config["ledgermind_core_sha256"] = core_sha
-    if core_source:
-        block["core_source"] = core_source
+def _make_hindsight_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path | None = None,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    factory = config.get("_hindsight_server_factory")
+    if workdir is None:
+        workdir = hindsight_work_root(config, "hindsight")
+    resolved = config["_hindsight_config"]
+    if factory is not None:
+        kwargs: dict[str, Any] = {
+            "workdir": workdir,
+            "run_token": run_token,
+            "limiter": limiter,
+            "gateway": gateway,
+        }
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(resolved, **accepted)
+        return factory(**accepted)
+    return HindsightServer(
+        resolved,
+        workdir=workdir,
+        run_token=run_token,
+        rates=_hindsight_rates(config),
+        limiter=limiter,
+        gateway=gateway,
+    )
+
+
+def _make_hindsight_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    server: Any,
+    run_counter: dict[str, Any],
+    run_lock: threading.Lock,
+    run_token: str,
+    guard: BudgetGuard,
+    workdir: str | Path | None = None,
+) -> Any:
+    factory = config.get("_hindsight_backend_factory")
+    kwargs: dict[str, Any] = {
+        "scenario_id": str(scenario_id),
+        "workdir": workdir
+        if workdir is not None
+        else hindsight_work_root(config, "hindsight"),
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "server": server,
+        "run_token": run_token,
+        "run_counter": run_counter,
+        "run_lock": run_lock,
+        "guard": guard,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(config["_hindsight_config"], **accepted)
+        return factory(**accepted)
+    return HindsightBackend(
+        config["_hindsight_config"],
+        **kwargs,
+    )
+
+
+def _make_cognee_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path | None = None,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    factory = config.get("_cognee_server_factory")
+    if workdir is None:
+        workdir = cognee_work_root(config, "cognee")
+    resolved = config["_cognee_config"]
+    if factory is not None:
+        kwargs: dict[str, Any] = {
+            "workdir": workdir,
+            "run_token": run_token,
+            "limiter": limiter,
+            "gateway": gateway,
+        }
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(resolved, **accepted)
+        return factory(**accepted)
+    return CogneeServer(
+        resolved,
+        workdir=workdir,
+        run_token=run_token,
+        rates=_cognee_rates(config),
+        limiter=limiter,
+        gateway=gateway,
+    )
+
+
+def _make_cognee_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    server: Any,
+    run_counter: dict[str, Any],
+    run_lock: threading.Lock,
+    run_token: str,
+    guard: BudgetGuard,
+    workdir: str | Path | None = None,
+) -> Any:
+    factory = config.get("_cognee_backend_factory")
+    kwargs: dict[str, Any] = {
+        "scenario_id": str(scenario_id),
+        "workdir": workdir
+        if workdir is not None
+        else cognee_work_root(config, "cognee"),
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "server": server,
+        "run_token": run_token,
+        "run_counter": run_counter,
+        "run_lock": run_lock,
+        "guard": guard,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(config["_cognee_config"], **accepted)
+        return factory(**accepted)
+    return CogneeBackend(
+        config["_cognee_config"],
+        **kwargs,
+    )
 
 
 def _update_ledgermind_manifest_shards(
@@ -1722,6 +2359,65 @@ def _update_ledgermind_manifest_shards(
     ]
 
 
+def _ledgermind_telescope_reconciles(
+    proxy: Any,
+    run_counter: Mapping[str, Any],
+) -> bool | None:
+    """Arm-end telescoping reconciliation for the ledgermind-core route.
+
+    Mirror of ``_hindsight_telescope_reconciles`` over the muse LLM
+    keys only: settled run-wide core totals booked by the per-probe
+    telescoping settles must equal ``final_snapshot - baseline0`` on
+    the shared route proxy. Returns ``True`` on equality, ``False`` on
+    any mismatch (caller flips ``metering_complete`` to False on every
+    probe row), and ``None`` when reconciliation does not apply (no
+    settled totals — offline seams without a core proxy keep their
+    existing contract). Embeddings are local to the arm and never pass
+    the core route, so they are not part of the comparison.
+    """
+
+    if "ledgermind_settled_core_llm_calls" not in run_counter:
+        return None
+    baseline0 = run_counter.get("ledgermind_core_proxy_baseline0")
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        return False
+    snapshot_fn = getattr(proxy, "snapshot", None)
+    if not callable(snapshot_fn):
+        return False
+    try:
+        final_snapshot = snapshot_fn()
+    except Exception:
+        return False
+    if not isinstance(final_snapshot, Mapping) or not final_snapshot:
+        return False
+    settled_keys = {
+        "llm_calls": "ledgermind_settled_core_llm_calls",
+        "llm_prompt_tokens": "ledgermind_settled_core_llm_prompt_tokens",
+        "llm_completion_tokens": "ledgermind_settled_core_llm_completion_tokens",
+        "llm_cached_tokens": "ledgermind_settled_core_llm_cached_tokens",
+    }
+    for key, settled_key in settled_keys.items():
+        try:
+            expected = int(float(final_snapshot.get(key) or 0.0)) - int(
+                float(baseline0.get(key) or 0.0)
+            )
+            settled = int(run_counter.get(settled_key, 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if settled != expected:
+            return False
+    try:
+        expected_cost = float(final_snapshot.get("llm_cost_usd") or 0.0) - float(
+            baseline0.get("llm_cost_usd") or 0.0
+        )
+        settled_cost = float(
+            run_counter.get("ledgermind_settled_core_llm_cost_usd", 0.0) or 0.0
+        )
+    except (TypeError, ValueError):
+        return False
+    return abs(settled_cost - expected_cost) <= 1e-9
+
+
 def _aggregate_ledgermind_stats(
     config: Mapping[str, Any],
     arm_memory_stats: list[dict[str, Any]],
@@ -1737,6 +2433,23 @@ def _aggregate_ledgermind_stats(
     telemetry_complete = all(
         bool(row.get("telemetry_complete")) for row in arm_memory_stats
     )
+    metering_complete = bool(arm_memory_stats) and all(
+        bool(row.get("metering_complete")) for row in arm_memory_stats
+    )
+    # Money sources are disjoint by transport: core_gateway_cost_usd is
+    # the muse share settled from the gateway ledger, jev_cost_usd the
+    # jev share from telemetry reported_cost. extraction_cost_usd is
+    # their sum — the full cost of forming memory. Legacy/handmade rows
+    # without the split keys keep the old extraction_cost_usd total.
+    if any(
+        "core_gateway_cost_usd" in row or "jev_cost_usd" in row
+        for row in arm_memory_stats
+    ):
+        extraction_cost = total_cost("core_gateway_cost_usd") + total_cost(
+            "jev_cost_usd"
+        )
+    else:
+        extraction_cost = total_cost("extraction_cost_usd")
     return {
         "rounds_submitted": total("rounds_submitted"),
         "rounds_terminal": total("rounds_terminal"),
@@ -1757,7 +2470,19 @@ def _aggregate_ledgermind_stats(
         "extraction_calls": total("extraction_calls"),
         "extraction_prompt_tokens": total("extraction_prompt_tokens"),
         "extraction_completion_tokens": total("extraction_completion_tokens"),
-        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "extraction_cost_usd": extraction_cost,
+        "jev_calls": total("jev_calls"),
+        "jev_cost_usd": total_cost("jev_cost_usd"),
+        "core_gateway_calls": total("core_gateway_calls"),
+        "core_gateway_prompt_tokens": total("core_gateway_prompt_tokens"),
+        "core_gateway_completion_tokens": total("core_gateway_completion_tokens"),
+        "core_gateway_cached_tokens": total("core_gateway_cached_tokens"),
+        "core_gateway_cost_usd": total_cost("core_gateway_cost_usd"),
+        "telemetry_nonjev_money_events": total("telemetry_nonjev_money_events"),
+        "telemetry_nonjev_reported_cost_ignored_usd": total_cost(
+            "telemetry_nonjev_reported_cost_ignored_usd"
+        ),
+        "metering_complete": metering_complete,
         "caps": {
             "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
             "max_rounds_per_run": resolved.limits.max_rounds_per_run,
@@ -1766,12 +2491,20 @@ def _aggregate_ledgermind_stats(
             str(row["probe_id"]) for row in arm_memory_stats if row.get("cap_exceeded")
         ],
         "telemetry_complete": telemetry_complete,
-        # Never claim metered for this arm (review MEDIUM-2): the shared
-        # telemetry cursor makes extraction totals/cost exact-once across
-        # parallel probes, but live-phase extraction events are written
-        # after the last per-probe read, so whole-run completeness cannot
-        # be proven from probe stats alone.
-        "status": "rounds_counted_tokens_unmetered",
+        # Completeness is now proven, not assumed: the muse telescope
+        # reconciles settled == final_snapshot - baseline0 at arm end
+        # (mismatch flips every row's metering_complete to False) and
+        # close() drains the telemetry tail past the last probe read.
+        # The jev leg still bypasses the gateway by pinned product
+        # design (see manifest deviation), so the status names the two
+        # sources instead of claiming a uniform metered_proxy. Without
+        # a core snapshot source (offline contours) the honest old
+        # status remains.
+        "status": (
+            "metered_gateway_jev_telemetry"
+            if metering_complete
+            else "rounds_counted_tokens_unmetered"
+        ),
     }
 
 
@@ -1851,6 +2584,339 @@ def _aggregate_reme_stats(
     }
 
 
+def _update_hindsight_manifest_server(
+    config: Any, server_info: Mapping[str, Any]
+) -> None:
+    """Record the one-server topology; digests must match the template."""
+
+    block = config.get("hindsight") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    resolved = config.get("_hindsight_config") if isinstance(config, dict) else None
+    image_digest = str(server_info.get("image_digest") or "")
+    database_digest = str(server_info.get("database_digest") or "")
+    if resolved is not None:
+        if image_digest and image_digest != str(resolved.image_digest):
+            raise SessionActionError(
+                "hindsight server image digest disagrees with the template"
+            )
+        if database_digest and database_digest != str(resolved.database_digest):
+            raise SessionActionError(
+                "hindsight server database digest disagrees with the template"
+            )
+    block["probe_read_path"] = "plugin_hook_fork_recall_only"
+    block["server"] = {
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "image_digest": image_digest,
+        "database_digest": database_digest,
+        "workdir": str(server_info.get("workdir") or ""),
+        "families": list(server_info.get("families") or []),
+        "rounds_planned": int(server_info.get("rounds_planned") or 0),
+        "container_starts_ms": [
+            float(value) for value in server_info.get("container_starts_ms") or []
+        ],
+        "api_version": str(server_info.get("api_version") or ""),
+    }
+
+
+def _hindsight_telescope_reconciles(
+    server: Any,
+    run_counter: Mapping[str, Any],
+) -> bool | None:
+    """Arm-end telescoping reconciliation for the hindsight route.
+
+    Returns ``True`` when the run-wide settled LLM totals booked by
+    the per-family telescoping settles equal
+    ``final_snapshot - baseline0`` on the route proxy, ``False`` on
+    any mismatch (caller flips ``metering_complete`` to False on
+    every stage row), and ``None`` when reconciliation does not
+    apply (fake servers/backends without settled totals — other
+    arms and offline seams keep their existing contracts). Only
+    the LLM extraction keys are compared: the embedding leg keeps
+    moving during probe reads after the last settle (recall query
+    embeddings), so embedding equality at arm end is not a
+    metering condition — the preflight embedding call is inside
+    the settled embedding totals via baseline0, but post-settle
+    recall embeddings legitimately are not.
+    """
+
+    if "hindsight_settled_llm_calls" not in run_counter:
+        return None
+    baseline0 = run_counter.get("hindsight_proxy_baseline0")
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        baseline0 = getattr(server, "proxy_baseline0", None)
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        return False
+    proxy = getattr(server, "proxy", None)
+    snapshot_fn = getattr(proxy, "snapshot", None)
+    if not callable(snapshot_fn):
+        return False
+    try:
+        final_snapshot = snapshot_fn()
+    except Exception:
+        return False
+    if not isinstance(final_snapshot, Mapping) or not final_snapshot:
+        return False
+    int_keys = (
+        "llm_calls",
+        "llm_prompt_tokens",
+        "llm_completion_tokens",
+        "llm_cached_tokens",
+    )
+    settled_keys = {
+        "llm_calls": "hindsight_settled_llm_calls",
+        "llm_prompt_tokens": "hindsight_settled_llm_prompt_tokens",
+        "llm_completion_tokens": "hindsight_settled_llm_completion_tokens",
+        "llm_cached_tokens": "hindsight_settled_llm_cached_tokens",
+    }
+    for key in int_keys:
+        try:
+            expected = int(float(final_snapshot.get(key) or 0.0)) - int(
+                float(baseline0.get(key) or 0.0)
+            )
+            settled = int(run_counter.get(settled_keys[key], 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if settled != expected:
+            return False
+    try:
+        expected_cost = float(final_snapshot.get("llm_cost_usd") or 0.0) - float(
+            baseline0.get("llm_cost_usd") or 0.0
+        )
+        settled_cost = float(
+            run_counter.get("hindsight_settled_llm_cost_usd", 0.0) or 0.0
+        )
+    except (TypeError, ValueError):
+        return False
+    return abs(settled_cost - expected_cost) <= 1e-9
+
+
+def _update_cognee_manifest_server(config: Any, server_info: Mapping[str, Any]) -> None:
+    """Record the one-server topology; digests must match the template."""
+
+    block = config.get("cognee") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    resolved = config.get("_cognee_config") if isinstance(config, dict) else None
+    image_digest = str(server_info.get("image_digest") or "")
+    if (
+        resolved is not None
+        and image_digest
+        and image_digest != str(resolved.image_digest)
+    ):
+        raise SessionActionError(
+            "cognee server image digest disagrees with the template"
+        )
+    block["probe_read_path"] = "plugin_hook_fork_recall_only"
+    block["server"] = {
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "image_digest": image_digest,
+        "workdir": str(server_info.get("workdir") or ""),
+        "families": list(server_info.get("families") or []),
+        "rounds_planned": int(server_info.get("rounds_planned") or 0),
+        "container_starts_ms": [
+            float(value) for value in server_info.get("container_starts_ms") or []
+        ],
+        "api_version": str(server_info.get("api_version") or ""),
+    }
+
+
+def _cognee_telescope_reconciles(
+    server: Any,
+    run_counter: Mapping[str, Any],
+) -> bool | None:
+    """Arm-end telescoping reconciliation for the cognee route.
+
+    Mirror of ``_hindsight_telescope_reconciles``: settled run-wide
+    LLM totals must equal ``final_snapshot - baseline0`` on the
+    route proxy; ``None`` when reconciliation does not apply (fake
+    servers/backends without settled totals), ``False`` on mismatch.
+    """
+
+    if "cognee_settled_llm_calls" not in run_counter:
+        return None
+    baseline0 = run_counter.get("cognee_proxy_baseline0")
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        baseline0 = getattr(server, "proxy_baseline0", None)
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        return False
+    proxy = getattr(server, "proxy", None)
+    snapshot_fn = getattr(proxy, "snapshot", None)
+    if not callable(snapshot_fn):
+        return False
+    try:
+        final_snapshot = snapshot_fn()
+    except Exception:
+        return False
+    if not isinstance(final_snapshot, Mapping) or not final_snapshot:
+        return False
+    int_keys = (
+        "llm_calls",
+        "llm_prompt_tokens",
+        "llm_completion_tokens",
+        "llm_cached_tokens",
+    )
+    settled_keys = {
+        "llm_calls": "cognee_settled_llm_calls",
+        "llm_prompt_tokens": "cognee_settled_llm_prompt_tokens",
+        "llm_completion_tokens": "cognee_settled_llm_completion_tokens",
+        "llm_cached_tokens": "cognee_settled_llm_cached_tokens",
+    }
+    for key in int_keys:
+        try:
+            expected = int(float(final_snapshot.get(key) or 0.0)) - int(
+                float(baseline0.get(key) or 0.0)
+            )
+            settled = int(run_counter.get(settled_keys[key], 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if settled != expected:
+            return False
+    try:
+        expected_cost = float(final_snapshot.get("llm_cost_usd") or 0.0) - float(
+            baseline0.get("llm_cost_usd") or 0.0
+        )
+        settled_cost = float(run_counter.get("cognee_settled_llm_cost_usd", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return abs(settled_cost - expected_cost) <= 1e-9
+
+
+def _aggregate_cognee_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_cognee_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    metering_complete = all(
+        bool(row.get("metering_complete")) for row in arm_memory_stats
+    )
+    return {
+        "captures": total("captures"),
+        "capture_missing": total("capture_missing"),
+        "segments_incomplete": total("segments_incomplete"),
+        "seed_recall_calls": total("seed_recall_calls"),
+        "hook_calls": total("hook_calls"),
+        "hook_failures": total("hook_failures"),
+        "recall_calls": total("recall_calls"),
+        "search_calls": total("search_calls"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "embedding_cost_usd": 0.0,
+        "prompt_truncated": total("prompt_truncated"),
+        "assistant_truncated": total("assistant_truncated"),
+        "tool_fed": total("tool_fed"),
+        "tool_stored": total("tool_stored"),
+        "tool_buffered": total("tool_buffered"),
+        "tool_dropped_by_policy": total("tool_dropped_by_policy"),
+        "tool_orphan_results": total("tool_orphan_results"),
+        "tool_calls_without_result": total("tool_calls_without_result"),
+        "flush_calls": total("flush_calls"),
+        "foreign_datasets_observed": total("foreign_datasets_observed"),
+        "model_downloads_observed": max(
+            (int(row.get("model_downloads_observed") or 0) for row in arm_memory_stats),
+            default=0,
+        ),
+        "cognify_mode": str(resolved.cognify_mode),
+        "mcp_tool_calls": 0,
+        "metering_complete": metering_complete,
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "max_rounds_per_run": resolved.limits.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
+
+
+def _aggregate_hindsight_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_hindsight_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    metering_complete = all(
+        bool(row.get("metering_complete")) for row in arm_memory_stats
+    )
+    # Per-family failure texts (barrier/fork/settle): a poisoned
+    # family must leave a trace in metrics diagnostics, not only
+    # in per-probe memory_error traces (retry5 defect 2).
+    family_errors = []
+    for row in arm_memory_stats:
+        parts: list[str] = []
+        if row.get("error"):
+            parts.append(str(row["error"]))
+        fork_errors = row.get("fork_errors") or []
+        if isinstance(fork_errors, list):
+            parts.extend(str(item) for item in fork_errors)
+        if parts:
+            family_errors.append(
+                {
+                    "scenario_id": str(
+                        row.get("scenario_id") or row.get("probe_id") or ""
+                    ),
+                    "error": "; ".join(parts),
+                }
+            )
+    return {
+        "captures": total("captures"),
+        "capture_missing": total("capture_missing"),
+        "segments_incomplete": total("segments_incomplete"),
+        "seed_recall_calls": total("seed_recall_calls"),
+        "hook_calls": total("hook_calls"),
+        "hook_failures": total("hook_failures"),
+        "recall_calls": total("recall_calls"),
+        "search_calls": total("search_calls"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "embedding_cost_usd": 0.0,
+        "retain_operations_completed": total("retain_operations_completed"),
+        "seeding_operations_observed": total("seeding_operations_observed"),
+        "pages_refreshed": total("pages_refreshed"),
+        "flush_calls": total("flush_calls"),
+        "tool_fed": total("tool_fed"),
+        "mcp_tool_calls": 0,
+        "metering_complete": metering_complete,
+        "family_errors": family_errors,
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "max_rounds_per_run": resolved.limits.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
+
+
 def _aggregate_memory_stats(
     config: Mapping[str, Any],
     arm_memory_stats: list[dict[str, Any]],
@@ -1869,6 +2935,10 @@ def _aggregate_memory_stats(
         return _aggregate_ledgermind_stats(config, arm_memory_stats)
     if arm == "reme":
         return _aggregate_reme_stats(config, arm_memory_stats)
+    if arm == "hindsight":
+        return _aggregate_hindsight_stats(config, arm_memory_stats)
+    if arm == "cognee":
+        return _aggregate_cognee_stats(config, arm_memory_stats)
     resolved_mem0 = config["_mem0_config"]
 
     def total(key: str) -> int:
@@ -1883,6 +2953,15 @@ def _aggregate_memory_stats(
         "retried_search_calls": total("retried_search_calls"),
         "retried_add_calls": total("retried_add_calls"),
         "rendered_benchmark_tokens": total("rendered_benchmark_tokens"),
+        # mem0 tool_fed is redefined as tool_pairs (matched pairs the
+        # plugin-style distiller processed; no raw tool turns are fed),
+        # kept under the legacy key for runner-schema compatibility.
+        "tool_fed": total("tool_fed"),
+        "tool_pairs": total("tool_pairs"),
+        "evidence_paths": total("evidence_paths"),
+        "evidence_failed_commands": total("evidence_failed_commands"),
+        "orphan_tool_results": total("orphan_tool_results"),
+        "tool_calls_without_result": total("tool_calls_without_result"),
         "planner_segments_submitted": total("planner_segments_submitted"),
         "empty_segments": total("empty_segments"),
         "caps": {
@@ -1896,12 +2975,13 @@ def _aggregate_memory_stats(
         ],
         "status": "calls_counted_tokens_unmetered",
     }
-    if generation_gate is not None or config.get("generation_concurrency") is not None:
+    if generation_gate is not None:
         aggregated["extraction_calls"] = total("extraction_calls")
         aggregated["extraction_prompt_tokens"] = total("extraction_prompt_tokens")
         aggregated["extraction_completion_tokens"] = total(
             "extraction_completion_tokens"
         )
+        aggregated["extraction_cached_tokens"] = total("extraction_cached_tokens")
         aggregated["extraction_cost_usd"] = total_cost("extraction_cost_usd")
         aggregated["status"] = "metered_generation_gate"
     return aggregated
@@ -1935,10 +3015,157 @@ def _call_judge_factory(
     return factory()
 
 
+def _resolve_run_limiter(
+    config: Mapping[str, Any],
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+) -> Any | None:
+    """Resolve THE run-wide provider token bucket for one arm.
+
+    Precedence: an explicit generation gate (test seams) > the single
+    global limiter created once in :func:`run` and passed through
+    ``quota_limiter`` > a fresh limiter from the provider config
+    (direct arm callers). The global object is shared by every
+    provider-egress path of the benchmark — agent/judge clients, mem0
+    extraction gate, and every ReMe metering proxy — so their aggregate
+    attempt rate/TPM cannot exceed ``provider_rpm``/``provider_tpm``.
+    Returns ``None`` only when the provider config sets neither.
+    """
+
+    if generation_gate is not None:
+        return generation_gate.limiter
+    if quota_limiter is not None:
+        return quota_limiter
+    return make_provider_quota_limiter(dict(config))
+
+
+def _egress_ledger_path(config: Mapping[str, Any], name: str) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / name / "ledger.jsonl"
+
+
+def _make_runner_egress_route_proxy(
+    config: Mapping[str, Any], bucket: Any
+) -> MeteringProxy:
+    """Build the embedded gateway route proxy for runner clients.
+
+    Agent/judge clients and mem0 extraction (same process) are pointed
+    at this proxy by :func:`_apply_provider_egress_routing`. The proxy
+    forwards to the run's original provider ``base_url`` with the real
+    upstream key and acquires from the shared run-wide bucket on every
+    LLM attempt. Its ledger is informational only — agent/judge/mem0
+    money still settles through the runner guard/gate as before.
+    """
+
+    upstream = str(config.get("base_url") or "").rstrip("/")
+    api_key_env = str(config.get("api_key_env") or "MODEL_API_KEY")
+    key = os.environ.get(api_key_env) or ""
+    if not upstream:
+        raise SessionActionError("provider egress proxy: base_url is missing")
+    if not key:
+        raise SessionActionError(
+            f"provider egress proxy: {api_key_env} is not resolved"
+        )
+    additional_keys: list[str] = []
+    mem0_cfg = config.get("_mem0_config")
+    if mem0_cfg is not None:
+        try:
+            additional_keys.append(
+                resolve_secret(
+                    mem0_cfg.llm_api_key_env, mem0_cfg.llm_api_key_token_file, "llm"
+                )
+            )
+        except Exception:
+            pass
+    proxy = MeteringProxy(
+        upstream_llm_base_url=upstream,
+        upstream_embedding_base_url="",
+        llm_api_key=key,
+        embedding_api_key="",
+        rates=_reme_rates(config),
+        ledger_path=_egress_ledger_path(config, "provider_proxy"),
+        limiter=bucket,
+        accept_upstream_key_as_client=True,
+        additional_client_api_keys=additional_keys,
+        embedded=True,
+    )
+    return proxy
+
+
+def _make_ledgermind_core_route_proxy(
+    config: Mapping[str, Any], bucket: Any
+) -> MeteringProxy:
+    """Build the embedded gateway route proxy for LedgerMind core calls.
+
+    The core subprocess resolves its own generation credential from
+    the resolved template's refs; the host resolves the same refs so
+    the proxy can authenticate core requests and forward with the
+    real upstream key. Money metering for the core stays in
+    ``model_tasks`` (the proxy ledger is informational only).
+    """
+
+    resolved = config["_ledgermind_config"]
+    try:
+        key = resolve_secret(
+            resolved.generation_api_key_env,
+            resolved.generation_api_key_token_file,
+            "ledgermind generation",
+        )
+    except Exception as exc:
+        raise SessionActionError(
+            "provider egress proxy: cannot resolve LedgerMind generation "
+            f"key for the core proxy: {exc}"
+        ) from exc
+    proxy = MeteringProxy(
+        upstream_llm_base_url=str(resolved.generation_base_url).rstrip("/"),
+        upstream_embedding_base_url="",
+        llm_api_key=key,
+        embedding_api_key="",
+        rates=_reme_rates(config),
+        ledger_path=_egress_ledger_path(config, "ledgermind_core_proxy"),
+        client_api_key=key,
+        limiter=bucket,
+        accept_upstream_key_as_client=True,
+        embedded=True,
+    )
+    return proxy
+
+
+def _apply_provider_egress_routing(
+    config: dict[str, Any],
+    gateway: GatewayProxy,
+    core_routed: bool,
+) -> None:
+    """Point in-process provider clients at the single gateway.
+
+    Mutates the per-run ``config`` copy: the runner ``base_url`` (agent
+    + judge clients) and the frozen resolved mem0 ``llm_base_url`` go
+    to the gateway ``/runner/`` route; the frozen resolved LedgerMind
+    ``generation_base_url`` goes to ``/ledgermind-core/`` when routed.
+    Embedding endpoints (mem0 embedder, LedgerMind embedding/reranker)
+    are untouched, and the ReMe resolved config keeps the original
+    provider upstream (ReMe services talk to their per-shard gateway
+    routes with host.docker.internal URLs).
+    """
+
+    runner_url = gateway.host_route_url("runner")
+    if config.get("base_url"):
+        config["base_url"] = runner_url
+    mem0_cfg = config.get("_mem0_config")
+    if mem0_cfg is not None:
+        config["_mem0_config"] = dataclasses.replace(mem0_cfg, llm_base_url=runner_url)
+    if core_routed:
+        lm_cfg = config.get("_ledgermind_config")
+        if lm_cfg is not None:
+            config["_ledgermind_config"] = dataclasses.replace(
+                lm_cfg, generation_base_url=gateway.host_route_url("ledgermind-core")
+            )
+
+
 def _make_judge_client(
     config: Mapping[str, Any],
     guard: BudgetGuard,
     generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
 ) -> Any | None:
     """One judge client per arm sharing the arm guard/gate (plan §4.5)."""
 
@@ -1952,7 +3179,9 @@ def _make_judge_client(
             "judge_enabled in offline mode requires a test "
             "_judge_client_factory (the live judge never runs offline)"
         )
-    return make_live_semantic_judge(config, guard, generation_gate)
+    return make_live_semantic_judge(
+        config, guard, generation_gate, quota_limiter=quota_limiter
+    )
 
 
 def run_arm(
@@ -1963,15 +3192,27 @@ def run_arm(
     derived: bool,
     guard: BudgetGuard,
     generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
 ) -> dict[str, Any]:
     if arm == "ledgermind":
         # Ledgermind always runs the family path (one continuous
         # session/space per scenario), regardless of workers/shards:
         # workers=1 is the same path on a single pool thread and
-        # ledgermind_shards=None means one shard. The legacy
-        # per-probe re-seed path is gone.
+        # effective shards derive from workers (1 when workers=1).
+        # The legacy per-probe re-seed path is gone.
         return _run_ledgermind_family_parallel(
-            config, arm, jobs, hashes, derived, guard, generation_gate
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
         )
     if arm == "mem0_oss":
         # Mem0 always runs the continuous family path (one memory per
@@ -1979,31 +3220,81 @@ def run_arm(
         # is the same path on a single pool thread. The legacy per-probe
         # full-prefix re-ingest path is gone.
         return _run_mem0_family_parallel(
-            config, arm, jobs, hashes, derived, guard, generation_gate
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
         )
     if arm == "reme":
         return _run_reme_family_parallel(
-            config, arm, jobs, hashes, derived, guard, generation_gate
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "hindsight":
+        return _run_hindsight_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "cognee":
+        return _run_cognee_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
         )
     if _workers_of(config) > 1:
         return _run_arm_parallel(
-            config, arm, jobs, hashes, derived, guard, generation_gate=generation_gate
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate=generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
         )
-    if generation_gate is not None:
-        provider = create_chat_provider(
-            dict(config),
-            guard=guard,
-            mock_reject_probe_ids=set(config["mock_reject_probe_ids"]),
-            quota_limiter=generation_gate.limiter,
-            generation_semaphore=generation_gate.semaphore,
-        )
-    else:
-        provider = create_chat_provider(
-            dict(config),
-            guard=guard,
-            mock_reject_probe_ids=set(config["mock_reject_probe_ids"]),
-        )
-    judge_client = _make_judge_client(config, guard, generation_gate)
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    provider = create_chat_provider(
+        dict(config),
+        guard=guard,
+        mock_reject_probe_ids=set(config["mock_reject_probe_ids"]),
+        quota_limiter=limiter,
+        generation_semaphore=(
+            generation_gate.semaphore if generation_gate is not None else None
+        ),
+    )
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
     traces: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     hooks_registry = config.get("_hooks_registry")
@@ -2149,6 +3440,9 @@ def _run_arm_parallel(
     derived: bool,
     guard: BudgetGuard,
     generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
 ) -> dict[str, Any]:
     """Parallel twin of the sequential ``run_arm`` body (workers > 1).
 
@@ -2165,21 +3459,69 @@ def _run_arm_parallel(
     workers = _workers_of(config)
     if arm == "ledgermind":
         return _run_ledgermind_family_parallel(
-            config, arm, jobs, hashes, derived, guard, generation_gate
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
         )
     if arm == "mem0_oss":
         return _run_mem0_family_parallel(
-            config, arm, jobs, hashes, derived, guard, generation_gate
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
         )
     if arm == "reme":
         return _run_reme_family_parallel(
-            config, arm, jobs, hashes, derived, guard, generation_gate
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
         )
-    limiter = (
-        generation_gate.limiter
-        if generation_gate is not None
-        else make_provider_quota_limiter(dict(config))
-    )
+    if arm == "hindsight":
+        return _run_hindsight_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "cognee":
+        return _run_cognee_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
     thread_state = threading.local()
     created_providers: list[Any] = []
     providers_lock = threading.Lock()
@@ -2205,7 +3547,9 @@ def _run_arm_parallel(
     hooks_registry = config.get("_hooks_registry")
     # One judge client shared by every worker thread (guard/gate are
     # thread-safe; LiveSemanticJudge records are lock-guarded).
-    judge_client = _make_judge_client(config, guard, generation_gate)
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
 
     def process_one(index_job: tuple[int, dict[str, Any]]):
         index, job = index_job
@@ -2402,6 +3746,9 @@ def _run_ledgermind_family_parallel(
     derived: bool,
     guard: BudgetGuard,
     generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
 ) -> dict[str, Any]:
     """Family-parallel ledgermind execution (shard pool, schema A).
 
@@ -2420,8 +3767,8 @@ def _run_ledgermind_family_parallel(
 
     workers = _workers_of(config)
     families = _ledgermind_families(jobs)
-    # Always the family path: ledgermind_shards=None (offline/test
-    # configs) means a single shard; workers only bounds the pool.
+    # Always the family path: effective shards derive from workers
+    # (explicit ledgermind_shards in a config overrides).
     declared_shards = _ledgermind_shards_of(config) or 1
     assignment = _assign_ledgermind_families(families, declared_shards)
     shards_eff = len(assignment)
@@ -2430,11 +3777,7 @@ def _run_ledgermind_family_parallel(
     )
     arm_token = uuid.uuid4().hex[:8]
 
-    limiter = (
-        generation_gate.limiter
-        if generation_gate is not None
-        else make_provider_quota_limiter(dict(config))
-    )
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
     thread_state = threading.local()
     created_providers: list[Any] = []
     providers_lock = threading.Lock()
@@ -2458,9 +3801,39 @@ def _run_ledgermind_family_parallel(
         return provider
 
     hooks_registry = config.get("_hooks_registry")
-    judge_client = _make_judge_client(config, guard, generation_gate)
-    ledgermind_run_counter: dict[str, int] = {"rounds": 0}
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    ledgermind_run_counter: dict[str, Any] = {"rounds": 0}
     ledgermind_run_lock = threading.Lock()
+    # Muse money telescope: every shard Core generation call egresses
+    # through the ONE gateway ledgermind-core route proxy. Pin baseline0
+    # BEFORE the first shard server starts — the driver capability
+    # probes inside start() already spend through that route, and the
+    # settled total must include them (Hindsight proxy_baseline0
+    # pattern). Offline contours have no gateway: backends then settle
+    # against a server-attached fake proxy or not at all.
+    core_proxy: Any = None
+    core_baseline0: dict[str, Any] = {}
+    if gateway is not None:
+        routes_obj = getattr(gateway, "routes", None)
+        route_map = routes_obj() if callable(routes_obj) else routes_obj
+        if isinstance(route_map, Mapping):
+            core_proxy = route_map.get("ledgermind-core")
+    if core_proxy is not None:
+        snapshot_fn = getattr(core_proxy, "snapshot", None)
+        if callable(snapshot_fn):
+            try:
+                core_baseline0 = dict(snapshot_fn() or {})
+            except Exception:
+                core_baseline0 = {}
+        if core_baseline0:
+            ledgermind_run_counter["ledgermind_core_proxy_baseline0"] = dict(
+                core_baseline0
+            )
+            ledgermind_run_counter["ledgermind_core_proxy_baseline"] = dict(
+                core_baseline0
+            )
     shard_locks = [threading.Lock() for _ in range(shards_eff)]
     shard_servers: list[Any] = []
     shard_tokens: list[str] = []
@@ -2530,11 +3903,13 @@ def _run_ledgermind_family_parallel(
                     ingest_rounds(entry["segments"])
                     memory = backend.recall(query)
                 except MemoryBackendError as exc:
+                    # Stats after close(): close() drains the telemetry
+                    # tail (jev) into the backend totals first.
+                    backend.close()
                     try:
                         stats: Any = backend.stats()
                     except Exception:
                         stats = None
-                    backend.close()
                     out[index] = (
                         _attach_hook_events(
                             _memory_error_trace(job, arm, exc), dispatcher
@@ -2546,11 +3921,11 @@ def _run_ledgermind_family_parallel(
                     poison_exc = exc
                     continue
                 except ContextOverflow as exc:
+                    backend.close()
                     try:
                         stats = backend.stats()
                     except Exception:
                         stats = None
-                    backend.close()
                     out[index] = (
                         _attach_hook_events(
                             _empty_overflow_trace(job, arm, exc), dispatcher
@@ -2595,8 +3970,8 @@ def _run_ledgermind_family_parallel(
                         live_capture=None,
                     )
                 except ProviderError as exc:
-                    stats = backend.stats()
                     backend.close()
+                    stats = backend.stats()
                     prior += int(stats.get("rounds_submitted") or 0)
                     out[index] = (
                         _attach_hook_events(
@@ -2606,8 +3981,8 @@ def _run_ledgermind_family_parallel(
                         stats,
                     )
                     continue
-                stats = backend.stats()
                 backend.close()
+                stats = backend.stats()
                 prior += int(stats.get("rounds_submitted") or 0)
                 out[index] = (result["trace"], list(result["calls"]), stats)
         return out
@@ -2631,6 +4006,15 @@ def _run_ledgermind_family_parallel(
                 workdir=workdir,
                 resolved_config=shard_resolved,
             )
+            if core_proxy is not None:
+                # One shared core route proxy object on every shard
+                # server; backends telescope snapshot deltas against it
+                # (the run_counter baseline partitions the total).
+                try:
+                    server.proxy = core_proxy
+                    server.proxy_baseline0 = dict(core_baseline0)
+                except (AttributeError, TypeError):
+                    pass
             shard_servers.append(server)
             shard_tokens.append(token)
             shard_workdirs.append(workdir)
@@ -2686,6 +4070,27 @@ def _run_ledgermind_family_parallel(
                         )
             for future in as_completed(futures):
                 results.update(future.result())
+        # Arm-end telescoping reconciliation: settled run-wide core
+        # LLM totals must equal final route snapshot minus baseline0.
+        # On mismatch, every probe row flips metering_complete to
+        # False (aggregate then downgrades the money status loudly).
+        # Offline contours may carry the proxy on a shard server (test
+        # fakes) instead of the gateway.
+        reconcile_proxy = core_proxy
+        if reconcile_proxy is None:
+            for shard_server in shard_servers:
+                reconcile_proxy = getattr(shard_server, "proxy", None) or getattr(
+                    shard_server, "core_proxy", None
+                )
+                if reconcile_proxy is not None:
+                    break
+        if (
+            _ledgermind_telescope_reconciles(reconcile_proxy, ledgermind_run_counter)
+            is False
+        ):
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
     finally:
         for backend in prepared.values():
             try:
@@ -2718,6 +4123,8 @@ def _run_mem0_family_parallel(
     derived: bool,
     guard: BudgetGuard,
     generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
 ) -> dict[str, Any]:
     """Continuous family mem0 execution (one backend per scenario).
 
@@ -2751,10 +4158,19 @@ def _run_mem0_family_parallel(
     run_lock = threading.Lock()
     run_token = uuid.uuid4().hex[:8]
 
-    limiter = (
-        generation_gate.limiter
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    # Counting-only extraction gate: meters mem0 extraction calls/
+    # tokens/USD (guard reserve + settle, usage sink) without any
+    # concurrency cap — workers remain the sole parallelism limiter.
+    # Its limiter is the resolved run limiter (the shared global bucket
+    # in-process, or the disabled no-op when live egress is routed
+    # through the network proxies — mem0 LLM base_url then points at
+    # the runner proxy and the proxy bucket enforces RPM/TPM while
+    # this gate keeps metering/settle exactly as before).
+    extraction_gate = (
+        generation_gate
         if generation_gate is not None
-        else make_provider_quota_limiter(dict(config))
+        else make_generation_gate(config, guard, unlimited=True, limiter=limiter)
     )
     thread_state = threading.local()
     created_providers: list[Any] = []
@@ -2779,7 +4195,9 @@ def _run_mem0_family_parallel(
         return provider
 
     hooks_registry = config.get("_hooks_registry")
-    judge_client = _make_judge_client(config, guard, generation_gate)
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
 
     def stage_row(
         backend: Mem0OssBackend,
@@ -2936,7 +4354,7 @@ def _run_mem0_family_parallel(
                 run_counter=run_counter,
                 run_token=run_token,
                 run_lock=run_lock,
-                generation_gate=generation_gate,
+                generation_gate=extraction_gate,
             )
             backend.prepare()
             prepared[str(family["scenario_id"])] = backend
@@ -2968,7 +4386,7 @@ def _run_mem0_family_parallel(
                 except Exception:
                     pass
     return _assemble_and_write_arm_bundle(
-        config, arm, jobs, hashes, derived, guard, generation_gate, results
+        config, arm, jobs, hashes, derived, guard, extraction_gate, results
     )
 
 
@@ -2995,6 +4413,9 @@ def _run_reme_family_parallel(
     derived: bool,
     guard: BudgetGuard,
     generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
 ) -> dict[str, Any]:
     """Family-parallel reme execution (shard pool, container per family).
 
@@ -3017,11 +4438,7 @@ def _run_reme_family_parallel(
     shards_eff = len(assignment)
     arm_token = uuid.uuid4().hex[:8]
 
-    limiter = (
-        generation_gate.limiter
-        if generation_gate is not None
-        else make_provider_quota_limiter(dict(config))
-    )
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
     thread_state = threading.local()
     created_providers: list[Any] = []
     providers_lock = threading.Lock()
@@ -3045,7 +4462,9 @@ def _run_reme_family_parallel(
         return provider
 
     hooks_registry = config.get("_hooks_registry")
-    judge_client = _make_judge_client(config, guard, generation_gate)
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
     reme_run_counter: dict[str, Any] = {
         "rounds": 0,
         "reme_memory_settled_usd": 0.0,
@@ -3233,6 +4652,8 @@ def _run_reme_family_parallel(
                 run_token=token,
                 shard_index=shard_index,
                 workdir=workdir,
+                limiter=proxy_limiter if proxy_limiter is not None else limiter,
+                gateway=gateway,
             )
             shard_servers.append(server)
             shard_tokens.append(token)
@@ -3326,22 +4747,781 @@ def _run_reme_family_parallel(
     )
 
 
+def _cognee_recall(backend: Any, query: str, probe_id: str) -> Any:
+    """Recall with explicit probe_id when the backend accepts it."""
+
+    recall = backend.recall
+    try:
+        parameters = list(inspect.signature(recall).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    names = {p.name for p in parameters}
+    has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+    if has_var_kw or "probe_id" in names:
+        return recall(query, probe_id=probe_id)
+    return recall(query)
+
+
+def _run_cognee_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel cognee execution (one server, dataset per family).
+
+    One local Cognee server (registered on the gateway as route
+    ``cognee`` by the server module) serves every family
+    concurrently under the single ``workers`` knob; isolation is the
+    per-family dataset resolved by the plugin from the synthesized
+    per-family hook env. One backend per family seeds cumulatively
+    (stage barrier inside ``ingest_rounds``); probes read through
+    the recall-only hook fork. Failure semantics mirror the ReMe
+    arm: ingest/barrier/metering failures poison the rest of the
+    family, a recall failure marks only that probe
+    ``memory_error``, and agent ``ProviderError`` never poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _cognee_families(jobs)
+    expected_captures = _cognee_expected_captures(config, families)
+    run_token = uuid.uuid4().hex[:8]
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    cognee_run_counter: dict[str, Any] = {
+        "rounds": 0,
+        "cognee_memory_settled_usd": 0.0,
+    }
+    cognee_run_lock = threading.Lock()
+    workdir = cognee_work_root(config, arm)
+    prepared: dict[str, Any] = {}
+
+    def stage_row(
+        backend: Any, before: Mapping[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        stats_delta = getattr(backend, "stats_delta", None)
+        if callable(stats_delta):
+            row = dict(stats_delta(before))
+        else:
+            row = dict(backend.stats())
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    server_holder: list[Any] = []
+
+    def process_family(
+        family: dict[str, Any],
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        server = server_holder[0]
+        scenario_id = str(family["scenario_id"])
+        start_family = getattr(server, "start_family", None)
+        if callable(start_family):
+            start_family(scenario_id)
+        if scenario_id in prepared:
+            backend = prepared.pop(scenario_id)
+        else:
+            backend = _make_cognee_backend(
+                config,
+                scenario_id,
+                server=server,
+                run_counter=cognee_run_counter,
+                run_lock=cognee_run_lock,
+                run_token=run_token,
+                guard=guard,
+                workdir=workdir,
+            )
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = _cognee_recall(backend, query, str(job["probe_id"]))
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        server = _make_cognee_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        resolved_image_digest = str(
+            getattr(config.get("_cognee_config"), "image_digest", "") or ""
+        )
+        _update_cognee_manifest_server(
+            config,
+            {
+                "image_digest": str(
+                    getattr(server, "image_digest", "") or resolved_image_digest
+                ),
+                "workdir": "cognee_work",
+                "families": [str(family["scenario_id"]) for family in families],
+                "rounds_planned": sum(
+                    int(family["rounds_planned"]) for family in families
+                ),
+                "container_starts_ms": list(
+                    getattr(server, "container_starts_ms", []) or []
+                ),
+                "api_version": str(getattr(server, "api_version", "") or ""),
+            },
+        )
+        _update_cognee_manifest_families(
+            config, families, expected_captures=expected_captures
+        )
+        if families:
+            first_family = families[0]
+            first_id = str(first_family["scenario_id"])
+            start_family = getattr(server, "start_family", None)
+            if callable(start_family):
+                start_family(first_id)
+            backend = _make_cognee_backend(
+                config,
+                first_id,
+                server=server,
+                run_counter=cognee_run_counter,
+                run_lock=cognee_run_lock,
+                run_token=run_token,
+                guard=guard,
+                workdir=workdir,
+            )
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            prepared[first_id] = backend
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [pool.submit(process_family, family) for family in families]
+            for future in as_completed(futures):
+                results.update(future.result())
+        # Arm-end telescoping reconciliation: settled run-wide LLM
+        # totals must equal final route snapshot minus baseline0.
+        # On mismatch, every stage row flips metering_complete to
+        # False (aggregate then reports metering incomplete).
+        if _cognee_telescope_reconciles(server, cognee_run_counter) is False:
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
+    finally:
+        for backend in prepared.values():
+            try:
+                close = getattr(backend, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
+def _hindsight_recall(backend: Any, query: str, probe_id: str) -> Any:
+    """Recall with explicit probe_id when the backend accepts it."""
+
+    recall = backend.recall
+    try:
+        parameters = list(inspect.signature(recall).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    names = {p.name for p in parameters}
+    has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+    if has_var_kw or "probe_id" in names:
+        return recall(query, probe_id=probe_id)
+    return recall(query)
+
+
+def _run_hindsight_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel hindsight execution (one server, bank per family).
+
+    One local Hindsight server (registered on the gateway as route
+    ``hindsight`` by the server module) serves every family
+    concurrently under the single ``workers`` knob; isolation is the
+    per-family bank resolved by the plugin from the synthesized
+    per-family config. One backend per family seeds cumulatively
+    (stage barrier inside ``ingest_rounds``); probes read through
+    the recall-only hook fork. Failure semantics mirror the ReMe
+    arm: ingest/barrier/metering failures poison the rest of the
+    family, a recall failure marks only that probe
+    ``memory_error``, and agent ``ProviderError`` never poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _hindsight_families(jobs)
+    expected_captures = _hindsight_expected_captures(config, families)
+    run_token = uuid.uuid4().hex[:8]
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    hindsight_run_counter: dict[str, Any] = {
+        "rounds": 0,
+        "hindsight_memory_settled_usd": 0.0,
+    }
+    hindsight_run_lock = threading.Lock()
+    workdir = hindsight_work_root(config, arm)
+    prepared: dict[str, Any] = {}
+    # Kept for the arm-end final settle + residual attribution and
+    # manifest diagnostics after the pool drains (retry5 defects
+    # 2/3): backends are closed per family, objects stay reachable.
+    family_backends: dict[str, Any] = {}
+
+    def stage_row(
+        backend: Any, before: Mapping[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        stats_delta = getattr(backend, "stats_delta", None)
+        if callable(stats_delta):
+            row = dict(stats_delta(before))
+        else:
+            row = dict(backend.stats())
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    server_holder: list[Any] = []
+
+    def process_family(
+        family: dict[str, Any],
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        server = server_holder[0]
+        scenario_id = str(family["scenario_id"])
+        start_family = getattr(server, "start_family", None)
+        if callable(start_family):
+            start_family(scenario_id)
+        if scenario_id in prepared:
+            backend = prepared.pop(scenario_id)
+        else:
+            backend = _make_hindsight_backend(
+                config,
+                scenario_id,
+                server=server,
+                run_counter=hindsight_run_counter,
+                run_lock=hindsight_run_lock,
+                run_token=run_token,
+                guard=guard,
+                workdir=workdir,
+            )
+        family_backends[scenario_id] = backend
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = _hindsight_recall(backend, query, str(job["probe_id"]))
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        server = _make_hindsight_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        resolved_image_digest = str(
+            getattr(config.get("_hindsight_config"), "image_digest", "") or ""
+        )
+        resolved_database_digest = str(
+            getattr(config.get("_hindsight_config"), "database_digest", "") or ""
+        )
+        _update_hindsight_manifest_server(
+            config,
+            {
+                "image_digest": str(
+                    getattr(server, "image_digest", "") or resolved_image_digest
+                ),
+                "database_digest": str(
+                    getattr(server, "database_digest", "") or resolved_database_digest
+                ),
+                "workdir": "hindsight_work",
+                "families": [str(family["scenario_id"]) for family in families],
+                "rounds_planned": sum(
+                    int(family["rounds_planned"]) for family in families
+                ),
+                "container_starts_ms": list(
+                    getattr(server, "container_starts_ms", []) or []
+                ),
+                "api_version": str(getattr(server, "api_version", "") or ""),
+            },
+        )
+        _update_hindsight_manifest_families(
+            config, families, expected_captures=expected_captures
+        )
+        if families:
+            first_family = families[0]
+            first_id = str(first_family["scenario_id"])
+            start_family = getattr(server, "start_family", None)
+            if callable(start_family):
+                start_family(first_id)
+            backend = _make_hindsight_backend(
+                config,
+                first_id,
+                server=server,
+                run_counter=hindsight_run_counter,
+                run_lock=hindsight_run_lock,
+                run_token=run_token,
+                guard=guard,
+                workdir=workdir,
+            )
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            prepared[first_id] = backend
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [pool.submit(process_family, family) for family in families]
+            for future in as_completed(futures):
+                results.update(future.result())
+        # Arm-end final settle (retry5 defect 3): book any ledger
+        # tail that landed after each family's last per-probe
+        # settle (e.g. server-side reflect work completing after
+        # the fork hook returned), attributing the residual to
+        # the family's last stage row so aggregate extraction
+        # sums stay exact. Settle failures are recorded, not
+        # raised past completed probes; reconciliation below then
+        # flips metering_complete honestly if totals still differ.
+        arm_end_errors: dict[str, str] = {}
+        for family_id, fam_backend in family_backends.items():
+            settle_after = getattr(fam_backend, "settle_after_probes", None)
+            if not callable(settle_after):
+                continue
+            try:
+                settle_after()
+            except MemoryBackendError as exc:
+                arm_end_errors[family_id] = f"{type(exc).__name__}: {exc}"
+                continue
+            stats_fn = getattr(fam_backend, "stats", None)
+            if not callable(stats_fn):
+                continue
+            after_stats = stats_fn()
+            fam_rows = [
+                row
+                for _trace, _calls, row in results.values()
+                if isinstance(row, dict)
+                and str(row.get("scenario_id") or "") == family_id
+            ]
+            if not fam_rows:
+                continue
+            for key in (
+                "extraction_calls",
+                "extraction_prompt_tokens",
+                "extraction_completion_tokens",
+                "extraction_cached_tokens",
+                "embedding_calls",
+                "embedding_tokens",
+            ):
+                residual = int(after_stats.get(key) or 0) - sum(
+                    int(row.get(key) or 0) for row in fam_rows
+                )
+                if residual:
+                    fam_rows[-1][key] = int(fam_rows[-1].get(key) or 0) + residual
+            residual_cost = float(after_stats.get("extraction_cost_usd") or 0.0) - sum(
+                float(row.get("extraction_cost_usd") or 0.0) for row in fam_rows
+            )
+            if residual_cost:
+                fam_rows[-1]["extraction_cost_usd"] = (
+                    float(fam_rows[-1].get("extraction_cost_usd") or 0.0)
+                    + residual_cost
+                )
+            fam_rows[-1]["metering_complete"] = bool(
+                after_stats.get("metering_complete")
+            )
+        # Manifest diagnostics (retry5 defect 2): per-family
+        # failure texts from backend stats / arm-end settles land
+        # in the continuous families block, not only in traces.
+        manifest_errors: dict[str, str] = dict(arm_end_errors)
+        for family_id, fam_backend in family_backends.items():
+            stats_fn = getattr(fam_backend, "stats", None)
+            if not callable(stats_fn):
+                continue
+            fam_stats = stats_fn()
+            parts: list[str] = []
+            if fam_stats.get("error"):
+                parts.append(str(fam_stats["error"]))
+            for item in fam_stats.get("fork_errors") or []:
+                parts.append(str(item))
+            if parts:
+                manifest_errors[family_id] = "; ".join(
+                    [manifest_errors[family_id]] + parts
+                    if family_id in manifest_errors
+                    else parts
+                )
+        if manifest_errors:
+            continuous = (config.get("hindsight") or {}).get("continuous") or {}
+            for entry in continuous.get("families") or []:
+                if (
+                    isinstance(entry, dict)
+                    and str(entry.get("scenario_id")) in manifest_errors
+                ):
+                    entry["error"] = manifest_errors[str(entry["scenario_id"])]
+            for _trace, _calls, row in results.values():
+                if (
+                    isinstance(row, dict)
+                    and str(row.get("scenario_id") or "") in arm_end_errors
+                ):
+                    row["metering_complete"] = False
+        # Arm-end telescoping reconciliation: settled run-wide LLM
+        # totals must equal final route snapshot minus baseline0.
+        # On mismatch, every stage row flips metering_complete to
+        # False (aggregate then reports metering incomplete).
+        if _hindsight_telescope_reconciles(server, hindsight_run_counter) is False:
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
+    finally:
+        for backend in prepared.values():
+            try:
+                close = getattr(backend, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
 def run(config: Mapping[str, Any]) -> dict[str, Any]:
     jobs, hashes, derived = build_jobs(config)
     config = dict(config)
+    # Legacy scenario knob, retired: ignore wherever present.
+    config.pop("generation_concurrency", None)
     if config.get("max_calls") is None:
         derived_calls = len(jobs) * int(config["max_actions"])
-        # With the generation gate on, extraction generations draw on the
-        # same guard. The continuous family plan submits each segment
-        # once, so the reserve is the offline expected add count of the
-        # plan times the proven generations-per-add bound (K=1, see
-        # _MEM0_CALLS_PER_ADD_RESERVE) — not the template's per-run cap.
-        # Only mem0 arms add this.
-        if (
-            _generation_concurrency_of(config) is not None
-            and "mem0_oss" in config["arms"]
-            and config.get("_mem0_config") is not None
-        ):
+        # Mem0 extraction generations draw on the guard through the
+        # counting-only (unlimited) extraction gate created in the
+        # mem0 family path: reserve = expected adds * K (see
+        # _MEM0_CALLS_PER_ADD_RESERVE). No config knob involved.
+        if "mem0_oss" in config["arms"] and config.get("_mem0_config") is not None:
             mem0_families = _scenario_families(jobs, part2_full_round=False)
             derived_calls += (
                 _mem0_expected_adds(config, mem0_families) * _MEM0_CALLS_PER_ADD_RESERVE
@@ -3363,6 +5543,27 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
         if "reme" in config["arms"] and config.get("_reme_config") is not None:
             reme_family_rows = _reme_families(jobs)
             derived_calls += sum(int(row["rounds_planned"]) for row in reme_family_rows)
+        # Hindsight captures reserve one guard call per planned segment.
+        # The /hindsight/ gateway route itself is registered by the
+        # hindsight server module at arm start (same pattern as the
+        # ReMe shard routes), sharing this run's one egress bucket.
+        if (
+            "hindsight" in config["arms"]
+            and config.get("_hindsight_config") is not None
+        ):
+            hindsight_family_rows = _hindsight_families(jobs)
+            derived_calls += sum(
+                int(row["rounds_planned"]) for row in hindsight_family_rows
+            )
+        # Cognee captures reserve one guard call per planned segment.
+        # The /cognee/ gateway route itself is registered by the
+        # cognee server module at arm start (same pattern as the
+        # hindsight route), sharing this run's one egress bucket.
+        if "cognee" in config["arms"] and config.get("_cognee_config") is not None:
+            cognee_family_rows = _cognee_families(jobs)
+            derived_calls += sum(
+                int(row["rounds_planned"]) for row in cognee_family_rows
+            )
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):
             derived_calls += len(jobs)
@@ -3370,15 +5571,77 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
     validate_config(config)
     ensure_api_key(config)
     Path(config["out_dir"]).mkdir(parents=True, exist_ok=True)
+    # One run-wide provider token bucket behind ONE gateway listener.
+    # In live mode every provider egress path is routed through the
+    # single GatewayProxy (runner route for agent/judge/mem0, core
+    # route for LedgerMind generation, per-shard reme-s<i> routes for
+    # ReMe containers), sharing this single bucket; in-process client
+    # limiters are disabled when a bucket exists — the gateway bucket
+    # is the only limiter. Routing at live is preserved even without
+    # provider limits (bucket None = unlimited, metering kept);
+    # offline behavior is unchanged (no gateway, shared in-process
+    # bucket / none).
+    # Small burst for the live egress bucket: worst-case attempts in
+    # any 60s window ~= burst_cap + rpm (15 + 150 = 165 at the shipped
+    # provider_rpm=150) instead of 2*rpm with a full-bucket start; the
+    # sustained rate stays rpm/min.
+    _egress_rpm = config.get("provider_rpm")
+    _egress_burst_cap = max(1, int(_egress_rpm) // 10) if _egress_rpm else None
+    egress_bucket = make_provider_quota_limiter(
+        dict(config), burst_cap=_egress_burst_cap
+    )
+    proxy_routed = str(config.get("mode")) == "live"
+    client_limiter: Any | None = egress_bucket
+    proxy_limiter: Any | None = egress_bucket
+    gateway: GatewayProxy | None = None
+    if proxy_routed:
+        routes: dict[str, MeteringProxy] = {
+            "runner": _make_runner_egress_route_proxy(config, egress_bucket)
+        }
+        core_routed = bool(
+            "ledgermind" in config["arms"] and config.get("_ledgermind_config")
+        )
+        if core_routed:
+            routes["ledgermind-core"] = _make_ledgermind_core_route_proxy(
+                config, egress_bucket
+            )
+        gateway = GatewayProxy(routes)
+        gateway.start()
+        _apply_provider_egress_routing(config, gateway, core_routed)
+        if egress_bucket is not None:
+            client_limiter = ProviderQuotaLimiter()  # disabled (no-op acquire)
     results = []
-    for arm in config["arms"]:
-        guard = BudgetGuard(
-            max_calls=config["max_calls"], budget_cap_usd=config["budget_cap_usd"]
-        )
-        gate = make_generation_gate(config, guard)
-        results.append(
-            run_arm(config, arm, jobs, hashes, derived, guard, generation_gate=gate)
-        )
+    try:
+        for arm in config["arms"]:
+            guard = BudgetGuard(
+                max_calls=config["max_calls"], budget_cap_usd=config["budget_cap_usd"]
+            )
+            # No config-built GenerationGate is passed to agent/judge
+            # paths: workers are their sole parallelism limiter (one
+            # worker thread runs at most one active agent call at a
+            # time). Provider RPM/TPM enforcement lives in the egress
+            # proxies above (or the shared in-process bucket when not
+            # routed). Mem0 extraction gets its own counting-only
+            # unlimited gate inside the mem0 family path (metering
+            # only, no concurrency cap).
+            gate = None
+            results.append(
+                run_arm(
+                    config,
+                    arm,
+                    jobs,
+                    hashes,
+                    derived,
+                    guard,
+                    generation_gate=gate,
+                    quota_limiter=client_limiter,
+                    proxy_limiter=proxy_limiter,
+                    gateway=gateway,
+                )
+            )
+    finally:
+        if gateway is not None:
+            gateway.stop()
     return {
         "name": config["name"],
         "protocol": "action_task",

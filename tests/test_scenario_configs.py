@@ -1,13 +1,14 @@
 """Canonical scenario-config inventory.
 
-The benchmark launches from exactly six shipped scenario configs, all
+The benchmark launches from exactly seven shipped scenario configs, all
 of them live on the current corpus; live configs must declare their
 parallelism/budget explicitly in the scenario file and must enable the
 semantic judge ``judge_enabled=true`` there (the loader rejects silent
 DEFAULTS and literal scoring — see load_config). ``all-mem0.json``
 is the canonical mem0 config (continuous family path) and
-``all-reme.json`` its reme twin; ``mini.json`` keeps the synthetic
-mini fixture by design.
+``all-reme.json`` its reme twin; ``all-hindsight.json`` is the
+hindsight twin; ``all-cognee.json`` is the cognee twin;
+``mini.json`` keeps the synthetic mini fixture by design.
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ CANONICAL = {
     "all-ledgermind.json",
     "all-mem0.json",
     "all-reme.json",
+    "all-hindsight.json",
+    "all-cognee.json",
 }
 LIVE_FILES = (
     "mini.json",
@@ -41,6 +44,8 @@ LIVE_FILES = (
     "all-ledgermind.json",
     "all-mem0.json",
     "all-reme.json",
+    "all-hindsight.json",
+    "all-cognee.json",
 )
 LIVE_BUDGETS = {
     "mini.json": 3.0,
@@ -49,6 +54,10 @@ LIVE_BUDGETS = {
     "all-ledgermind.json": 3.0,
     "all-mem0.json": 3.0,
     "all-reme.json": 3.0,
+    "all-hindsight.json": 3.0,
+    # Owner-raised exception (2026-12-11): the tools cognify projection
+    # ($6.5, range 5.2-9.4) does not fit the canonical $3.0 cap.
+    "all-cognee.json": 10.0,
 }
 ALL_SIX_ARMS = [
     "no_memory",
@@ -65,17 +74,21 @@ LIVE_ARMS_BY_FILE = {
     "all-ledgermind.json": ["ledgermind"],
     "all-mem0.json": ["mem0_oss"],
     "all-reme.json": ["reme"],
+    "all-hindsight.json": ["hindsight"],
+    "all-cognee.json": ["cognee"],
 }
 MEM0_FILES = {"mini.json", "all.json", "all-mem0.json"}
 LEDGERMIND_FILES = {"mini.json", "all.json", "all-ledgermind.json"}
 REME_FILES = {"mini.json", "all.json", "all-reme.json"}
+HINDSIGHT_FILES = {"all-hindsight.json"}
+COGNEE_FILES = {"all-cognee.json"}
 
 
 def _raw(name: str) -> dict:
     return json.loads((SCENARIOS_DIR / name).read_text(encoding="utf-8"))
 
 
-def test_scenario_inventory_is_exactly_the_canonical_six() -> None:
+def test_scenario_inventory_is_exactly_the_canonical_eight() -> None:
     assert {path.name for path in SCENARIOS_DIR.glob("*.json")} == CANONICAL
 
 
@@ -93,16 +106,13 @@ def test_live_scenario_configs_declare_explicit_gates(name: str) -> None:
     assert raw["mode"] == "live"
     assert raw["allow_live"] is True
     assert raw["judge_enabled"] is True
-    assert raw["workers"] == 4
-    if name in LEDGERMIND_FILES:
-        assert raw["ledgermind_shards"] == 4
-    else:
-        assert "ledgermind_shards" not in raw
-    if name in REME_FILES:
-        assert raw["reme_shards"] == 4
-    else:
-        assert "reme_shards" not in raw
-    assert raw["generation_concurrency"] == 50
+    assert raw["workers"] == 12
+    # Single-knob parallelism: no *_shards keys in shipped configs;
+    # effective shard counts derive from workers in the loader.
+    assert "ledgermind_shards" not in raw
+    assert "reme_shards" not in raw
+    assert "hindsight_shards" not in raw
+    assert "generation_concurrency" not in raw
     assert float(raw["budget_cap_usd"]) > 0
     assert float(raw["budget_cap_usd"]) == LIVE_BUDGETS[name]
     assert raw["provider_file"]
@@ -123,11 +133,19 @@ def test_live_scenario_configs_declare_explicit_gates(name: str) -> None:
         assert (SCENARIOS_DIR / raw["reme_file"]).is_file()
     else:
         assert "reme_file" not in raw
+    if name in HINDSIGHT_FILES:
+        assert raw["hindsight_file"]
+        assert (SCENARIOS_DIR / raw["hindsight_file"]).is_file()
+    else:
+        assert "hindsight_file" not in raw
+    if name in COGNEE_FILES:
+        assert raw["cognee_file"]
+        assert (SCENARIOS_DIR / raw["cognee_file"]).is_file()
+    else:
+        assert "cognee_file" not in raw
 
 
-@pytest.mark.parametrize(
-    "missing_key", ["workers", "generation_concurrency", "budget_cap_usd"]
-)
+@pytest.mark.parametrize("missing_key", ["workers", "budget_cap_usd"])
 @pytest.mark.parametrize("as_null", [False, True], ids=["absent", "null"])
 def test_loader_rejects_live_config_without_explicit_key(
     tmp_path: Path, missing_key: str, as_null: bool
@@ -151,7 +169,14 @@ def test_loader_rejects_live_config_without_explicit_key(
 def _write_tmp_scenario(tmp_path: Path, raw: dict) -> Path:
     # Sidecar refs in the shipped files are relative to configs/scenarios/;
     # point them at the real templates in absolute form for the tmp copy.
-    for ref_key in ("provider_file", "mem0_file", "ledgermind_file", "reme_file"):
+    for ref_key in (
+        "provider_file",
+        "mem0_file",
+        "ledgermind_file",
+        "reme_file",
+        "hindsight_file",
+        "cognee_file",
+    ):
         if ref_key in raw:
             raw[ref_key] = str(ROOT / "configs" / Path(raw[ref_key]).name)
     path = tmp_path / "scenario.json"
@@ -159,19 +184,16 @@ def _write_tmp_scenario(tmp_path: Path, raw: dict) -> Path:
     return path
 
 
-@pytest.mark.parametrize("as_null", [False, True], ids=["absent", "null"])
-def test_loader_rejects_live_ledgermind_config_without_ledgermind_shards(
-    tmp_path: Path, as_null: bool
-) -> None:
+def test_live_ledgermind_shards_derived_from_workers(tmp_path: Path) -> None:
+    # No ledgermind_shards key in the shipped config: the loader
+    # derives the effective shard count from workers (12).
     raw = _raw("mini.json")  # live, ledgermind arm present
-    assert raw["ledgermind_shards"] == 4
-    if as_null:
-        raw["ledgermind_shards"] = None
-    else:
-        raw.pop("ledgermind_shards")
+    assert "ledgermind_shards" not in raw
+    assert raw["workers"] == 12
     path = _write_tmp_scenario(tmp_path, raw)
-    with pytest.raises(SessionActionError, match="ledgermind_shards"):
-        runner.load_config(path)
+    config = runner.load_config(path)
+    assert config["ledgermind_shards"] == 12
+    assert runner._ledgermind_shards_of(config) == 12
 
 
 @pytest.mark.parametrize("value", [0, "4", True], ids=["zero", "string", "bool"])
@@ -186,15 +208,17 @@ def test_loader_rejects_invalid_ledgermind_shards_value(
 
 
 def test_offline_ledgermind_without_shards_loads_as_one_family_shard() -> None:
-    # Offline ledgermind configs may omit ledgermind_shards (the live
-    # loader gate above is unchanged); the family runner then uses a
-    # single shard. Offline validation requires a test factory seam,
-    # injected here exactly like the sharding tests do.
+    # Offline ledgermind configs may omit ledgermind_shards; the
+    # effective count derives from workers (1 here), so the family
+    # runner uses a single shard. Offline validation requires a
+    # test factory seam, injected here exactly like the sharding
+    # tests do.
     config = runner.load_config(SCENARIOS_DIR / "mini.json")
     config.update(
         mode="offline",
         provider="recording_mock",
         allow_live=False,
+        workers=1,
         ledgermind_shards=None,
         arms=["ledgermind"],
         judge_enabled=False,
@@ -204,7 +228,7 @@ def test_offline_ledgermind_without_shards_loads_as_one_family_shard() -> None:
     config.pop("_mem0_config", None)
     config["mem0_file"] = None
     runner.validate_config(config)
-    assert config["ledgermind_shards"] is None
+    assert runner._ledgermind_shards_of(config) == 1
     jobs, _hashes, _derived = runner.build_jobs(config)
     families = runner._ledgermind_families(jobs)
     assignment = runner._assign_ledgermind_families(
@@ -217,12 +241,14 @@ def test_offline_ledgermind_without_shards_loads_as_one_family_shard() -> None:
 
 
 def test_live_config_without_ledgermind_arm_loads_without_shards() -> None:
-    # The shards gate fires only for live configs carrying the ledgermind
-    # arm; other live arms load with the key unset (None).
+    # No *_shards keys anywhere in shipped configs: the loaded
+    # effective value derives from workers (12) even for configs
+    # without the ledgermind arm (the value is simply unused there).
     for name in ("all-baselines.json", "all-mem0.json"):
         config = runner.load_config(SCENARIOS_DIR / name)
         assert "ledgermind" not in config["arms"]
-        assert config["ledgermind_shards"] is None
+        assert config["ledgermind_shards"] == 12
+        assert runner._ledgermind_shards_of(config) == config["workers"]
 
 
 @pytest.mark.parametrize("judge_enabled", [None, False], ids=["absent", "false"])
@@ -244,19 +270,16 @@ def test_loader_rejects_live_config_without_semantic_judge(
         runner.load_config(path)
 
 
-@pytest.mark.parametrize("as_null", [False, True], ids=["absent", "null"])
-def test_loader_rejects_live_reme_config_without_reme_shards(
-    tmp_path: Path, as_null: bool
-) -> None:
+def test_live_reme_shards_derived_from_workers(tmp_path: Path) -> None:
+    # No reme_shards key in the shipped config: effective shards
+    # derive from workers (12) in the loader.
     raw = _raw("all-reme.json")  # live, reme arm present
-    assert raw["reme_shards"] == 4
-    if as_null:
-        raw["reme_shards"] = None
-    else:
-        raw.pop("reme_shards")
+    assert "reme_shards" not in raw
+    assert raw["workers"] == 12
     path = _write_tmp_scenario(tmp_path, raw)
-    with pytest.raises(SessionActionError, match="reme_shards"):
-        runner.load_config(path)
+    config = runner.load_config(path)
+    assert config["reme_shards"] == 12
+    assert runner._reme_shards_of(config) == 12
 
 
 @pytest.mark.parametrize("value", [0, "4", True], ids=["zero", "string", "bool"])
@@ -276,8 +299,8 @@ def test_all_mem0_config_loads_with_corpus_paths() -> None:
     config = runner.load_config(SCENARIOS_DIR / "all-mem0.json")
     assert config["arms"] == ["mem0_oss"]
     assert config["judge_enabled"] is True
-    assert config["workers"] == 4
-    assert config["generation_concurrency"] == 50
+    assert config["workers"] == 12
+    assert "generation_concurrency" not in config
     assert float(config["budget_cap_usd"]) == 3.0
     assert config["top_k"] == 8
     assert config["memory_injection_budget_tokens"] == 4096
@@ -292,14 +315,58 @@ def test_all_reme_config_loads_with_corpus_paths() -> None:
     config = runner.load_config(SCENARIOS_DIR / "all-reme.json")
     assert config["arms"] == ["reme"]
     assert config["judge_enabled"] is True
-    assert config["workers"] == 4
-    assert config["generation_concurrency"] == 50
+    assert config["workers"] == 12
+    assert "generation_concurrency" not in config
     assert float(config["budget_cap_usd"]) == 3.0
     assert config["top_k"] == 8
     assert config["memory_injection_budget_tokens"] == 4096
-    assert config["reme_shards"] == 4
+    assert config["reme_shards"] == 12
     assert config["_reme_config"] is not None
     assert config["reme"]["probe_read_path"] == "hook_fork_recall_only"
+    for key in ("corpus", "sessions", "rubric"):
+        assert "memory-lifecycle-2026-11-22" in str(config[key])
+        assert (ROOT / str(config[key])).is_file()
+
+
+def test_all_hindsight_config_loads_with_corpus_paths() -> None:
+    # Canonical continuous-family hindsight config: judge-only scoring,
+    # explicit parallelism/budget, current-corpus paths that exist.
+    config = runner.load_config(SCENARIOS_DIR / "all-hindsight.json")
+    assert config["arms"] == ["hindsight"]
+    assert config["judge_enabled"] is True
+    assert config["workers"] == 12
+    assert "generation_concurrency" not in config
+    assert float(config["budget_cap_usd"]) == 3.0
+    assert config["top_k"] == 8
+    assert config["memory_injection_budget_tokens"] == 4096
+    assert config["_hindsight_config"] is not None
+    assert config["hindsight"]["probe_read_path"] == "plugin_hook_fork_recall_only"
+    assert config["hindsight"]["topology"] == "one_server"
+    for key in ("corpus", "sessions", "rubric"):
+        assert "memory-lifecycle-2026-11-22" in str(config[key])
+        assert (ROOT / str(config[key])).is_file()
+
+
+def test_all_cognee_config_loads_with_corpus_paths() -> None:
+    # Canonical continuous-family cognee config: judge-only scoring,
+    # explicit parallelism/budget, current-corpus paths that exist.
+    config = runner.load_config(SCENARIOS_DIR / "all-cognee.json")
+    assert config["arms"] == ["cognee"]
+    assert config["judge_enabled"] is True
+    assert config["workers"] == 12
+    assert "generation_concurrency" not in config
+    # Owner-raised exception (2026-12-11): tools cognify projection
+    # $6.5 does not fit the canonical $3.0 cap; barrier raised after
+    # the posttooluse smoke I1-P2 hit the 600s barrier timeout.
+    assert float(config["budget_cap_usd"]) == 10.0
+    assert config["_cognee_config"].limits.barrier_timeout_s == 2400
+    assert config["_cognee_config"].limits.barrier_turn_allowance_s == 90
+    assert config["top_k"] == 8
+    assert config["memory_injection_budget_tokens"] == 4096
+    assert config["_cognee_config"] is not None
+    assert config["cognee"]["probe_read_path"] == "plugin_hook_fork_recall_only"
+    assert config["cognee"]["topology"] == "one_server"
+    assert config["cognee"]["plugin"]["version"] == "1.8.2"
     for key in ("corpus", "sessions", "rubric"):
         assert "memory-lifecycle-2026-11-22" in str(config[key])
         assert (ROOT / str(config[key])).is_file()

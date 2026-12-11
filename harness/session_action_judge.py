@@ -636,9 +636,20 @@ class LiveSemanticJudge:
 
 
 def make_live_semantic_judge(
-    config: Mapping[str, Any], guard: Any, generation_gate: Any = None
+    config: Mapping[str, Any],
+    guard: Any,
+    generation_gate: Any = None,
+    quota_limiter: Any | None = None,
 ) -> LiveSemanticJudge:
-    """Build the live judge for one arm, sharing guard/gate/limiter."""
+    """Build the live judge for one arm, sharing guard/gate/limiter.
+
+    ``quota_limiter`` is the benchmark-global provider token bucket
+    (created once in ``run()``); when passed it is reused as-is so
+    judge attempts draw on the same bucket as agent/extraction/ReMe
+    proxy attempts. Falls back to a fresh config-derived limiter when
+    neither a gate nor an explicit limiter is supplied (standalone
+    callers such as the rescore tool).
+    """
 
     from .session_action_providers import (
         OpenAICompatibleChatProvider,
@@ -652,6 +663,8 @@ def make_live_semantic_judge(
     limiter = (
         generation_gate.limiter
         if generation_gate is not None
+        else quota_limiter
+        if quota_limiter is not None
         else make_provider_quota_limiter(dict(config))
     )
     cached_rate = config.get("cached_input_rate_usd_per_million")

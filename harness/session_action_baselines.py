@@ -1871,8 +1871,27 @@ def build_manifest(
         manifest["reme_config_digest"] = str(config.get("reme_config_digest") or "")
         reme_block = config.get("reme")
         manifest["reme"] = dict(reme_block) if isinstance(reme_block, Mapping) else {}
-    if config.get("generation_concurrency") is not None:
-        manifest["generation_concurrency"] = int(config["generation_concurrency"])
+    if config.get("hindsight_file_sha256"):
+        manifest["hindsight_file_sha256"] = str(config["hindsight_file_sha256"])
+        manifest["hindsight_config_digest"] = str(
+            config.get("hindsight_config_digest") or ""
+        )
+        manifest["hindsight_plugin_sha256"] = str(
+            config.get("hindsight_plugin_sha256") or ""
+        )
+        hindsight_block = config.get("hindsight")
+        manifest["hindsight"] = (
+            dict(hindsight_block) if isinstance(hindsight_block, Mapping) else {}
+        )
+    if config.get("cognee_file_sha256"):
+        manifest["cognee_file_sha256"] = str(config["cognee_file_sha256"])
+        manifest["cognee_config_digest"] = str(config.get("cognee_config_digest") or "")
+        manifest["cognee_plugin_sha256"] = str(config.get("cognee_plugin_sha256") or "")
+        manifest["cognee_image_digest"] = str(config.get("cognee_image_digest") or "")
+        cognee_block = config.get("cognee")
+        manifest["cognee"] = (
+            dict(cognee_block) if isinstance(cognee_block, Mapping) else {}
+        )
     if config.get("judge_enabled"):
         from .session_action_judge import judge_manifest_block
 
@@ -2036,17 +2055,28 @@ def aggregate_metrics(
     if memory_stats is not None:
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
-    if arm == "reme" and memory_stats is not None:
+    if (
+        arm in ("reme", "hindsight", "cognee", "ledgermind")
+        and memory_stats is not None
+    ):
         # Additive reme split (finding F4): the guard's spent USD
         # already includes memory settled via record_cost from the
         # metering proxy, so agent+judge is the remainder. Legacy
         # arms keep cost_scope/memory_cost_status byte-identical.
+        # LedgerMind joins the split with its own honest status: muse
+        # money settles from the gateway route ledger (telescope), but
+        # the jev leg bypasses the gateway by pinned product design and
+        # is booked from telemetry reported_cost — not a uniform
+        # metered_proxy. Completeness rides on
+        # memory_stats["metering_complete"].
         memory_cost = float(memory_stats.get("extraction_cost_usd") or 0.0)
         metrics["costs"]["memory_cost_usd"] = round(memory_cost, 8)
         metrics["costs"]["agent_and_judge_cost_usd"] = round(
             float(cost_usd) - memory_cost, 8
         )
-        metrics["costs"]["memory_cost_status"] = "metered_proxy"
+        metrics["costs"]["memory_cost_status"] = (
+            "metered_gateway_jev_telemetry" if arm == "ledgermind" else "metered_proxy"
+        )
     return metrics
 
 
@@ -2255,6 +2285,50 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         reme_block = manifest.get("reme")
         if reme_block is not None and not isinstance(reme_block, Mapping):
             errors.append("manifest reme is not an object")
+    # Additive hindsight checks: only branch on hindsight keys, so
+    # bundles without the hindsight arm verify exactly as before.
+    if "hindsight_file_sha256" in manifest:
+        digest_value = manifest.get("hindsight_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest hindsight_file_sha256 is not a 64-hex digest")
+        for digest_key in ("hindsight_config_digest", "hindsight_plugin_sha256"):
+            config_digest = manifest.get(digest_key)
+            if config_digest is not None:
+                core = (
+                    config_digest[len("sha256:") :]
+                    if isinstance(config_digest, str)
+                    and config_digest.startswith("sha256:")
+                    else config_digest
+                )
+                if not (isinstance(core, str) and hex_digest.match(core)):
+                    errors.append(f"manifest {digest_key} is not a sha256 digest")
+        hindsight_block = manifest.get("hindsight")
+        if hindsight_block is not None and not isinstance(hindsight_block, Mapping):
+            errors.append("manifest hindsight is not an object")
+    # Additive cognee checks: only branch on cognee keys, so bundles
+    # without the cognee arm verify exactly as before.
+    if "cognee_file_sha256" in manifest:
+        digest_value = manifest.get("cognee_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest cognee_file_sha256 is not a 64-hex digest")
+        for digest_key in (
+            "cognee_config_digest",
+            "cognee_plugin_sha256",
+            "cognee_image_digest",
+        ):
+            config_digest = manifest.get(digest_key)
+            if config_digest is not None:
+                core = (
+                    config_digest[len("sha256:") :]
+                    if isinstance(config_digest, str)
+                    and config_digest.startswith("sha256:")
+                    else config_digest
+                )
+                if not (isinstance(core, str) and hex_digest.match(core)):
+                    errors.append(f"manifest {digest_key} is not a sha256 digest")
+        cognee_block = manifest.get("cognee")
+        if cognee_block is not None and not isinstance(cognee_block, Mapping):
+            errors.append("manifest cognee is not an object")
     # Additive semantic-judge checks (protocol stays v5, rubric stays v3):
     # only branch on the manifest judge block / per-probe judge keys, so
     # literal bundles verify exactly as before.
