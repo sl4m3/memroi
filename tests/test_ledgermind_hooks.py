@@ -788,7 +788,7 @@ def test_recall_hang_times_out_as_memory_error(tmp_path, monkeypatch):
     backend.close()
 
 
-def test_recall_oversize_packs_to_budget_and_topk(tmp_path, monkeypatch):
+def test_recall_oversize_packs_to_budget_without_item_cap(tmp_path, monkeypatch):
     hook = write_fake_hook(tmp_path)
     lines = "\n".join(
         f"- Item{index} [fact]: " + ("word " * 300) for index in range(30)
@@ -803,8 +803,9 @@ def test_recall_oversize_packs_to_budget_and_topk(tmp_path, monkeypatch):
     )
     ctx = backend.recall("big answer please")
     assert ctx.tokens <= 4096
-    assert ctx.item_count <= 8
-    assert ctx.omitted_count > 0
+    # Only the budget packs; top_k=8 cuts nothing in the harness.
+    assert ctx.item_count > 8
+    assert ctx.omitted_count == 30 - ctx.item_count > 0
     assert ctx.diagnostics["returned_count"] == 30
     backend.close()
 

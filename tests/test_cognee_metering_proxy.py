@@ -374,5 +374,6 @@ def test_hanging_upstream_times_out(upstream, tmp_path):
     finally:
         FakeUpstreamCG.hang_s = 0.0
         gateway.stop()
-    # The shipped constant stays a bounded 180s (phase-0 justification).
-    assert COGNEE_PROXY_REQUEST_TIMEOUT_S == 180.0
+    # The proxy is never stricter than Cognee itself: the pinned server
+    # sets no per-call timeout, so litellm's default 6000s applies.
+    assert COGNEE_PROXY_REQUEST_TIMEOUT_S == 6000.0

@@ -61,11 +61,18 @@ _DEFAULT_RATES: dict[str, float] = {
     "output": 0.35,
 }
 
-# Finite upstream timeout for the cognee metering proxy. Justification
-# mirrors the ReMe/Hindsight precedent (180s: p99 ~18s, observed max
-# ~36s in the ReMe ledgers); phase-0 cognee extraction calls completed
-# in ~1-8s. 180s bounds a hung upstream instead of stalling a barrier.
-COGNEE_PROXY_REQUEST_TIMEOUT_S = 180.0
+# Upstream timeout for the cognee metering proxy = what Cognee ships.
+# The pinned server (cognee 1.6.10, default structured_output_framework
+# "litellm_native") calls litellm.acompletion with no timeout argument
+# (cognee/infrastructure/llm/structured_output_framework/litellm_native/
+# native_adapter.py), so its per-call limit is litellm's default
+# request_timeout: DEFAULT_REQUEST_TIMEOUT_SECONDS = 6000.0 in
+# litellm/constants.py (cognee pins litellm>=1.102.2,<2.0.0; checked on
+# 1.113.2). A shorter proxy timeout would cut calls the product itself
+# would still wait for (the ReMe/Letta pattern), so the proxy must not
+# be stricter than the product. The stage barrier budget still bounds
+# a hung upstream for the run as a whole.
+COGNEE_PROXY_REQUEST_TIMEOUT_S = 6000.0
 
 _DOWNLOAD_MARKERS = ("pplx-embed-v1", "GLiNER", "gliner")
 _DEFAULT_USER_EMAIL = "default_user@example.com"

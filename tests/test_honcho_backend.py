@@ -349,14 +349,20 @@ def test_recall_reads_through_fork_and_strips_non_memory(tmp_path):
     assert fork_calls[1]["payload"]["prompt"] == "which package manager?"
 
 
-def test_recall_respects_top_k_and_budget(tmp_path):
+def test_recall_ignores_top_k_but_respects_budget(tmp_path):
     hooks = FakePluginHooks()
     hooks.representation_lines = [f"fact number {i} " + "x" * 40 for i in range(30)]
+    # No harness item cap: top_k=10 cuts nothing, only an explicit
+    # budget (FTS5-style) can.
     backend = _backend(tmp_path, hooks=hooks, top_k=10, budget_tokens=80)
     ctx = backend.recall("q", probe_id="p")
-    assert ctx.item_count <= 10
     assert ctx.tokens <= 80
-    assert ctx.omitted_count >= 20
+    assert ctx.omitted_count == ctx.diagnostics["returned_count"] - ctx.item_count
+    assert ctx.diagnostics["context_limit"] is None
+    uncapped = _backend(tmp_path / "uncapped", hooks=hooks, top_k=10, budget_tokens=None)
+    full = uncapped.recall("q", probe_id="p")
+    assert full.item_count == full.diagnostics["returned_count"] > 10
+    assert full.omitted_count == 0
 
 
 def test_recall_retries_then_fails_without_context_cache(tmp_path):

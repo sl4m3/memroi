@@ -2082,17 +2082,18 @@ class RemeBackend:
         inner = _extract_reme_context(_extract_additional_context(result))
         chunks_all = _chunk_reme_context(inner)
         returned_count = len(chunks_all)
-        truncated_by_top_k = max(0, len(chunks_all) - self.top_k)
-        chunks = chunks_all[: self.top_k]
+        # No harness item cap: the plugin's own searchLimit bounds the
+        # recall and real Codex injects the whole hook output.
+        chunks = chunks_all
         packed_text, tokens, truncated, omitted, selected = pack_complete_context(
             chunks, self.budget_tokens
         )
-        omitted_total = int(omitted) + int(truncated_by_top_k)
+        omitted_total = int(omitted)
         diagnostics: dict[str, Any] = {
             "backend": self.name,
             "deviation": REME_RENDER_DEVIATION,
             "probe_read_path": "hook_fork_recall_only",
-            "context_limit": self.top_k,
+            "context_limit": None,
             "returned_count": returned_count,
             "selected_indices": selected,
             "omitted_count": omitted_total,

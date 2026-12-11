@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **No harness item cut for memory arms; Cognee proxy timeout = Cognee's own:**
+  the Cognee, ReMe, LedgerMind and Honcho backends no longer cut recall to
+  the scenario `top_k` after the product has shaped it. Each injects every
+  item its own recall delivers (Cognee's plugin already applies TOP_K=5 and
+  its own per-passage and per-context trims; LedgerMind keeps its shipped
+  `context_limit` and soft budget; Honcho renders at most 5 lines itself).
+  Before, the cut dropped Cognee's "Relevant entities" and "Related facts"
+  blocks, which ride on the last item. `sqlite_fts5` keeps its own top_k=8
+  and 4096 cap. The Cognee metering proxy's upstream timeout is now 6000 s
+  (was 180 s): Cognee 1.6.10 calls `litellm.acompletion` with no timeout, so
+  litellm's `DEFAULT_REQUEST_TIMEOUT_SECONDS = 6000.0` applies, and the proxy
+  must not be stricter than the product.
+
 - **No benchmark injection cap for memory arms:** the shared 4096-token
   injection budget no longer applies to memory systems. Each one injects
   what it delivers under its own developer limits, and a memory without

@@ -1942,14 +1942,13 @@ class LedgerMindBackend:
         text = _extract_additional_context(result)
         chunks = _chunk_context(text) if text else []
         returned_count = len(chunks)
-        truncated_by_top_k = 0
-        if len(chunks) > self.top_k:
-            truncated_by_top_k = len(chunks) - self.top_k
-            chunks = chunks[: self.top_k]
+        # No harness item cap: the product's own context_limit (set in
+        # the lifecycle config from self.top_k) and soft budget bound
+        # the hook output, and real Codex injects it whole.
         packed_text, tokens, truncated, omitted, selected = pack_complete_context(
             chunks, self.budget_tokens
         )
-        omitted_total = int(omitted) + int(truncated_by_top_k)
+        omitted_total = int(omitted)
         diagnostics: dict[str, Any] = {
             "backend": self.name,
             "deviation": LEDGERMIND_RENDER_DEVIATION,
@@ -1958,7 +1957,7 @@ class LedgerMindBackend:
             "selected_indices": selected,
             "omitted": omitted_total,
             "omitted_count": omitted_total,
-            "truncated": bool(truncated or truncated_by_top_k),
+            "truncated": bool(truncated),
             "hook_failures": self._stats.hook_failures,
             "probe_read_path": "hook_fork",
         }

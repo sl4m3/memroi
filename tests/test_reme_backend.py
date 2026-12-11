@@ -940,13 +940,15 @@ def test_stats_delta_sums_to_cumulative(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_probe_fork_recall_parses_and_truncates(tmp_path, monkeypatch):
+def test_probe_fork_recall_parses_without_item_cap(tmp_path, monkeypatch):
     hook = write_fake_hook(tmp_path)
+    # top_k below the hook's item count must not cut anything: the
+    # plugin's searchLimit bounds the recall, Codex injects it whole.
     backend, _s, record_path, _c = make_backend(tmp_path, monkeypatch, hook, top_k=2)
     backend.ingest_rounds([complete_segment("E2-r1")])
     memory = backend.recall("when is the deploy window?", probe_id="E2-P1")
-    assert memory.item_count == 2
-    assert memory.omitted_count == 1
+    assert memory.item_count == 3
+    assert memory.omitted_count == 0
     assert "FACT-ONE" in memory.text
     assert "<reme-context" not in memory.text
     assert "Treat the following" not in memory.text

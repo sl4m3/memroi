@@ -76,9 +76,13 @@ Phase-0 facts frozen here (cognee plan gates G0-G6, 2026-12-11):
   ``[dataset <name>]`` marks, wrapped in a status line, a memory
   header and a credit instruction; the backend strips the preamble,
   splits marked passages into items (counting foreign-dataset
-  marks), keeps the plugin's own ``top_k=5`` (the plugin hardcodes
-  it for its graph scope; ``recall.top_k`` in the arm config carries
-  the same value) and injects whole items with no benchmark injection cap. The plugin recall trim stays at its
+  marks) and injects every item whole, with no harness item cap and
+  no benchmark injection cap: the plugin already applied its own
+  ``top_k=5`` to the server search (``recall.top_k`` in the arm
+  config records that product value; the harness does not cut by
+  it) and real Codex injects the whole lookup output, including the
+  ``Relevant entities`` / ``Related facts`` blocks that ride on the
+  last passage item. The plugin recall trim stays at its
   product defaults (passage 2000 chars / context 12000 chars /
   top_k 5): the harness sets no recall-trim env overrides, exactly
   as in real Codex life.
@@ -2514,17 +2518,22 @@ class CogneeBackend:
         )
         self._stats.foreign_datasets_observed += int(foreign)
         returned_count = len(items_all)
-        truncated_by_top_k = max(0, len(items_all) - self.top_k)
-        chunks = items_all[: self.top_k]
+        # No harness item cap: the plugin already applied its own
+        # TOP_K=5 to the server search and its own passage/context
+        # trim, and real Codex injects the whole lookup output. The
+        # item split is only for accounting (entities and facts ride
+        # on the last passage item, so a cap here dropped them).
+        chunks = items_all
         packed_text, tokens, truncated, omitted, selected = pack_complete_context(
             chunks, self.budget_tokens
         )
-        omitted_total = int(omitted) + int(truncated_by_top_k)
+        omitted_total = int(omitted)
         diagnostics: dict[str, Any] = {
             "backend": self.name,
             "deviation": COGNEE_RENDER_DEVIATION,
             "probe_read_path": "plugin_hook_fork_recall_only",
-            "context_limit": self.top_k,
+            "context_limit": None,
+            "plugin_top_k": self.top_k,
             "returned_count": returned_count,
             "selected_indices": selected,
             "omitted_count": omitted_total,

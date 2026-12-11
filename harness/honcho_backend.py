@@ -59,8 +59,8 @@ reflection, then the probe):
 Recall shaping: ``recall`` returns the ``<honcho-memory>`` block (at
 most five representation lines plus the peer card), a line pointing
 the agent at Honcho MCP tools, and a link to the Honcho web app. The
-harness keeps the block (the plugin's own 5-line limit; the
-scenario ``top_k`` never bites) with no benchmark injection cap; the MCP hint and the web link are dropped
+harness keeps the whole block (the plugin's own 5-line limit; no
+harness item cap) with no benchmark injection cap; the MCP hint and the web link are dropped
 because no MCP server is registered in the harness (hook entrypoints
 only) and the web app is not reachable for a local server.
 """
@@ -142,8 +142,8 @@ HONCHO_DEVIATIONS: tuple[str, ...] = (
     "SessionStart->recall and UserPromptSubmit->prompt with the probe query; "
     "the plugin's recall is the peer context (representation + peer card), "
     "not conditioned on the query, as in real Codex life",
-    "recall shaping: the <honcho-memory> block is kept and capped at top_k "
-    "lines (the plugin renders at most 5), no benchmark injection cap; the MCP tool hint and "
+    "recall shaping: the <honcho-memory> block is kept whole (the plugin renders "
+    "at most 5 lines; no harness item cap), no benchmark injection cap; the MCP tool hint and "
     "the app.honcho.dev link are dropped (no MCP server is registered in the "
     "harness, hook entrypoints only; the web app is cloud)",
     "deriver batching stays at developer defaults (512-token work units, "
@@ -1703,8 +1703,9 @@ class HonchoBackend:
         )
         items_all, open_tag, dropped = honcho_recall_items(injected)
         self._stats.recall_lines_dropped += int(dropped)
-        truncated_by_top_k = max(0, len(items_all) - self.top_k)
-        chunks = items_all[: self.top_k]
+        # No harness item cap: the plugin's own renderContext limits
+        # bound the hook output, and real Codex injects it whole.
+        chunks = items_all
         open_tag = open_tag or f'<honcho-memory peer="{PEER_NAME}">'
         close_tag = "</honcho-memory>"
         wrapper_tokens = token_count(open_tag) + token_count(close_tag)
@@ -1716,12 +1717,12 @@ class HonchoBackend:
             separator="\n",
         )
         text = f"{open_tag}\n{body}\n{close_tag}" if body else ""
-        omitted_total = int(omitted) + int(truncated_by_top_k)
+        omitted_total = int(omitted)
         diagnostics: dict[str, Any] = {
             "backend": self.name,
             "deviation": HONCHO_RENDER_DEVIATION,
             "probe_read_path": "plugin_hook_fork_recall_only",
-            "context_limit": self.top_k,
+            "context_limit": None,
             "returned_count": len(items_all),
             "selected_indices": selected,
             "omitted_count": omitted_total,

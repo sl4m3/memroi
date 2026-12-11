@@ -1367,13 +1367,17 @@ def test_recall_items_parser_empty():
     assert cb._cognee_recall_items("   \n", own_dataset="ds") == ([], 0)
 
 
-def test_recall_fork_shapes_and_caps(tmp_path, plugin_root):
+def test_recall_fork_shapes_without_item_cap(tmp_path, plugin_root):
+    # top_k below the plugin's item count must not cut anything: the
+    # plugin already applied its own top_k, and real Codex injects the
+    # whole lookup output (entities/facts ride on the last item).
     backend, _server, _state = make_backend(tmp_path, plugin_root, top_k=1)
     backend.ingest_rounds(_segments(("q1", "a1")))
     memory = backend.recall("probe query", probe_id="E2-P1")
-    assert memory.chunks == ["FACT-ONE alpha detail"]
+    assert memory.chunks == ["FACT-ONE alpha detail", "FACT-TWO beta detail"]
     assert memory.diagnostics["returned_count"] == 2
-    assert memory.diagnostics["omitted_count"] >= 1
+    assert memory.diagnostics["omitted_count"] == 0
+    assert memory.diagnostics["context_limit"] is None
     assert memory.diagnostics["probe_read_path"] == "plugin_hook_fork_recall_only"
     assert memory.diagnostics["dataset_name"] == backend.dataset_name
 
