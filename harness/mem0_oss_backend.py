@@ -86,6 +86,65 @@ MEM0_RENDER_DEVIATION = (
     "new round at each user message (lifecycle_rounds semantics)"
 )
 
+# ---------------------------------------------------------------------------
+# mem0 Codex plugin profile (upstream main integrations/codex-plugin,
+# core/memory_core.py + core/hook_runner.py, read 2026-12-11). Copied
+# verbatim so the arm extracts and recalls the way the plugin's authors
+# designed it. Only what mem0 OSS can express is used; see
+# MEM0_PLUGIN_PROFILE_DEVIATION for what the OSS library cannot do.
+# ---------------------------------------------------------------------------
+
+MEM0_PLUGIN_PROJECT_MEMORY_INSTRUCTIONS = """Save concise repository facts that will help with future coding work.
+
+A completed change should produce one memory explaining the resulting behavior, where it is implemented when useful, and any important constraints or reasoning. Exploration or accepted decisions may produce separate memories only when they are independently useful.
+
+Use the coding agent's final response for conclusions about current repository behavior. Do not save proposed or recommended changes unless the user accepted them or the coding agent completed them. Treat subagent responses as supporting repository evidence, not as decisions.
+
+Write about the repository, not the user, assistant, session, or task. Do not include test results, documentation updates, release notes, or temporary state.
+
+If nothing useful was established, return no memories."""
+
+MEM0_PLUGIN_PERSONAL_MEMORY_INSTRUCTIONS = """Save concise facts about the user that will help in any repository: preferred tools, package managers, languages, coding style, review and communication preferences, and anything the user explicitly asked to be remembered about themselves.
+
+Write in the third person about the user, not about the repository, the assistant, the session, or the task. Do not save repository facts, project decisions, commands, or what was built.
+
+Never save that the user has no preferences or that nothing was learned. If nothing was learned about the user, return no memories."""
+
+# The plugin sends both texts on one Platform add (agent_custom_instructions
+# for the project scope, custom_instructions for the user scope). mem0 OSS
+# has a single ``custom_instructions`` slot, so both go in, labelled.
+MEM0_PLUGIN_CUSTOM_INSTRUCTIONS = (
+    "Repository memories:\n"
+    + MEM0_PLUGIN_PROJECT_MEMORY_INSTRUCTIONS
+    + "\n\nUser memories:\n"
+    + MEM0_PLUGIN_PERSONAL_MEMORY_INSTRUCTIONS
+)
+# Periodic checkpoint (memory_core.select_checkpoint_events): a Stop hook
+# flushes once 5 exchanges, 10 messages or 40000 source chars are pending.
+MEM0_PLUGIN_CHECKPOINT_EXCHANGES = 5
+MEM0_PLUGIN_CHECKPOINT_MESSAGES = 10
+MEM0_PLUGIN_CHECKPOINT_SOURCE_CHARS = 40000
+# extraction_message_batches: one add request carries at most 24000 tokens.
+MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS = 24000
+# first_prompt_memory_output: search(top_k=5, rerank=False, latest_only=True)
+# and format_context(max_context_chars=4000) with this heading.
+MEM0_PLUGIN_RECALL_TOP_K = 5
+MEM0_PLUGIN_MAX_CONTEXT_CHARS = 4000
+MEM0_PLUGIN_CONTEXT_HEADING = (
+    "Mem0 found these relevant memories from earlier work in this repository:"
+)
+MEM0_PLUGIN_PROFILE_DEVIATION = (
+    "codex_plugin profile on mem0 OSS: the plugin talks to the hosted Mem0 "
+    "Platform; mem0 OSS 2.2.1 has no custom_categories (the plugin's five "
+    "coding categories are not applied), no separate project/user "
+    "instruction slots (both texts share custom_instructions, labelled) "
+    "and no latest_only search filter. Checkpoint cadence, the 24000-token "
+    "add budget, top_k=5 without rerank and the 4000-char context format "
+    "follow the plugin. The plugin's idle flush (300 s) and session-end "
+    "flush are emulated by flushing pending exchanges at each probe barrier."
+)
+_PLUGIN_PROFILES = frozenset({"codex_plugin", "none"})
+
 _TRANSIENT_CODES = frozenset({429, 502, 503, 504})
 _TRANSIENT_MARKERS = (
     "429",
@@ -114,6 +173,7 @@ _TOP_KEYS = frozenset(
         "history_db_path",
         "ingest",
         "limits",
+        "plugin_profile",
     }
 )
 _LLM_KEYS = frozenset(
@@ -822,6 +882,7 @@ class ResolvedMem0Config:
     timeout_s: float
     add_max_retries: int
     search_max_retries: int
+    plugin_profile: str = "none"
 
     def redacted_dict(self) -> dict[str, Any]:
         """Digest input: secret references only, never values; per-family
@@ -873,6 +934,7 @@ class ResolvedMem0Config:
                 "add_max_retries": self.add_max_retries,
                 "search_max_retries": self.search_max_retries,
             },
+            "plugin_profile": self.plugin_profile,
         }
 
 
@@ -1003,6 +1065,17 @@ def validate_mem0_config(
         "ingest.max_rendered_benchmark_tokens_per_add",
     )
 
+    plugin_profile = raw.get("plugin_profile", "none")
+    if plugin_profile not in _PLUGIN_PROFILES:
+        raise SessionActionError(
+            "mem0 config: plugin_profile must be 'codex_plugin' or 'none'"
+        )
+    if plugin_profile == "codex_plugin" and mode != "off":
+        raise SessionActionError(
+            "mem0 config: plugin_profile 'codex_plugin' searches with "
+            "rerank=False, so reranker.mode must be 'off'"
+        )
+
     limits = _section(raw, "limits")
     _check_keys(limits, _LIMITS_KEYS, "limits")
     timeout_raw = limits.get("timeout_s", 300)
@@ -1051,6 +1124,7 @@ def validate_mem0_config(
         search_max_retries=_non_negative_int(
             limits.get("search_max_retries", 0), "limits.search_max_retries"
         ),
+        plugin_profile=str(plugin_profile),
     )
 
 
@@ -1695,13 +1769,16 @@ class Mem0OssBackend:
         }
         if cfg.embedder_dimensions is not None:
             vector_cfg["config"]["embedding_model_dims"] = cfg.embedder_dimensions
-        return {
+        config: dict[str, Any] = {
             "llm": {"provider": "openai", "config": llm_cfg},
             "embedder": {"provider": "openai", "config": emb_cfg},
             "vector_store": vector_cfg,
             "history_db_path": str(store / "history.db"),
             "version": "v1.1",
         }
+        if cfg.plugin_profile == "codex_plugin":
+            config["custom_instructions"] = MEM0_PLUGIN_CUSTOM_INSTRUCTIONS
+        return config
 
     def _verify_dimensions(self, memory: Any) -> None:
         expected = self.config.embedder_dimensions
@@ -1925,7 +2002,8 @@ class Mem0OssBackend:
             s.segments += len(entry["sub_segments"])
             if not entry["sub_segments"]:
                 s.empty_segments += 1
-            self._submitted_round_ids.add(str(entry["round_id"]))
+            for round_id in entry.get("round_ids") or [entry["round_id"]]:
+                self._submitted_round_ids.add(str(round_id))
 
     def _plan_stage(
         self, segments: Sequence[Mapping[str, Any]]
@@ -1969,6 +2047,9 @@ class Mem0OssBackend:
                     f"mem0_oss ingest for family {self.scenario_id}: "
                     f"segment {round_id} has no messages"
                 )
+            if cfg.plugin_profile == "codex_plugin":
+                planned.append({"round_id": round_id, "source": list(messages)})
+                continue
             sub_segments, rounds, count, tool_counts = _segment_messages_with_counts(
                 list(messages),
                 rounds_per_add=cfg.rounds_per_add,
@@ -1978,6 +2059,71 @@ class Mem0OssBackend:
             planned.append(
                 {
                     "round_id": round_id,
+                    "sub_segments": sub_segments,
+                    "rounds": rounds,
+                    "messages": count,
+                    "tool_counts": tool_counts,
+                }
+            )
+        if cfg.plugin_profile == "codex_plugin":
+            return self._plan_plugin_checkpoints(planned)
+        return planned
+
+    def _plan_plugin_checkpoints(
+        self, records: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Group a stage's records the way the plugin's Stop hook flushes.
+
+        Port of ``select_checkpoint_events``: pending exchanges are flushed
+        as one block once 5 exchanges, 10 messages (user prompts plus
+        assistant replies) or 40000 source chars are pending, never
+        splitting an exchange. What is still pending at the end of the
+        stage is flushed at the probe barrier (the plugin's idle flush
+        after 300 s, or SessionEnd). Each block is split into add requests
+        of at most 24000 tokens (``extraction_message_batches``), cutting
+        only between whole messages.
+        """
+
+        blocks: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+        exchanges = messages = chars = 0
+        for record in records:
+            current.append(record)
+            exchanges += 1
+            for message in record["source"]:
+                role = str(message.get("role") or "")
+                text = as_text(message.get("content"))
+                if role in {"user", "assistant"} and text.strip():
+                    messages += 1
+                    chars += len(text)
+            if (
+                exchanges >= MEM0_PLUGIN_CHECKPOINT_EXCHANGES
+                or messages >= MEM0_PLUGIN_CHECKPOINT_MESSAGES
+                or chars >= MEM0_PLUGIN_CHECKPOINT_SOURCE_CHARS
+            ):
+                blocks.append(current)
+                current = []
+                exchanges = messages = chars = 0
+        if current:
+            blocks.append(current)
+        planned: list[dict[str, Any]] = []
+        for block in blocks:
+            source = [dict(m) for record in block for m in record["source"]]
+            sub_segments, rounds, count, tool_counts = _segment_messages_with_counts(
+                source,
+                rounds_per_add=max(1, len(split_rounds(source))),
+                max_messages_per_add=None,
+                max_rendered_tokens_per_add=MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS,
+            )
+            round_ids = [str(record["round_id"]) for record in block]
+            planned.append(
+                {
+                    "round_id": (
+                        round_ids[0]
+                        if len(round_ids) == 1
+                        else f"{round_ids[0]}..{round_ids[-1]}"
+                    ),
+                    "round_ids": round_ids,
                     "sub_segments": sub_segments,
                     "rounds": rounds,
                     "messages": count,
@@ -2151,7 +2297,7 @@ class Mem0OssBackend:
                 self._stats.search_calls += 1
                 result = self._memory.search(
                     query,
-                    top_k=self.top_k,
+                    top_k=self._recall_top_k(),
                     filters=scope,
                     rerank=cfg.reranker_mode == "vllm_http",
                 )
@@ -2194,6 +2340,8 @@ class Mem0OssBackend:
                 text = row.get("memory") or row.get("text")
                 if isinstance(text, str) and text.strip():
                     chunks.append(text)
+        if cfg.plugin_profile == "codex_plugin":
+            return self._plugin_context(chunks)
         text, tokens, truncated, omitted, selected = pack_complete_context(
             chunks, self.budget_tokens, min_items=0
         )
@@ -2215,6 +2363,74 @@ class Mem0OssBackend:
                 "truncated": truncated,
                 "provider_timeout_supported": False,
                 "timeout_s": cfg.timeout_s,
+            },
+        )
+
+    def _recall_top_k(self) -> int:
+        if self.config.plugin_profile == "codex_plugin":
+            return MEM0_PLUGIN_RECALL_TOP_K
+        return self.top_k
+
+    def _plugin_context(self, memories: list[str]) -> MemoryContext:
+        """Render recalled memories exactly like the plugin's format_context.
+
+        Heading plus numbered lines (whitespace collapsed), whole lines
+        while they fit in 4000 chars; a first line that does not fit is
+        cut with an ellipsis, later ones are dropped. The result is then
+        held to the harness injection budget like every other arm.
+        """
+
+        limit = MEM0_PLUGIN_MAX_CONTEXT_CHARS
+        lines = [MEM0_PLUGIN_CONTEXT_HEADING]
+        entries: list[str] = []
+        texts = [re.sub(r"\s+", " ", m).strip() for m in memories]
+        texts = [t for t in texts if t]
+        whole = 0
+        for text in texts:
+            number = len(lines)
+            entry = f"{number}. {text}"
+            if len("\n".join([*lines, entry])) <= limit:
+                lines.append(entry)
+                entries.append(entry)
+                whole += 1
+                continue
+            if len(lines) == 1:
+                prefix, suffix = f"{number}. ", "\u2026"
+                available = limit - len(lines[0]) - 1 - len(prefix) - len(suffix)
+                if available > 0:
+                    entry = prefix + text[:available].rstrip() + suffix
+                    lines.append(entry)
+                    entries.append(entry)
+            break
+        omitted = len(texts) - whole
+        text = "\n".join(lines) if len(lines) >= 2 else ""
+        tokens = token_count(text) if text else 0
+        if text and tokens > self.budget_tokens:
+            text, tokens, _trunc, extra, kept = pack_complete_context(
+                entries, self.budget_tokens, min_items=0,
+                preamble=MEM0_PLUGIN_CONTEXT_HEADING, separator="\n",
+            )
+            omitted += extra
+            entries = [entries[i] for i in kept]
+        return MemoryContext(
+            text=text,
+            chunks=entries,
+            tokens=tokens,
+            item_count=len(entries),
+            omitted_count=omitted,
+            diagnostics={
+                "backend": self.name,
+                "scenario_id": self.scenario_id,
+                "deviation": MEM0_RENDER_DEVIATION,
+                "profile": "codex_plugin",
+                "profile_deviation": MEM0_PLUGIN_PROFILE_DEVIATION,
+                "reranker_mode": self.config.reranker_mode,
+                "scope_deviation": None,
+                "returned_count": len(memories),
+                "omitted_count": omitted,
+                "truncated": omitted > 0,
+                "provider_timeout_supported": False,
+                "timeout_s": self.config.timeout_s,
             },
         )
 

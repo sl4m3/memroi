@@ -1280,10 +1280,130 @@ def test_battle_template_config_validates():
     cfg = mob.validate_mem0_config(raw, run_base_url="https://api.meta.ai/v1")
     assert cfg.embedder_model == "nemotron-3-embed-1b-bf16"
     assert cfg.embedder_dimensions == 2048
-    assert cfg.reranker_mode == "vllm_http"
-    assert cfg.max_rendered_benchmark_tokens_per_add == 3500
+    # Shipped as the mem0 Codex plugin: no reranker (the plugin searches
+    # with rerank=False), plugin instructions/cadence/recall.
+    assert cfg.reranker_mode == "off"
+    assert cfg.plugin_profile == "codex_plugin"
     assert cfg.llm_temperature == 0.0
     assert cfg.llm_max_tokens == 16384
+
+
+# ---------------------------------------------------------------------------
+# codex_plugin profile: the arm behaves like the mem0 Codex plugin
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=False)
+def llm_key(monkeypatch):
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+
+
+def plugin_raw() -> dict:
+    raw = valid_raw()
+    raw["plugin_profile"] = "codex_plugin"
+    return raw
+
+
+def _rounds(n: int, scenario_id: str = "LF") -> list[dict]:
+    return [
+        synthetic_record(f"{scenario_id}-r{i}", f"user asks {i}", f"assistant did {i}")
+        for i in range(1, n + 1)
+    ]
+
+
+def test_plugin_profile_rejects_reranker():
+    raw = plugin_raw()
+    raw["reranker"] = {"mode": "vllm_http", "base_url": "http://x", "model": "m"}
+    with pytest.raises(sab.SessionActionError):
+        mob.validate_mem0_config(raw, run_base_url="https://api.meta.ai/v1")
+
+
+def test_plugin_profile_rejects_unknown_profile():
+    raw = plugin_raw()
+    raw["plugin_profile"] = "platform"
+    with pytest.raises(sab.SessionActionError):
+        mob.validate_mem0_config(raw, run_base_url="https://api.meta.ai/v1")
+
+
+def test_plugin_profile_passes_plugin_custom_instructions(tmp_path, llm_key):
+    backend, _fake, factory_calls = make_backend(tmp_path, raw=plugin_raw())
+    backend.prepare()
+    instructions = factory_calls[0]["custom_instructions"]
+    assert mob.MEM0_PLUGIN_PROJECT_MEMORY_INSTRUCTIONS in instructions
+    assert mob.MEM0_PLUGIN_PERSONAL_MEMORY_INSTRUCTIONS in instructions
+
+
+def test_default_profile_has_no_custom_instructions(tmp_path, llm_key):
+    backend, _fake, factory_calls = make_backend(tmp_path)
+    backend.prepare()
+    assert "custom_instructions" not in factory_calls[0]
+
+
+def test_plugin_profile_flushes_every_five_exchanges(tmp_path, llm_key):
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw())
+    backend.ingest_rounds(_rounds(12))
+    # 5 + 5 checkpoints, the last 2 pending exchanges flushed at the barrier
+    assert len(fake.add_calls) == 3
+    sizes = [
+        sum(1 for turn in call["messages"] if turn["role"] == "user")
+        for call in fake.add_calls
+    ]
+    assert sizes == [5, 5, 2]
+    first = fake.add_calls[0]["messages"]
+    assert first[0]["content"] == "user asks 1"
+    assert fake.add_calls[-1]["messages"][-1]["content"] == "assistant did 12"
+    stats = backend.stats()
+    assert stats["rounds"] == 12
+    # every round id is marked submitted exactly once
+    with pytest.raises(sab.SessionActionError):
+        backend.ingest_rounds([_rounds(1)[0]])
+
+
+def test_plugin_profile_checkpoint_on_source_chars(tmp_path, llm_key):
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw())
+    big = "x " * 20000  # 40000 chars in one exchange
+    records = [
+        synthetic_record("LF-r1", big, "done"),
+        synthetic_record("LF-r2", "next", "ok"),
+    ]
+    backend.ingest_rounds(records)
+    assert len(fake.add_calls) == 2
+
+
+def test_plugin_profile_recall_matches_plugin_format(tmp_path, llm_key):
+    script = {"search_results": [{"memory": "alpha  fact"}, {"memory": "beta fact"}]}
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw(), script=script)
+    context = backend.recall("what is current")
+    call = fake.search_calls[0]
+    assert call["kwargs"]["top_k"] == mob.MEM0_PLUGIN_RECALL_TOP_K == 5
+    assert call["kwargs"]["rerank"] is False
+    assert context.text == (
+        mob.MEM0_PLUGIN_CONTEXT_HEADING + "\n1. alpha fact\n2. beta fact"
+    )
+    assert context.item_count == 2
+    assert context.omitted_count == 0
+
+
+def test_plugin_profile_recall_caps_at_4000_chars(tmp_path, llm_key):
+    rows = [{"memory": "m" * 1500} for _ in range(5)]
+    backend, _fake, _ = make_backend(
+        tmp_path, raw=plugin_raw(), script={"search_results": rows}
+    )
+    context = backend.recall("q")
+    assert len(context.text) <= mob.MEM0_PLUGIN_MAX_CONTEXT_CHARS
+    assert context.item_count == 2
+    assert context.omitted_count == 3
+
+
+def test_plugin_profile_cuts_single_oversized_memory(tmp_path, llm_key):
+    rows = [{"memory": "z" * 9000}]
+    backend, _fake, _ = make_backend(
+        tmp_path, raw=plugin_raw(), script={"search_results": rows}
+    )
+    context = backend.recall("q")
+    assert len(context.text) <= mob.MEM0_PLUGIN_MAX_CONTEXT_CHARS
+    assert context.text.endswith("\u2026")
+    assert context.item_count == 1
 
 
 # ---------------------------------------------------------------------------

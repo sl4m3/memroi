@@ -62,6 +62,7 @@ from harness.hooks import HookDispatcher, load_hook_registry  # noqa: E402
 # inside its production factory), so offline runs without the mem0 extra
 # still load this runner fine.
 from harness.mem0_oss_backend import (  # noqa: E402
+    MEM0_PLUGIN_PROFILE_DEVIATION,
     MEM0_RENDER_DEVIATION,
     Mem0OssBackend,
     MemoryBackendError,
@@ -337,6 +338,12 @@ def load_config(path: str | Path) -> dict[str, Any]:
         config["mem0"] = {
             "reranker_mode": resolved_mem0.reranker_mode,
             "render_deviation": MEM0_RENDER_DEVIATION,
+            "plugin_profile": resolved_mem0.plugin_profile,
+            "plugin_profile_deviation": (
+                MEM0_PLUGIN_PROFILE_DEVIATION
+                if resolved_mem0.plugin_profile == "codex_plugin"
+                else None
+            ),
             "ingest": {
                 "rounds_per_add": resolved_mem0.rounds_per_add,
                 "max_messages_per_add": resolved_mem0.max_messages_per_add,
