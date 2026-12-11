@@ -7,12 +7,17 @@
   HTTP 429/502/503/504 like agent calls (two retries, `Retry-After`
   honoured, one guard slot). Before, one 429 turned every judged field of a
   probe into `provider_error` and the literal fallback scored it incorrect
-  (mem0 I3-P1 `child_state_mode` in the mem0+Hindsight check run). A failed
-  judge call now books only its own usage and cost, not the previous
-  call's. mem0 extraction cost moves out of `cost_agent_usd` into
+  (mem0 I3-P1 `child_state_mode` in the mem0+Hindsight check run). A judge
+  call now books only its own usage and cost, on success and on failure,
+  not the previous call's: `judge_batch` returns its batch's usage and
+  cost with its verdicts, so parallel probes sharing one judge client
+  cannot book each other's spend. mem0 extraction cost moves out of
+  `cost_agent_usd` into
   `memory_cost_usd` (`metered_generation_gate`), as for LangMem; before,
   the ROI figure counted mem0's extraction as agent spend. The mem0 arm
   now runs at mem0ai 2.2.1's own `llm.max_tokens=2000` instead of 16384;
+  `max_tokens` in `configs/mem0_oss.json` feeds `mem0_config_digest`, so
+  bundles recorded before this change are not comparable by that digest;
   extraction replies cut at that cap are mem0's own behaviour and are
   counted in `memory_extraction.extraction_length_truncated`. Letta's dream
   calls, metered by its model front on the arm guard, join the same split

@@ -127,8 +127,15 @@ class FakeJudge:
         if isinstance(self.script, BaseException):
             raise self.script
         if callable(self.script):
-            return self.script(probe_id, fields)
-        return copy.deepcopy(self.script)
+            reply = self.script(probe_id, fields)
+        else:
+            reply = copy.deepcopy(self.script)
+        # JudgeClient contract: (raw verdicts, this batch's usage, cost).
+        # A script callable may return the full tuple itself; a bare reply
+        # is wrapped with this fake's own last_usage/last_cost_usd snapshot.
+        if isinstance(reply, tuple):
+            return reply
+        return (reply, dict(self.last_usage), float(self.last_cost_usd))
 
 
 def rubric_v3(fields: dict) -> dict:
@@ -691,11 +698,15 @@ def test_live_semantic_judge_over_fake_complete_json_provider():
         temperature=0.0,
         max_output_tokens=1024,
     )
-    raw = client.judge_batch(
+    raw, usage, cost = client.judge_batch(
         probe_id="P",
         fields=[judge.JudgeFieldContext("a", "a", ("alpha",), "the alpha")],
     )
     assert raw["verdicts"][0]["verdict"] == "correct"
+    # The batch returns its own spend with its result (parallel-safe).
+    assert usage["prompt_tokens"] == 7
+    assert usage["completion_tokens"] == 3
+    assert cost == 0.0002
     assert client.calls_made == 1
     assert client.last_cost_usd == 0.0002
     assert len(client.records) == 1
@@ -1388,3 +1399,87 @@ def test_live_judge_unparseable_reply_books_its_own_cost(monkeypatch):
     assert result["judge"]["usage"] == {"prompt_tokens": 10, "completion_tokens": 1}
     assert client.records[-1]["status"] == "failed"
     assert client.records[-1]["cost_usd"] == pytest.approx(11 / 1_000_000)
+    # The failed attempt counts as a made call, like a successful one.
+    assert client.calls_made == 1
+
+
+class _SharedRaceJudge:
+    """One judge client shared by parallel probes.
+
+    Each batch returns its own usage/cost with its result, then the
+    client-level ``last_*`` state is overwritten with a foreign batch's
+    numbers — the interleaving a parallel run produces between a batch's
+    ``judge_batch`` return and the caller booking its spend.
+    """
+
+    model = "fake-judge"
+    reasoning_effort = "minimal"
+    temperature = 0.0
+    max_output_tokens = 1024
+
+    def __init__(self):
+        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        self.last_cost_usd = 0.0
+        self.own = {
+            "probe-a": ({"prompt_tokens": 11, "completion_tokens": 2}, 0.011),
+            "probe-b": ({"prompt_tokens": 22, "completion_tokens": 4}, 0.022),
+        }
+        self.alien_usage = {"prompt_tokens": 999, "completion_tokens": 99}
+        self.alien_cost = 0.5
+
+    def judge_batch(self, *, probe_id, fields):
+        usage, cost = self.own[probe_id]
+        # A foreign batch finishing on the shared client overwrites the
+        # client-level state before this caller books its spend.
+        self.last_usage = dict(self.alien_usage)
+        self.last_cost_usd = self.alien_cost
+        return (
+            verdicts(**{ctx.field: "correct" for ctx in fields}),
+            dict(usage),
+            cost,
+        )
+
+
+def test_parallel_batches_book_only_their_own_usage_and_cost():
+    rubric = rubric_v3({"test_status": closed(["completed"])})
+    shared = _SharedRaceJudge()
+    _, result_a = apply_judge(
+        shared, rubric, {"test_status": "COMPLETE"}, probe_id="probe-a"
+    )
+    # The foreign overwrite really happened before booking.
+    assert shared.last_usage == shared.alien_usage
+    assert shared.last_cost_usd == shared.alien_cost
+    assert result_a["judge"]["usage"] == {"prompt_tokens": 11, "completion_tokens": 2}
+    assert result_a["judge"]["cost_usd"] == 0.011
+    assert result_a["field_statuses"] == {"test_status": "correct"}
+
+    _, result_b = apply_judge(
+        shared, rubric, {"test_status": "COMPLETE"}, probe_id="probe-b"
+    )
+    assert result_b["judge"]["usage"] == {"prompt_tokens": 22, "completion_tokens": 4}
+    assert result_b["judge"]["cost_usd"] == 0.022
+    assert result_b["field_statuses"] == {"test_status": "correct"}
+
+
+def test_postprocessing_failure_books_paid_batch_usage(monkeypatch):
+    # judge_batch succeeded and was paid for; verdict parsing then blew
+    # up.  The batch's own usage/cost must be booked, not 0 and not the
+    # client's last_* values (FakeJudge defaults: 10/5 tokens, 0.001).
+    rubric = rubric_v3({"test_status": closed(["completed"])})
+    fake = FakeJudge(
+        (
+            verdicts(test_status="correct"),
+            {"prompt_tokens": 30, "completion_tokens": 6},
+            0.03,
+        )
+    )
+
+    def boom(raw, adjudicable):
+        raise RuntimeError("post-processing boom")
+
+    monkeypatch.setattr(judge, "parse_judge_verdicts", boom)
+    literal, result = apply_judge(fake, rubric, {"test_status": "COMPLETE"})
+    assert result["field_statuses"] == literal["field_statuses"]
+    assert result["judge"]["errors"] == {"test_status": "provider_error"}
+    assert result["judge"]["usage"] == {"prompt_tokens": 30, "completion_tokens": 6}
+    assert result["judge"]["cost_usd"] == 0.03
