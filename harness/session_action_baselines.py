@@ -2021,6 +2021,15 @@ def build_manifest(
         manifest["cognee"] = (
             dict(cognee_block) if isinstance(cognee_block, Mapping) else {}
         )
+    if config.get("honcho_file_sha256"):
+        manifest["honcho_file_sha256"] = str(config["honcho_file_sha256"])
+        manifest["honcho_config_digest"] = str(config.get("honcho_config_digest") or "")
+        manifest["honcho_plugin_sha256"] = str(config.get("honcho_plugin_sha256") or "")
+        manifest["honcho_image_digest"] = str(config.get("honcho_image_digest") or "")
+        honcho_block = config.get("honcho")
+        manifest["honcho"] = (
+            dict(honcho_block) if isinstance(honcho_block, Mapping) else {}
+        )
     if config.get("judge_enabled"):
         from .session_action_judge import judge_manifest_block
 
@@ -2202,7 +2211,7 @@ def aggregate_metrics(
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
     if (
-        arm in ("reme", "hindsight", "cognee", "ledgermind")
+        arm in ("reme", "hindsight", "cognee", "honcho", "ledgermind")
         and memory_stats is not None
     ):
         # Additive reme split (finding F4): the guard's spent USD
@@ -2475,6 +2484,30 @@ def verify_action_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         cognee_block = manifest.get("cognee")
         if cognee_block is not None and not isinstance(cognee_block, Mapping):
             errors.append("manifest cognee is not an object")
+    # Additive honcho checks: only branch on honcho keys, so bundles
+    # without the honcho arm verify exactly as before.
+    if "honcho_file_sha256" in manifest:
+        digest_value = manifest.get("honcho_file_sha256")
+        if not (isinstance(digest_value, str) and hex_digest.match(digest_value)):
+            errors.append("manifest honcho_file_sha256 is not a 64-hex digest")
+        for digest_key in (
+            "honcho_config_digest",
+            "honcho_plugin_sha256",
+            "honcho_image_digest",
+        ):
+            config_digest = manifest.get(digest_key)
+            if config_digest is not None:
+                core = (
+                    config_digest[len("sha256:") :]
+                    if isinstance(config_digest, str)
+                    and config_digest.startswith("sha256:")
+                    else config_digest
+                )
+                if not (isinstance(core, str) and hex_digest.match(core)):
+                    errors.append(f"manifest {digest_key} is not a sha256 digest")
+        honcho_block = manifest.get("honcho")
+        if honcho_block is not None and not isinstance(honcho_block, Mapping):
+            errors.append("manifest honcho is not an object")
     # Additive semantic-judge checks (protocol stays v5, rubric stays v3):
     # only branch on the manifest judge block / per-probe judge keys, so
     # literal bundles verify exactly as before.

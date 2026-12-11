@@ -108,6 +108,14 @@ from harness.cognee_backend import (  # noqa: E402
     validate_cognee_config,
 )
 from harness.cognee_server import CogneeServer  # noqa: E402
+from harness.honcho_backend import (  # noqa: E402
+    HONCHO_DEVIATIONS,
+    HONCHO_INGEST_FORMAT,
+    HONCHO_RENDER_DEVIATION,
+    HonchoBackend,
+    validate_honcho_config,
+)
+from harness.honcho_server import HonchoServer  # noqa: E402
 from harness.reme_server import RemeShardServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
@@ -133,6 +141,7 @@ VALID_ARMS = (
     "reme",
     "hindsight",
     "cognee",
+    "honcho",
 )
 LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
@@ -228,6 +237,13 @@ DEFAULTS: dict[str, Any] = {
     "cognee_image_digest": "",
     "cognee": {},
     "_cognee_config": None,
+    "honcho_file": None,
+    "honcho_file_sha256": "",
+    "honcho_config_digest": "",
+    "honcho_plugin_sha256": "",
+    "honcho_image_digest": "",
+    "honcho": {},
+    "_honcho_config": None,
 }
 
 
@@ -771,6 +787,66 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "detached plugin watchers (exit/idle) are terminated at backend close so no post-run improve fires after the server closes",
             ],
         }
+    # The Honcho template is measured run configuration, read only from
+    # the scenario overlay (same pattern as cognee_file). Secret values
+    # are never stored here, only env names/token-file refs.
+    config["honcho_file"] = overlay.get("honcho_file")
+    config["honcho_file_sha256"] = ""
+    config["honcho_config_digest"] = ""
+    config["honcho_plugin_sha256"] = ""
+    config["honcho_image_digest"] = ""
+    config["honcho"] = {}
+    config.pop("_honcho_config", None)
+    if config["honcho_file"] is not None:
+        honcho_ref = config["honcho_file"]
+        if not isinstance(honcho_ref, str) or not honcho_ref.strip():
+            raise SessionActionError("honcho_file must be a non-empty string")
+        honcho_path = _resolve_sidecar_file(honcho_ref, path, "honcho_file")
+        resolved_honcho = validate_honcho_config(
+            load_json(honcho_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+            run_model=str(config.get("model") or "") or None,
+        )
+        config["honcho_file"] = honcho_ref
+        config["_honcho_config"] = resolved_honcho
+        config["honcho_file_sha256"] = digest_file(honcho_path)
+        config["honcho_config_digest"] = digest_json(resolved_honcho.redacted_dict())
+        config["honcho_image_digest"] = resolved_honcho.image_digest
+        config["honcho_plugin_sha256"] = digest_json(resolved_honcho.plugin_pins())
+        config["honcho"] = {
+            "render_deviation": HONCHO_RENDER_DEVIATION,
+            "ingest_format": HONCHO_INGEST_FORMAT,
+            "image": resolved_honcho.image_ref,
+            "image_commit": resolved_honcho.image_commit,
+            "database_image": resolved_honcho.database_image_ref,
+            "cache_image": resolved_honcho.cache_image_ref,
+            "plugin": {**resolved_honcho.plugin_pins(), "root": resolved_honcho.plugin_root},
+            "probe_read_path": "plugin_hook_fork_recall_only",
+            "part2_format": "full_round",
+            "part2_asymmetry": HONCHO_PART2_ASYMMETRY,
+            "topology": "one_server",
+            "dream": {
+                "mode": resolved_honcho.dream_mode,
+                "document_threshold": resolved_honcho.dream_document_threshold,
+                "min_hours_between_dreams": resolved_honcho.dream_min_hours_between_dreams,
+            },
+            "metering": {
+                "status": "metered_proxy",
+                "llm_model": resolved_honcho.llm_model,
+                "memory_reasoning_effort": config.get("memory_reasoning_effort"),
+                "embedding_model": resolved_honcho.embedding_model,
+                "embedding_dimensions": resolved_honcho.embedding_dimensions,
+                "rates_usd_per_million": {
+                    "input": float(config.get("input_rate_usd_per_million") or 0.0),
+                    "cached_input": float(
+                        config.get("cached_input_rate_usd_per_million") or 0.0
+                    ),
+                    "output": float(config.get("output_rate_usd_per_million") or 0.0),
+                },
+                "embedding_cost_usd_per_million": 0.0,
+            },
+            "deviations": list(HONCHO_DEVIATIONS),
+        }
     # Semantic-judge settings are measured run configuration, read only
     # from the scenario overlay (same pattern as hooks_file/mem0_file):
     # judge_* keys in the provider file are deliberately ignored, so
@@ -1012,6 +1088,21 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "hook entrypoints and inference services); offline is "
                 "allowed only with a test _cognee_server_factory or "
                 "_cognee_backend_factory seam"
+            )
+    if "honcho" in config["arms"]:
+        if not config.get("_honcho_config"):
+            raise SessionActionError(
+                "honcho arm requires honcho_file with a resolvable honcho config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_honcho_server_factory")
+            or config.get("_honcho_backend_factory")
+        ):
+            raise SessionActionError(
+                "honcho arm requires live mode (local Honcho server, plugin "
+                "hook entrypoints and inference services); offline is "
+                "allowed only with a test _honcho_server_factory or "
+                "_honcho_backend_factory seam"
             )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
@@ -1589,6 +1680,16 @@ def _reme_rates(config: Mapping[str, Any]) -> dict[str, float]:
 _HINDSIGHT_PART2_FULL_ROUND = True
 
 _COGNEE_PART2_FULL_ROUND = True
+# Honcho, like the other Codex-hook arms, needs a user turn to open
+# every Codex turn, so part2 replays the full boundary round.
+_HONCHO_PART2_FULL_ROUND = True
+HONCHO_PART2_ASYMMETRY = (
+    "honcho part2 = full boundary round; the plugin's writeback reads "
+    "new rollout rows by cursor, so the boundary round's opening user "
+    "turn (and the tool summaries observed before the boundary) reach "
+    "the Honcho session twice (part1 fragment + full round) vs mem0 "
+    "clean split; source messages identical"
+)
 
 
 def _hindsight_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1760,6 +1861,87 @@ def cognee_work_root(config: Mapping[str, Any], arm: str) -> Path:
 
 
 def _cognee_rates(config: Mapping[str, Any]) -> dict[str, float]:
+    return {
+        "input": float(config.get("input_rate_usd_per_million") or 0.0),
+        "cached_input": float(config.get("cached_input_rate_usd_per_million") or 0.0),
+        "output": float(config.get("output_rate_usd_per_million") or 0.0),
+    }
+
+
+def _honcho_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Honcho family plan (thin wrapper over ``_scenario_families``)."""
+
+    return _scenario_families(jobs, part2_full_round=_HONCHO_PART2_FULL_ROUND)
+
+
+def _honcho_expected_captures(
+    config: Mapping[str, Any], families: list[dict[str, Any]]
+) -> int:
+    """Offline expected capture count for the honcho family plan.
+
+    Same completeness rule as the other Codex-transcript arms: a
+    segment captures iff its rendering is complete (user + final
+    pair, final = last assistant text verbatim).
+    """
+
+    if config.get("_honcho_config") is None:
+        return 0
+    total = 0
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                _records, _user, _final, complete, _dropped = build_codex_transcript(
+                    record["messages"],
+                    turn_id=str(record["round_id"]),
+                    session_id="",
+                    base_ts=0.0,
+                )
+                if complete:
+                    total += 1
+    return total
+
+
+def _update_honcho_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_captures: int,
+) -> None:
+    """Record the continuous family plan in ``config["honcho"]["continuous"]``."""
+
+    block = config.get("honcho") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "honcho-workspace:{scenario_id}",
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "part2_format": "full_round",
+        "part2_asymmetry": HONCHO_PART2_ASYMMETRY,
+        "expected_captures": int(expected_captures),
+        "calls_per_capture_reserve": 1,
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def honcho_work_root(config: Mapping[str, Any], arm: str) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "honcho_work"
+
+
+def _honcho_rates(config: Mapping[str, Any]) -> dict[str, float]:
     return {
         "input": float(config.get("input_rate_usd_per_million") or 0.0),
         "cached_input": float(config.get("cached_input_rate_usd_per_million") or 0.0),
@@ -2395,6 +2577,104 @@ def _make_cognee_backend(
     )
 
 
+def _make_honcho_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path | None = None,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    factory = config.get("_honcho_server_factory")
+    if workdir is None:
+        workdir = honcho_work_root(config, "honcho")
+    resolved = config["_honcho_config"]
+    if factory is not None:
+        kwargs: dict[str, Any] = {
+            "workdir": workdir,
+            "run_token": run_token,
+            "limiter": limiter,
+            "gateway": gateway,
+        }
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(resolved, **accepted)
+        return factory(**accepted)
+    return HonchoServer(
+        resolved,
+        workdir=workdir,
+        run_token=run_token,
+        rates=_honcho_rates(config),
+        limiter=limiter,
+        gateway=gateway,
+        # The one memory reasoning effort of the run (provider.json),
+        # set on every Honcho LLM module as its thinking_effort.
+        memory_reasoning_effort=config.get("memory_reasoning_effort"),
+    )
+
+
+def _make_honcho_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    server: Any,
+    run_counter: dict[str, Any],
+    run_lock: threading.Lock,
+    run_token: str,
+    guard: BudgetGuard,
+    workdir: str | Path | None = None,
+) -> Any:
+    factory = config.get("_honcho_backend_factory")
+    kwargs: dict[str, Any] = {
+        "scenario_id": str(scenario_id),
+        "workdir": workdir
+        if workdir is not None
+        else honcho_work_root(config, "honcho"),
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "server": server,
+        "run_token": run_token,
+        "run_counter": run_counter,
+        "run_lock": run_lock,
+        "guard": guard,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(config["_honcho_config"], **accepted)
+        return factory(**accepted)
+    return HonchoBackend(
+        config["_honcho_config"],
+        **kwargs,
+    )
+
+
 def _update_ledgermind_manifest_shards(
     config: Any, shard_infos: list[dict[str, Any]]
 ) -> None:
@@ -2778,6 +3058,99 @@ def _hindsight_telescope_reconciles(
     return abs(settled_cost - expected_cost) <= 1e-9
 
 
+def _update_honcho_manifest_server(config: Any, server_info: Mapping[str, Any]) -> None:
+    """Record the one-server topology; digests must match the template."""
+
+    block = config.get("honcho") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    resolved = config.get("_honcho_config") if isinstance(config, dict) else None
+    image_digest = str(server_info.get("image_digest") or "")
+    if (
+        resolved is not None
+        and image_digest
+        and image_digest != str(resolved.image_digest)
+    ):
+        raise SessionActionError(
+            "honcho server image digest disagrees with the template"
+        )
+    block["probe_read_path"] = "plugin_hook_fork_recall_only"
+    block["server"] = {
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "image_digest": image_digest,
+        "workdir": str(server_info.get("workdir") or ""),
+        "families": list(server_info.get("families") or []),
+        "rounds_planned": int(server_info.get("rounds_planned") or 0),
+        "container_starts_ms": [
+            float(value) for value in server_info.get("container_starts_ms") or []
+        ],
+        "api_version": str(server_info.get("api_version") or ""),
+        "database_image": str(server_info.get("database_image") or ""),
+        "cache_image": str(server_info.get("cache_image") or ""),
+    }
+
+
+def _honcho_telescope_reconciles(
+    server: Any,
+    run_counter: Mapping[str, Any],
+) -> bool | None:
+    """Arm-end telescoping reconciliation for the honcho route.
+
+    Mirror of ``_hindsight_telescope_reconciles``: settled run-wide
+    LLM totals must equal ``final_snapshot - baseline0`` on the
+    route proxy; ``None`` when reconciliation does not apply (fake
+    servers/backends without settled totals), ``False`` on mismatch.
+    """
+
+    if "honcho_settled_llm_calls" not in run_counter:
+        return None
+    baseline0 = run_counter.get("honcho_proxy_baseline0")
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        baseline0 = getattr(server, "proxy_baseline0", None)
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        return False
+    proxy = getattr(server, "proxy", None)
+    snapshot_fn = getattr(proxy, "snapshot", None)
+    if not callable(snapshot_fn):
+        return False
+    try:
+        final_snapshot = snapshot_fn()
+    except Exception:
+        return False
+    if not isinstance(final_snapshot, Mapping) or not final_snapshot:
+        return False
+    int_keys = (
+        "llm_calls",
+        "llm_prompt_tokens",
+        "llm_completion_tokens",
+        "llm_cached_tokens",
+    )
+    settled_keys = {
+        "llm_calls": "honcho_settled_llm_calls",
+        "llm_prompt_tokens": "honcho_settled_llm_prompt_tokens",
+        "llm_completion_tokens": "honcho_settled_llm_completion_tokens",
+        "llm_cached_tokens": "honcho_settled_llm_cached_tokens",
+    }
+    for key in int_keys:
+        try:
+            expected = int(float(final_snapshot.get(key) or 0.0)) - int(
+                float(baseline0.get(key) or 0.0)
+            )
+            settled = int(run_counter.get(settled_keys[key], 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if settled != expected:
+            return False
+    try:
+        expected_cost = float(final_snapshot.get("llm_cost_usd") or 0.0) - float(
+            baseline0.get("llm_cost_usd") or 0.0
+        )
+        settled_cost = float(run_counter.get("honcho_settled_llm_cost_usd", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return abs(settled_cost - expected_cost) <= 1e-9
+
+
 def _update_cognee_manifest_server(config: Any, server_info: Mapping[str, Any]) -> None:
     """Record the one-server topology; digests must match the template."""
 
@@ -2867,6 +3240,63 @@ def _cognee_telescope_reconciles(
     except (TypeError, ValueError):
         return False
     return abs(settled_cost - expected_cost) <= 1e-9
+
+
+def _aggregate_honcho_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_honcho_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    return {
+        "captures": total("captures"),
+        "capture_missing": total("capture_missing"),
+        "segments_incomplete": total("segments_incomplete"),
+        "messages_queued": total("messages_queued"),
+        "seed_recall_calls": total("seed_recall_calls"),
+        "prompt_hook_calls": total("prompt_hook_calls"),
+        "hook_calls": total("hook_calls"),
+        "hook_failures": total("hook_failures"),
+        "recall_calls": total("recall_calls"),
+        "recall_retries": total("recall_retries"),
+        "recall_lines_dropped": total("recall_lines_dropped"),
+        "search_calls": total("search_calls"),
+        "flush_calls": total("flush_calls"),
+        "dreams_scheduled": total("dreams_scheduled"),
+        "barrier_wait_s": round(total_cost("barrier_wait_s"), 3),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "embedding_cost_usd": 0.0,
+        "tool_fed": total("tool_fed"),
+        "tool_queued": total("tool_queued"),
+        "tool_orphan_results": total("tool_orphan_results"),
+        "tool_calls_without_result": total("tool_calls_without_result"),
+        "mcp_tool_calls": 0,
+        "metering_complete": all(
+            bool(row.get("metering_complete")) for row in arm_memory_stats
+        ),
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "max_rounds_per_run": resolved.limits.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
 
 
 def _aggregate_cognee_stats(
@@ -3026,6 +3456,8 @@ def _aggregate_memory_stats(
         return _aggregate_hindsight_stats(config, arm_memory_stats)
     if arm == "cognee":
         return _aggregate_cognee_stats(config, arm_memory_stats)
+    if arm == "honcho":
+        return _aggregate_honcho_stats(config, arm_memory_stats)
     resolved_mem0 = config["_mem0_config"]
 
     def total(key: str) -> int:
@@ -3395,6 +3827,19 @@ def run_arm(
             proxy_limiter=proxy_limiter,
             gateway=gateway,
         )
+    if arm == "honcho":
+        return _run_honcho_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
     if _workers_of(config) > 1:
         return _run_arm_parallel(
             config,
@@ -3636,6 +4081,19 @@ def _run_arm_parallel(
         )
     if arm == "cognee":
         return _run_cognee_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "honcho":
+        return _run_honcho_family_parallel(
             config,
             arm,
             jobs,
@@ -5205,6 +5663,343 @@ def _run_cognee_family_parallel(
     )
 
 
+def _honcho_recall(backend: Any, query: str, probe_id: str) -> Any:
+    """Recall with explicit probe_id when the backend accepts it."""
+
+    recall = backend.recall
+    try:
+        parameters = list(inspect.signature(recall).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    names = {p.name for p in parameters}
+    has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+    if has_var_kw or "probe_id" in names:
+        return recall(query, probe_id=probe_id)
+    return recall(query)
+
+
+def _run_honcho_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel honcho execution (one server, workspace per family).
+
+    One local Honcho deployment (registered on the gateway as route
+    ``honcho`` by the server module) serves every family
+    concurrently under the single ``workers`` knob; isolation is the
+    per-family workspace written into each family's plugin config. One backend per family seeds cumulatively
+    (stage barrier inside ``ingest_rounds``); probes read through
+    the recall-only hook fork. Failure semantics mirror the ReMe
+    arm: ingest/barrier/metering failures poison the rest of the
+    family, a recall failure marks only that probe
+    ``memory_error``, and agent ``ProviderError`` never poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _honcho_families(jobs)
+    expected_captures = _honcho_expected_captures(config, families)
+    run_token = uuid.uuid4().hex[:8]
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    honcho_run_counter: dict[str, Any] = {
+        "rounds": 0,
+        "honcho_memory_settled_usd": 0.0,
+    }
+    honcho_run_lock = threading.Lock()
+    workdir = honcho_work_root(config, arm)
+    prepared: dict[str, Any] = {}
+
+    def stage_row(
+        backend: Any, before: Mapping[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        stats_delta = getattr(backend, "stats_delta", None)
+        if callable(stats_delta):
+            row = dict(stats_delta(before))
+        else:
+            row = dict(backend.stats())
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    server_holder: list[Any] = []
+
+    def process_family(
+        family: dict[str, Any],
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        server = server_holder[0]
+        scenario_id = str(family["scenario_id"])
+        start_family = getattr(server, "start_family", None)
+        if callable(start_family):
+            start_family(scenario_id)
+        if scenario_id in prepared:
+            backend = prepared.pop(scenario_id)
+        else:
+            backend = _make_honcho_backend(
+                config,
+                scenario_id,
+                server=server,
+                run_counter=honcho_run_counter,
+                run_lock=honcho_run_lock,
+                run_token=run_token,
+                guard=guard,
+                workdir=workdir,
+            )
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = _honcho_recall(backend, query, str(job["probe_id"]))
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        server = _make_honcho_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        resolved_image_digest = str(
+            getattr(config.get("_honcho_config"), "image_digest", "") or ""
+        )
+        _update_honcho_manifest_server(
+            config,
+            {
+                "image_digest": str(
+                    getattr(server, "image_digest", "") or resolved_image_digest
+                ),
+                "workdir": "honcho_work",
+                "database_image": str(
+                    getattr(config.get("_honcho_config"), "database_image_ref", "") or ""
+                ),
+                "cache_image": str(
+                    getattr(config.get("_honcho_config"), "cache_image_ref", "") or ""
+                ),
+                "families": [str(family["scenario_id"]) for family in families],
+                "rounds_planned": sum(
+                    int(family["rounds_planned"]) for family in families
+                ),
+                "container_starts_ms": list(
+                    getattr(server, "container_starts_ms", []) or []
+                ),
+                "api_version": str(getattr(server, "api_version", "") or ""),
+            },
+        )
+        _update_honcho_manifest_families(
+            config, families, expected_captures=expected_captures
+        )
+        if families:
+            first_family = families[0]
+            first_id = str(first_family["scenario_id"])
+            start_family = getattr(server, "start_family", None)
+            if callable(start_family):
+                start_family(first_id)
+            backend = _make_honcho_backend(
+                config,
+                first_id,
+                server=server,
+                run_counter=honcho_run_counter,
+                run_lock=honcho_run_lock,
+                run_token=run_token,
+                guard=guard,
+                workdir=workdir,
+            )
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            prepared[first_id] = backend
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [pool.submit(process_family, family) for family in families]
+            for future in as_completed(futures):
+                results.update(future.result())
+        # Arm-end telescoping reconciliation: settled run-wide LLM
+        # totals must equal final route snapshot minus baseline0.
+        # On mismatch, every stage row flips metering_complete to
+        # False (aggregate then reports metering incomplete).
+        if _honcho_telescope_reconciles(server, honcho_run_counter) is False:
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
+    finally:
+        for backend in prepared.values():
+            try:
+                close = getattr(backend, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
 def _hindsight_recall(backend: Any, query: str, probe_id: str) -> Any:
     """Recall with explicit probe_id when the backend accepts it."""
 
@@ -5689,6 +6484,13 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             cognee_family_rows = _cognee_families(jobs)
             derived_calls += sum(
                 int(row["rounds_planned"]) for row in cognee_family_rows
+            )
+        # Honcho captures reserve one guard call per planned segment
+        # (route /honcho/, registered by the honcho server module).
+        if "honcho" in config["arms"] and config.get("_honcho_config") is not None:
+            honcho_family_rows = _honcho_families(jobs)
+            derived_calls += sum(
+                int(row["rounds_planned"]) for row in honcho_family_rows
             )
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):

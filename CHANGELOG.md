@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Honcho arm (`honcho`):** Honcho's own Codex plugin
+  (`@honcho-ai/codex-honcho` 0.1.1, pinned tarball and entrypoint)
+  against a self-hosted Honcho v3.8.0 server in Docker (API, deriver,
+  `pgvector/pgvector:pg15`, `redis:8.2`, all pinned by digest); no
+  Honcho cloud, no Honcho key. The plugin's hooks run as Codex would run
+  them (SessionStart recall, UserPromptSubmit, PostToolUse observe on the
+  recorded clock, Stop writeback); the barrier waits for the plugin's
+  queue to be delivered, the deriver queue to drain and Honcho's dream
+  thresholds on the recorded clock. Honcho's LLM calls go through the
+  metering proxy with the run's `memory_reasoning_effort` as every
+  module's `thinking_effort`; embeddings use the local Nemotron at 1536
+  dimensions. Probes read through a recall-only fork. Config
+  `configs/honcho.json`, scenario `configs/scenarios/all-honcho.json`,
+  plugin fetcher `tools/fetch_honcho_plugin.py`.
+
 - **Real message times for every arm:** history messages carry the
   recorded source time from the corpus. `raw_history` shows a `time`
   field, `sqlite_fts5` shows the time on each recalled row (not indexed),

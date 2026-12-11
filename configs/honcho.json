@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "image": {
+    "name": "ghcr.io/plastic-labs/honcho",
+    "tag": "v3.8.0",
+    "digest": "sha256:4ceff9c31676929e13bd88b880b5244c7d396e52b08a39147bc427126340d609",
+    "commit": "f7dafc6d500beab434723a4d322f2fe72fec0409"
+  },
+  "database_image": {
+    "name": "pgvector/pgvector",
+    "tag": "pg15",
+    "digest": "sha256:a5d6858530e7969de86f546e075b1abb7fb875d002a7b3053154576ab7811a1a"
+  },
+  "cache_image": {
+    "name": "redis",
+    "tag": "8.2",
+    "digest": "sha256:6958cfe3442d4b115602fcba225504639ce0044f8839dd7f0923220ce9acfc15"
+  },
+  "plugin": {
+    "root": "${HONCHO_PLUGIN_ROOT:-~/Проекты/codex-honcho-0.1.1}",
+    "package": "@honcho-ai/codex-honcho",
+    "version": "0.1.1",
+    "commit": "2b0444ccf3f2091153ad1685669e55852d89f85d",
+    "tarball_sha256": "37c49472fc1d2ee6e24f86eed05671dc11d943fbf5525bad5de73be71337c062",
+    "tarball_integrity": "sha512-8KwavVnN5d1zbeItHEcai5in4ejrWUPXFZJBpn4gbZ3UbYC/ixef0hNT4KK66f5W5HyOF6lBUt0gOnR9WzlY1Q==",
+    "package_json_sha256": "8e7affd58c178c4e990bc92cb415506a016d1136d4a59d7aedd21b3e9df3ca05",
+    "entrypoint": "dist/codex-honcho.mjs",
+    "entrypoint_sha256": "96655645ac4b81055558bfeaf0ef39c8b95dc13bd01e58bcf2b56b40c23d2884",
+    "runtime": "${HONCHO_NODE:-/usr/bin/node}"
+  },
+  "service": {
+    "port": 8000,
+    "timezone": "UTC"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/meta_token"
+  },
+  "embedding": {
+    "upstream_base_url": "${MEMROI_INFERENCE_URL:-http://127.0.0.1:8766/v1}",
+    "model": "nemotron-3-embed-1b-bf16",
+    "dimensions": 1536,
+    "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/inference.token"
+  },
+  "dream": {
+    "mode": "source_clock_gate",
+    "document_threshold": 50,
+    "min_hours_between_dreams": 8
+  },
+  "limits": {
+    "max_rounds_per_probe": 240,
+    "max_rounds_per_run": 4000,
+    "hook_timeout_s": 60,
+    "barrier_timeout_s": 3600,
+    "poll_interval_s": 2.0,
+    "settle_s": 10,
+    "startup_timeout_s": 300
+  }
+}
