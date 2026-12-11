@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "image": {
+    "name": "ghcr.io/memodb-io/memobase",
+    "tag": "0.0.42",
+    "digest": "sha256:1647d7c706434273f9b5738cadec767ff9b90af0010156198740a191a1e0262f"
+  },
+  "database": {
+    "name": "pgvector/pgvector",
+    "tag": "pg17",
+    "digest": "sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"
+  },
+  "redis": {
+    "name": "redis",
+    "tag": "7.4",
+    "digest": "sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738"
+  },
+  "sdk": {
+    "package": "memobase",
+    "version": "0.0.27",
+    "wheel_sha256": "173e959ba6bbadbac51dc11877c2f8d27a748ecf77320f81357926264217b746"
+  },
+  "service": {
+    "port": 8000,
+    "project_id": "memobase_dev"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null
+  },
+  "embedding": {
+    "upstream_base_url": "${MEMROI_INFERENCE_URL:-http://127.0.0.1:8766/v1}",
+    "model": "nemotron-3-embed-1b-bf16",
+    "dimensions": 2048,
+    "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/inference.token"
+  },
+  "limits": {
+    "max_rounds_per_family": 240,
+    "max_rounds_per_run": 4000,
+    "startup_timeout_s": 180,
+    "request_timeout_s": 900,
+    "insert_max_retries": 2,
+    "context_max_retries": 2
+  }
+}

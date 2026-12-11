@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "plugin": {
+    "root": "${SUPERMEMORY_PLUGIN_ROOT:-~/Проекты/codex-supermemory-1.2.1}",
+    "package": "codex-supermemory",
+    "version": "1.2.1",
+    "tarball_sha256": "e15201e2c53ba12764b052334096b89cf217a0b8c56bef8194c875cb8a2a9607",
+    "package_json_sha256": "8490fe32fd88ecd297d9b6d12fbb50bcebd5bfdcfda0d44c310a6890b90040a8",
+    "entrypoints": {
+      "session_start": "dist/hooks/session-start.js",
+      "user_prompt_submit": "dist/hooks/recall.js",
+      "stop": "dist/hooks/flush.js"
+    },
+    "entrypoint_sha256": {
+      "session_start": "8f2364aaa78ef99b2f61ff6359de8ce5558f6a0451cb2dca6e30f348bbbb29fe",
+      "user_prompt_submit": "1be1ca17eea67f2cdead3f76b15833e6fd5358dccb3d04cd399ac715083f604e",
+      "stop": "19f1df32a2b5bb17edf80790eeb59fff40103d36190815f07abbba7823c0a521"
+    },
+    "node": "/usr/bin/node"
+  },
+  "server": {
+    "binary": "${SUPERMEMORY_SERVER_BIN:-~/.supermemory/bin/supermemory-server}",
+    "version": "0.0.9",
+    "binary_sha256": {
+      "linux-x64": "d7987ecbf2b024c6de9d167becbcfcaabce447169b41d6f56db86f87d5187984",
+      "linux-arm64": "b789be16cd7192b3c08e882396c0a94ba330ea467d5a7fb1b39ac3684abf5374",
+      "darwin-arm64": "b908080270df6d2eb5712637cb833ebd4fc99a6ee15771d38a555084961332e8",
+      "darwin-x64": "c1e6f60ddcee243dece33d8888f49c3daf3401429e89f16b9d1b0cdd2bf403a3"
+    },
+    "model_cache_dir": "${SUPERMEMORY_MODEL_CACHE_DIR:-~/.supermemory/models}"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null
+  },
+  "plugin_config": {
+    "recallMode": "direct",
+    "captureEveryNTurns": 0
+  },
+  "limits": {
+    "max_rounds_per_probe": 240,
+    "max_rounds_per_run": 4000,
+    "hook_timeout_s": 60,
+    "stop_timeout_s": 60,
+    "stop_attempts": 2,
+    "barrier_timeout_s": 3600,
+    "poll_interval_s": 5.0,
+    "settle_s": 10,
+    "status_timeout_s": 30,
+    "startup_timeout_s": 600
+  }
+}

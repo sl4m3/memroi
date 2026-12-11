@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import inspect
+import re
 import json
 import re
 import os
@@ -64,6 +65,11 @@ from harness.hooks import HookDispatcher, load_hook_registry  # noqa: E402
 # inside its production factory), so offline runs without the mem0 extra
 # still load this runner fine.
 from harness.mem0_oss_backend import (  # noqa: E402
+    MEM0_PLUGIN_CHECKPOINT_EXCHANGES,
+    MEM0_PLUGIN_CHECKPOINT_MESSAGES,
+    MEM0_PLUGIN_CHECKPOINT_SOURCE_CHARS,
+    MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS,
+    MEM0_PLUGIN_PROFILE_DEVIATION,
     MEM0_RENDER_DEVIATION,
     Mem0OssBackend,
     MemoryBackendError,
@@ -113,6 +119,70 @@ from harness.claude_mem_backend import (  # noqa: E402
     resolve_claude_mem_secret,
     validate_claude_mem_config,
 )
+
+# Import-light: the memobase SDK is imported lazily inside the
+# production client only.
+from harness.memobase_backend import (  # noqa: E402
+    MEMOBASE_CONTEXT_DEFAULTS,
+    MEMOBASE_RENDER_DEVIATION,
+    MEMOBASE_SERVER_VERSION,
+    MemobaseBackend,
+    SdkMemobaseClient,
+    chat_blob_messages as memobase_chat_blob_messages,
+    expected_inserts as memobase_expected_inserts,
+    memobase_sdk_installed_version,
+    validate_memobase_config,
+)
+from harness.memobase_server import MemobaseServer  # noqa: E402
+from harness.honcho_backend import (  # noqa: E402
+    HONCHO_DEVIATIONS,
+    HONCHO_INGEST_FORMAT,
+    HONCHO_RENDER_DEVIATION,
+    HonchoBackend,
+    validate_honcho_config,
+)
+from harness.honcho_server import HonchoServer  # noqa: E402
+from harness.letta_backend import (  # noqa: E402
+    LETTA_DREAM_DEVIATION,
+    LETTA_PROBE_READ_PATH,
+    LettaBackend,
+    validate_letta_config,
+)
+from harness.letta_server import LettaServer  # noqa: E402
+
+# Import-light: langmem/langgraph/langchain-openai are imported lazily
+# only inside the adapter's production engine factory.
+from harness.langmem_backend import (  # noqa: E402
+    LANGMEM_CALLS_PER_INVOKE_RESERVE,
+    LANGMEM_MANAGER_DEFAULTS,
+    LANGMEM_RENDER_DEVIATION,
+    LANGMEM_SEARCH_LIMIT,
+    LangMemBackend,
+    dependency_versions as langmem_dependency_versions,
+    expected_manager_calls as langmem_expected_manager_calls,
+    langmem_installed_version,
+    resolve_secret as resolve_langmem_secret,
+    validate_langmem_config,
+)
+from harness.graphiti_backend import (  # noqa: E402
+    GRAPHITI_CORE_VERSION,
+    GRAPHITI_INGEST_FORMAT,
+    GRAPHITI_MCP_VERSION,
+    GRAPHITI_RENDER_DEVIATION,
+    GraphitiBackend,
+    make_live_client_factory,
+    resolve_graphiti_secrets,
+    validate_graphiti_config,
+)
+from harness.supermemory_server import SupermemoryLocalServer  # noqa: E402
+from harness.supermemory_backend import (  # noqa: E402
+    SUPERMEMORY_INGEST_FORMAT,
+    SUPERMEMORY_RENDER_DEVIATION,
+    SupermemoryBackend,
+    supermemory_container_tag,
+    validate_supermemory_config,
+)
+from harness.codex_transcript import render_codex_rollout  # noqa: E402
 from harness.reme_server import RemeShardServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
@@ -139,6 +209,12 @@ VALID_ARMS = (
     "hindsight",
     "cognee",
     "claude_mem",
+    "memobase",
+    "honcho",
+    "letta",
+    "supermemory",
+    "graphiti",
+    "langmem",
 )
 LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
@@ -239,6 +315,42 @@ DEFAULTS: dict[str, Any] = {
     "claude_mem_config_digest": "",
     "claude_mem": {},
     "_claude_mem_config": None,
+    "memobase_file": None,
+    "memobase_file_sha256": "",
+    "memobase_config_digest": "",
+    "memobase_version": "",
+    "memobase": {},
+    "_memobase_config": None,
+    "honcho_file": None,
+    "honcho_file_sha256": "",
+    "honcho_config_digest": "",
+    "honcho_plugin_sha256": "",
+    "honcho_image_digest": "",
+    "honcho": {},
+    "_honcho_config": None,
+    "letta_file": None,
+    "letta_file_sha256": "",
+    "letta_config_digest": "",
+    "letta_image_digest": "",
+    "letta": {},
+    "_letta_config": None,
+    "langmem_file": None,
+    "langmem_file_sha256": "",
+    "langmem_config_digest": "",
+    "langmem_version": "",
+    "langmem": {},
+    "_langmem_config": None,
+    "supermemory_file": None,
+    "supermemory_file_sha256": "",
+    "supermemory_config_digest": "",
+    "supermemory_plugin_sha256": "",
+    "supermemory": {},
+    "_supermemory_config": None,
+    "graphiti_file": None,
+    "graphiti_file_sha256": "",
+    "graphiti_config_digest": "",
+    "graphiti": {},
+    "_graphiti_config": None,
 }
 
 
@@ -356,13 +468,39 @@ def load_config(path: str | Path) -> dict[str, Any]:
         config["mem0"] = {
             "reranker_mode": resolved_mem0.reranker_mode,
             "render_deviation": MEM0_RENDER_DEVIATION,
-            "ingest": {
-                "rounds_per_add": resolved_mem0.rounds_per_add,
-                "max_messages_per_add": resolved_mem0.max_messages_per_add,
-                "max_rendered_benchmark_tokens_per_add": (
-                    resolved_mem0.max_rendered_benchmark_tokens_per_add
-                ),
-            },
+            "plugin_profile": resolved_mem0.plugin_profile,
+            "plugin_profile_deviation": (
+                MEM0_PLUGIN_PROFILE_DEVIATION
+                if resolved_mem0.plugin_profile == "codex_plugin"
+                else None
+            ),
+            "ingest": (
+                {
+                    "checkpoint_exchanges": MEM0_PLUGIN_CHECKPOINT_EXCHANGES,
+                    "checkpoint_messages": MEM0_PLUGIN_CHECKPOINT_MESSAGES,
+                    "checkpoint_source_chars": (MEM0_PLUGIN_CHECKPOINT_SOURCE_CHARS),
+                    "max_extraction_input_tokens_estimated": (
+                        MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS
+                    ),
+                    "rounds_per_add": None,
+                    "max_messages_per_add": None,
+                    "max_rendered_benchmark_tokens_per_add": None,
+                    "legacy_fields_note": (
+                        "rounds_per_add/max_messages_per_add/"
+                        "max_rendered_benchmark_tokens_per_add are "
+                        "ignored under the codex_plugin profile; the "
+                        "plugin checkpoint cadence above governs adds"
+                    ),
+                }
+                if resolved_mem0.plugin_profile == "codex_plugin"
+                else {
+                    "rounds_per_add": resolved_mem0.rounds_per_add,
+                    "max_messages_per_add": resolved_mem0.max_messages_per_add,
+                    "max_rendered_benchmark_tokens_per_add": (
+                        resolved_mem0.max_rendered_benchmark_tokens_per_add
+                    ),
+                }
+            ),
             "scope_deviation": None,
             "timeout_s": resolved_mem0.timeout_s,
         }
@@ -757,6 +895,208 @@ def load_config(path: str | Path) -> dict[str, Any]:
             ],
         }
     _load_claude_mem_overlay(config, overlay, path)
+    # The Honcho template is measured run configuration, read only from
+    # the scenario overlay (same pattern as cognee_file). Secret values
+    # are never stored here, only env names/token-file refs.
+    config["honcho_file"] = overlay.get("honcho_file")
+    config["honcho_file_sha256"] = ""
+    config["honcho_config_digest"] = ""
+    config["honcho_plugin_sha256"] = ""
+    config["honcho_image_digest"] = ""
+    config["honcho"] = {}
+    config.pop("_honcho_config", None)
+    if config["honcho_file"] is not None:
+        honcho_ref = config["honcho_file"]
+        if not isinstance(honcho_ref, str) or not honcho_ref.strip():
+            raise SessionActionError("honcho_file must be a non-empty string")
+        honcho_path = _resolve_sidecar_file(honcho_ref, path, "honcho_file")
+        resolved_honcho = validate_honcho_config(
+            load_json(honcho_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+            run_model=str(config.get("model") or "") or None,
+        )
+        config["honcho_file"] = honcho_ref
+        config["_honcho_config"] = resolved_honcho
+        config["honcho_file_sha256"] = digest_file(honcho_path)
+        config["honcho_config_digest"] = digest_json(resolved_honcho.redacted_dict())
+        config["honcho_image_digest"] = resolved_honcho.image_digest
+        config["honcho_plugin_sha256"] = digest_json(resolved_honcho.plugin_pins())
+        config["honcho"] = {
+            "render_deviation": HONCHO_RENDER_DEVIATION,
+            "ingest_format": HONCHO_INGEST_FORMAT,
+            "image": resolved_honcho.image_ref,
+            "image_commit": resolved_honcho.image_commit,
+            "database_image": resolved_honcho.database_image_ref,
+            "cache_image": resolved_honcho.cache_image_ref,
+            "plugin": {
+                **resolved_honcho.plugin_pins(),
+                "root": resolved_honcho.plugin_root,
+            },
+            "probe_read_path": "plugin_hook_fork_recall_only",
+            "part2_format": "full_round",
+            "part2_asymmetry": HONCHO_PART2_ASYMMETRY,
+            "topology": "one_server",
+            "dream": {
+                "mode": resolved_honcho.dream_mode,
+                "document_threshold": resolved_honcho.dream_document_threshold,
+                "min_hours_between_dreams": resolved_honcho.dream_min_hours_between_dreams,
+            },
+            "metering": {
+                "status": "metered_proxy",
+                "llm_model": resolved_honcho.llm_model,
+                "memory_reasoning_effort": config.get("memory_reasoning_effort"),
+                "embedding_model": resolved_honcho.embedding_model,
+                "embedding_dimensions": resolved_honcho.embedding_dimensions,
+                "rates_usd_per_million": {
+                    "input": float(config.get("input_rate_usd_per_million") or 0.0),
+                    "cached_input": float(
+                        config.get("cached_input_rate_usd_per_million") or 0.0
+                    ),
+                    "output": float(config.get("output_rate_usd_per_million") or 0.0),
+                },
+                "embedding_cost_usd_per_million": 0.0,
+            },
+            "deviations": list(HONCHO_DEVIATIONS),
+        }
+
+    _load_graphiti_overlay(config, overlay, path)
+    # The Supermemory template is measured run configuration, read only
+    # from the scenario overlay (same pattern as hindsight_file). Only
+    # Supermemory Local is used: the local server prints its own API key
+    # at start (held in memory only), and the memory LLM key is referenced
+    # by env name/token file and resolved by the server module.
+    config["supermemory_file"] = overlay.get("supermemory_file")
+    config["supermemory_file_sha256"] = ""
+    config["supermemory_config_digest"] = ""
+    config["supermemory_plugin_sha256"] = ""
+    config["supermemory"] = {}
+    config.pop("_supermemory_config", None)
+    if config["supermemory_file"] is not None:
+        supermemory_ref = config["supermemory_file"]
+        if not isinstance(supermemory_ref, str) or not supermemory_ref.strip():
+            raise SessionActionError("supermemory_file must be a non-empty string")
+        supermemory_path = _resolve_sidecar_file(
+            supermemory_ref, path, "supermemory_file"
+        )
+        resolved_supermemory = validate_supermemory_config(
+            load_json(supermemory_path),
+            run_model=str(config.get("model") or "") or None,
+            run_base_url=str(config.get("base_url") or "") or None,
+        )
+        config["supermemory_file"] = supermemory_ref
+        config["_supermemory_config"] = resolved_supermemory
+        config["supermemory_file_sha256"] = digest_file(supermemory_path)
+        config["supermemory_config_digest"] = digest_json(
+            resolved_supermemory.redacted_dict()
+        )
+        supermemory_plugin_pins = {
+            "package": resolved_supermemory.plugin_package,
+            "version": resolved_supermemory.plugin_version,
+            "tarball_sha256": resolved_supermemory.tarball_sha256,
+            "package_json_sha256": resolved_supermemory.package_json_sha256,
+            "entrypoint_sha256": dict(resolved_supermemory.entrypoint_sha256),
+            "node": resolved_supermemory.node,
+            "server_version": resolved_supermemory.server_version,
+            "server_binary_sha256": dict(resolved_supermemory.server_binary_sha256),
+        }
+        config["supermemory_plugin_sha256"] = digest_json(supermemory_plugin_pins)
+        config["supermemory"] = {
+            "render_deviation": SUPERMEMORY_RENDER_DEVIATION,
+            "ingest_format": SUPERMEMORY_INGEST_FORMAT,
+            "server": {
+                "binary": resolved_supermemory.server_binary,
+                "version": resolved_supermemory.server_version,
+                "binary_sha256": dict(resolved_supermemory.server_binary_sha256),
+                "host": "127.0.0.1",
+                "api_version": resolved_supermemory.api_version,
+            },
+            "plugin": {
+                "package": resolved_supermemory.plugin_package,
+                "version": resolved_supermemory.plugin_version,
+                "tarball_sha256": resolved_supermemory.tarball_sha256,
+                "package_json_sha256": resolved_supermemory.package_json_sha256,
+                "entrypoint_sha256": dict(resolved_supermemory.entrypoint_sha256),
+                "entrypoints": dict(resolved_supermemory.entrypoints),
+                "node": resolved_supermemory.node,
+                "root": resolved_supermemory.plugin_root,
+            },
+            "plugin_config": dict(resolved_supermemory.plugin_config),
+            "probe_read_path": "plugin_hook_fork_recall_only",
+            "part2_format": "clean_split",
+            "topology": "local_server",
+            "metering": {
+                "status": "metered_proxy",
+                "llm_model": resolved_supermemory.llm_model,
+                "memory_reasoning_effort": config.get("memory_reasoning_effort"),
+                "embedding_model": "server built-in local model (developer default)",
+                "rates_usd_per_million": {
+                    "input": float(config.get("input_rate_usd_per_million") or 0.0),
+                    "cached_input": float(
+                        config.get("cached_input_rate_usd_per_million") or 0.0
+                    ),
+                    "output": float(config.get("output_rate_usd_per_million") or 0.0),
+                },
+            },
+            "deviations": [
+                "Supermemory Local only (pinned supermemory-server by version + sha256, one process on 127.0.0.1 for the run, fresh data dir per run); the hosted API is never used",
+                "the server's OpenAI-compatible memory LLM slot (OPENAI_BASE_URL/OPENAI_MODEL) points at the run's metering proxy: run provider model, provider.json memory_reasoning_effort, every call metered and charged to the budget; tool_choice is normalized to auto for the provider (flagged per ledger row); no other provider key is passed to the server",
+                "embeddings = the server's built-in local model (developer default); weights cached outside the per-run data dir and shared across runs",
+                "official Codex plugin hooks run as a Codex host would (SessionStart, UserPromptSubmit recall, Stop flush); the MCP server the plugin also registers is not used because the benchmark agent has no MCP tools (same as every other arm)",
+                "plugin config = installer defaults (recallMode=direct, captureEveryNTurns=0) plus the plugin README's local REST settings (baseUrl=local server, apiVersion=v5, key in SUPERMEMORY_CODEX_API_KEY) and projectContainerTag=memroi_sm_{run_token}_{scenario_id} (the plugin's documented override) so each scenario family is its own container",
+                "Stop (flush.js) runs synchronously and is retried once when it does not report the save (the plugin keeps the unsent delta until a save succeeds); the installer registers it async — the stage barrier waits either way",
+                "seed turns fire no UserPromptSubmit: recall only reads and its output would be discarded",
+                "reflection stage = Supermemory's own dreaming: the barrier polls GET /ns/{containerTag}/document/{session id} until status=done and dreamingStatus=done on two consecutive polls, at least settle_s after the last saved Stop",
+                "probe = a fresh Codex session (unique session_id) in the family's shared fork home (home_fork reused across probes, not a per-probe copy; plugin state inside the home is keyed by session_id): SessionStart profile block + UserPromptSubmit recall block, both verbatim as the plugin emits them (two whole chunks packed into memory_injection_budget_tokens); no Stop is ever fired from a probe",
+                "write goes only to the canonical family container (projectContainerTag); reads additionally consult the plugin's legacy user/project tags derived from the git-root cwd path (getAllReadTags) — hooks run with a unique per-family cwd and GIT_CEILING_DIRECTORIES ceiled at the run workdir, so git discovery finds no repository and those legacy tags resolve to empty containers; a dedicated Supermemory account/key is still recommended whenever the plugin is pointed at any non-local or shared server",
+                "top_k is not applied by the plugin: it caps itself (profile up to 5 static + 5 dynamic items, recall 5; up to 15 items can reach the harness at the canonical top_k=8), and the canonical 4096-token injection budget packs the delivered blocks whole; diagnostics returned_count counts only items actually delivered after packing",
+                "the npm update check in session-start.js runs as shipped (read-only request to registry.npmjs.org)",
+                "timezone=UTC in hook env; rollout rows carry the corpus' real recorded times, the plugin's metadata.timestamp is its wall clock (product behaviour)",
+            ],
+        }
+    # The Letta template is measured run configuration, read only from
+    # the scenario overlay (same pattern as hindsight_file). Secrets are
+    # never stored: only env names/token-file refs, resolved in memory
+    # by the server module at start.
+    config["letta_file"] = overlay.get("letta_file")
+    config["letta_file_sha256"] = ""
+    config["letta_config_digest"] = ""
+    config["letta_image_digest"] = ""
+    config["letta"] = {}
+    config.pop("_letta_config", None)
+    if config["letta_file"] is not None:
+        letta_ref = config["letta_file"]
+        if not isinstance(letta_ref, str) or not letta_ref.strip():
+            raise SessionActionError("letta_file must be a non-empty string")
+        letta_path = _resolve_sidecar_file(letta_ref, path, "letta_file")
+        resolved_letta = validate_letta_config(
+            load_json(letta_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+            run_model=str(config.get("model") or "") or None,
+        )
+        config["letta_file"] = letta_ref
+        config["_letta_config"] = resolved_letta
+        config["letta_file_sha256"] = digest_file(letta_path)
+        config["letta_config_digest"] = digest_json(resolved_letta.redacted_dict())
+        config["letta_image_digest"] = resolved_letta.image_digest
+        config["letta"] = {
+            "config": resolved_letta.redacted_dict(),
+            "image": resolved_letta.image_ref,
+            "model_handle": resolved_letta.model_handle,
+            "probe_read_path": LETTA_PROBE_READ_PATH,
+            "ingest": (
+                "per probe checkpoint: one Codex rollout file of the family "
+                "history so far (shared renderer, real message times, clean "
+                "split) in a fresh read-only corpus dir, then one letta dream run"
+            ),
+            "deviations": [
+                LETTA_DREAM_DEVIATION,
+                "backend local only: agents, conversations and MemFS live in a per-family state dir; Letta Cloud is never used and telemetry is off (LETTA_CODE_TELEM=0, the product's own switch)",
+                "model front on the host: Letta Code always streams and the metering route rejects streams, so the front relays each call unstreamed and re-emits it as SSE; reasoning effort is set at the proxy level as on every memory route (the /letta/ metering route replaces the product's value with memory_reasoning_effort in the upstream's style and records the original in the ledger), with the front adding the flat field only when the request carries none",
+                "every checkpoint dreams a fresh agent over the cumulative history (the product's own dream creates a new agent each run); cost grows with the number of probes per family",
+                "probe gets the dreamed agent's core memory exactly as Letta Code compiles it into the system prompt (MemFS v2 root files + MEMORY.md + deferred-memory index from committed HEAD), packed whole-block into memory_injection_budget_tokens; the query is unused and child-directory memory appears only as its index (the probe agent has no tools to open it)",
+                "no --budget-usd (product default: no dream budget); the optional trajectory Python package the prompt mentions is not installed (the image does not ship it)",
+            ],
+        }
     # Semantic-judge settings are measured run configuration, read only
     # from the scenario overlay (same pattern as hooks_file/mem0_file):
     # judge_* keys in the provider file are deliberately ignored, so
@@ -851,6 +1191,122 @@ def load_config(path: str | Path) -> dict[str, Any]:
     config["input_rate_usd_per_million"] = float(config["input_rate_usd_per_million"])
     config["output_rate_usd_per_million"] = float(config["output_rate_usd_per_million"])
     config["mock_reject_probe_ids"] = sorted(set(config["mock_reject_probe_ids"] or []))
+    # The Memobase template is measured run configuration, read only
+    # from the scenario overlay. It runs after the numeric normalization
+    # so the shared memory_reasoning_effort (provider.json) is final
+    # when frozen into the resolved config. Secret values are never
+    # stored here.
+    config["memobase_file"] = overlay.get("memobase_file")
+    config["memobase_file_sha256"] = ""
+    config["memobase_config_digest"] = ""
+    config["memobase_version"] = ""
+    config["memobase"] = {}
+    config.pop("_memobase_config", None)
+    if config["memobase_file"] is not None:
+        memobase_ref = config["memobase_file"]
+        if not isinstance(memobase_ref, str) or not memobase_ref.strip():
+            raise SessionActionError("memobase_file must be a non-empty string")
+        memobase_path = _resolve_sidecar_file(memobase_ref, path, "memobase_file")
+        resolved_memobase = dataclasses.replace(
+            validate_memobase_config(
+                load_json(memobase_path),
+                run_base_url=str(config.get("base_url") or "") or None,
+                run_model=str(config.get("model") or "") or None,
+            ),
+            reasoning_effort=(
+                str(config["memory_reasoning_effort"])
+                if config.get("memory_reasoning_effort")
+                else None
+            ),
+        )
+        config["memobase_file"] = memobase_ref
+        config["_memobase_config"] = resolved_memobase
+        config["memobase_file_sha256"] = digest_file(memobase_path)
+        config["memobase_config_digest"] = digest_json(
+            resolved_memobase.redacted_dict()
+        )
+        config["memobase_version"] = MEMOBASE_SERVER_VERSION
+        config["memobase"] = {
+            "render_deviation": MEMOBASE_RENDER_DEVIATION,
+            "integration": (
+                "self-hosted Memobase server + official Python SDK: "
+                "insert(ChatBlob, sync=True) -> flush(sync=True) -> "
+                "context(max_token_size, chats)"
+            ),
+            "server_version": MEMOBASE_SERVER_VERSION,
+            "image": resolved_memobase.image.ref,
+            "database_image": resolved_memobase.database.ref,
+            "redis_image": resolved_memobase.redis.ref,
+            "sdk": {
+                "package": resolved_memobase.sdk_package,
+                "version": resolved_memobase.sdk_version,
+                "wheel_sha256": resolved_memobase.sdk_wheel_sha256,
+                "wheel_sha256_note": "recorded expected wheel sha; "
+                "runtime checks version only",
+                "installed": memobase_sdk_installed_version(),
+            },
+            "server_config": "shipped defaults; MEMOBASE_* overrides only for "
+            "LLM/embedding endpoints, model names and embedding_dim",
+            "context_params": {
+                "max_token_size": int(config["memory_injection_budget_tokens"]),
+                "chats": "[probe goal as one user message]",
+                **MEMOBASE_CONTEXT_DEFAULTS,
+            },
+            "llm_model": resolved_memobase.llm_model,
+            "embedding_model": resolved_memobase.embedding_model,
+            "embedding_dimensions": resolved_memobase.embedding_dimensions,
+            "reasoning_effort": resolved_memobase.reasoning_effort,
+            "timestamp_source": "recorded message timestamp as created_at; "
+            "a message without one is sent without it and counted at run time",
+            "deployment": "local docker (pgvector pg17 + redis 7.4 + memobase api); "
+            "Memobase Cloud is never used",
+        }
+    # The LangMem template is measured run configuration, read only from
+    # the scenario overlay (same pattern as mem0_file). It runs after the
+    # numeric normalization so the shared run temperature and
+    # memory_reasoning_effort (provider.json) are final when frozen into
+    # the resolved config. Secret values are never stored here.
+    config["langmem_file"] = overlay.get("langmem_file")
+    config["langmem_file_sha256"] = ""
+    config["langmem_config_digest"] = ""
+    config["langmem_version"] = ""
+    config["langmem"] = {}
+    config.pop("_langmem_config", None)
+    if config["langmem_file"] is not None:
+        langmem_ref = config["langmem_file"]
+        if not isinstance(langmem_ref, str) or not langmem_ref.strip():
+            raise SessionActionError("langmem_file must be a non-empty string")
+        langmem_path = _resolve_sidecar_file(langmem_ref, path, "langmem_file")
+        resolved_langmem = dataclasses.replace(
+            validate_langmem_config(
+                load_json(langmem_path),
+                run_base_url=str(config.get("base_url") or "") or None,
+                run_model=str(config.get("model") or "") or None,
+            ),
+            temperature=float(config["temperature"]),
+            reasoning_effort=(
+                str(config["memory_reasoning_effort"])
+                if config.get("memory_reasoning_effort")
+                else None
+            ),
+        )
+        config["langmem_file"] = langmem_ref
+        config["_langmem_config"] = resolved_langmem
+        config["langmem_file_sha256"] = digest_file(langmem_path)
+        config["langmem_config_digest"] = digest_json(resolved_langmem.redacted_dict())
+        config["langmem_version"] = langmem_installed_version()
+        config["langmem"] = {
+            "render_deviation": LANGMEM_RENDER_DEVIATION,
+            "integration": "background memory manager (create_memory_store_manager)",
+            "manager_defaults": dict(LANGMEM_MANAGER_DEFAULTS),
+            "store": "langgraph InMemoryStore, embedding index, one per family",
+            "search_limit": LANGMEM_SEARCH_LIMIT,
+            "reasoning_effort": resolved_langmem.reasoning_effort,
+            "temperature": resolved_langmem.temperature,
+            "timestamps_passed": False,
+            "dependency_versions": langmem_dependency_versions(),
+            "timeout_s": resolved_langmem.timeout_s,
+        }
     validate_config(config)
     return config
 
@@ -984,6 +1440,17 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "offline is allowed only with a test "
                 "_hindsight_server_factory or _hindsight_backend_factory seam"
             )
+    if "langmem" in config["arms"]:
+        if not config.get("_langmem_config"):
+            raise SessionActionError(
+                "langmem arm requires langmem_file with a resolvable langmem config"
+            )
+        if config["mode"] == "offline" and not config.get("_langmem_engine_factory"):
+            raise SessionActionError(
+                "langmem arm requires live mode (manager model and local "
+                "embedding service); offline is allowed only with a test "
+                "_langmem_engine_factory"
+            )
     if "cognee" in config["arms"]:
         if not config.get("_cognee_config"):
             raise SessionActionError(
@@ -1012,6 +1479,72 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "claude_mem arm requires live mode (local claude-mem worker, "
                 "its Codex hooks and inference services); offline is allowed "
                 "only with a test _claude_mem_backend_factory seam"
+            )
+    if "memobase" in config["arms"]:
+        if not config.get("_memobase_config"):
+            raise SessionActionError(
+                "memobase arm requires memobase_file with a resolvable memobase config"
+            )
+        if config["mode"] == "offline" and not config.get("_memobase_server_factory"):
+            raise SessionActionError(
+                "memobase arm requires live mode (local Memobase server and "
+                "inference services); offline is allowed only with a test "
+                "_memobase_server_factory seam"
+            )
+    if "honcho" in config["arms"]:
+        if not config.get("_honcho_config"):
+            raise SessionActionError(
+                "honcho arm requires honcho_file with a resolvable honcho config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_honcho_server_factory")
+            or config.get("_honcho_backend_factory")
+        ):
+            raise SessionActionError(
+                "honcho arm requires live mode (local Honcho server, plugin "
+                "hook entrypoints and inference services); offline is "
+                "allowed only with a test _honcho_server_factory or "
+                "_honcho_backend_factory seam"
+            )
+    if "graphiti" in config["arms"]:
+        if not config.get("_graphiti_config"):
+            raise SessionActionError(
+                "graphiti arm requires graphiti_file with a resolvable graphiti config"
+            )
+        if config["mode"] == "offline" and not config.get("_graphiti_client_factory"):
+            raise SessionActionError(
+                "graphiti arm requires live mode (FalkorDB, graphiti-core and "
+                "inference services); offline is allowed only with a test "
+                "_graphiti_client_factory seam"
+            )
+    if "supermemory" in config["arms"]:
+        if not config.get("_supermemory_config"):
+            raise SessionActionError(
+                "supermemory arm requires supermemory_file with a resolvable "
+                "supermemory config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_supermemory_backend_factory")
+            and config.get("_supermemory_server_factory")
+        ):
+            raise SessionActionError(
+                "supermemory arm requires live mode (Supermemory Local server, "
+                "plugin hook entrypoints and the memory LLM); offline is "
+                "allowed only with test _supermemory_server_factory and "
+                "_supermemory_backend_factory seams"
+            )
+    if "letta" in config["arms"]:
+        if not config.get("_letta_config"):
+            raise SessionActionError(
+                "letta arm requires letta_file with a resolvable letta config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_letta_server_factory") or config.get("_letta_backend_factory")
+        ):
+            raise SessionActionError(
+                "letta arm requires live mode (Letta Code container and "
+                "inference services); offline is allowed only with a test "
+                "_letta_server_factory or _letta_backend_factory seam"
             )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
@@ -1589,6 +2122,16 @@ def _reme_rates(config: Mapping[str, Any]) -> dict[str, float]:
 _HINDSIGHT_PART2_FULL_ROUND = True
 
 _COGNEE_PART2_FULL_ROUND = True
+# Honcho, like the other Codex-hook arms, needs a user turn to open
+# every Codex turn, so part2 replays the full boundary round.
+_HONCHO_PART2_FULL_ROUND = True
+HONCHO_PART2_ASYMMETRY = (
+    "honcho part2 = full boundary round; the plugin's writeback reads "
+    "new rollout rows by cursor, so the boundary round's opening user "
+    "turn (and the tool summaries observed before the boundary) reach "
+    "the Honcho session twice (part1 fragment + full round) vs mem0 "
+    "clean split; source messages identical"
+)
 
 
 def _hindsight_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1765,6 +2308,164 @@ def _cognee_rates(config: Mapping[str, Any]) -> dict[str, float]:
         "cached_input": float(config.get("cached_input_rate_usd_per_million") or 0.0),
         "output": float(config.get("output_rate_usd_per_million") or 0.0),
     }
+
+
+def _honcho_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Honcho family plan (thin wrapper over ``_scenario_families``)."""
+
+    return _scenario_families(jobs, part2_full_round=_HONCHO_PART2_FULL_ROUND)
+
+
+def _honcho_expected_captures(
+    config: Mapping[str, Any], families: list[dict[str, Any]]
+) -> int:
+    """Offline expected capture count for the honcho family plan.
+
+    Same completeness rule as the other Codex-transcript arms: a
+    segment captures iff its rendering is complete (user + final
+    pair, final = last assistant text verbatim).
+    """
+
+    if config.get("_honcho_config") is None:
+        return 0
+    total = 0
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                _records, _user, _final, complete, _dropped = build_codex_transcript(
+                    record["messages"],
+                    turn_id=str(record["round_id"]),
+                    session_id="",
+                    base_ts=0.0,
+                )
+                if complete:
+                    total += 1
+    return total
+
+
+def _update_honcho_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_captures: int,
+) -> None:
+    """Record the continuous family plan in ``config["honcho"]["continuous"]``."""
+
+    block = config.get("honcho") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "honcho-workspace:{scenario_id}",
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "part2_format": "full_round",
+        "part2_asymmetry": HONCHO_PART2_ASYMMETRY,
+        "expected_captures": int(expected_captures),
+        "calls_per_capture_reserve": 1,
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def honcho_work_root(config: Mapping[str, Any], arm: str) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "honcho_work"
+
+
+def _honcho_rates(config: Mapping[str, Any]) -> dict[str, float]:
+    return {
+        "input": float(config.get("input_rate_usd_per_million") or 0.0),
+        "cached_input": float(config.get("cached_input_rate_usd_per_million") or 0.0),
+        "output": float(config.get("output_rate_usd_per_million") or 0.0),
+    }
+
+
+# Supermemory: the plugin's Stop uploads the raw transcript delta since
+# its own cursor, so part 2 of a mid-round checkpoint is the clean
+# continuation (each row is written to the transcript exactly once).
+_SUPERMEMORY_PART2_FULL_ROUND = False
+
+
+def _supermemory_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Supermemory family plan (thin wrapper over ``_scenario_families``)."""
+
+    return _scenario_families(jobs, part2_full_round=_SUPERMEMORY_PART2_FULL_ROUND)
+
+
+def _supermemory_expected_captures(
+    config: Mapping[str, Any], families: list[dict[str, Any]]
+) -> int:
+    """Offline expected Stop count: segments whose rendering has an answer."""
+
+    if config.get("_supermemory_config") is None:
+        return 0
+    total = 0
+    for family in families:
+        for entry in family["entries"]:
+            for record in entry["segments"]:
+                rendered = render_codex_rollout(
+                    record["messages"],
+                    turn_id=str(record["round_id"]),
+                    session_id="",
+                    base_ts=0.0,
+                )
+                if rendered.final_text:
+                    total += 1
+    return total
+
+
+def _update_supermemory_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_captures: int,
+    run_token: str,
+) -> None:
+    """Record the continuous family plan in ``config["supermemory"]["continuous"]``."""
+
+    block = config.get("supermemory") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "supermemory-container:memroi_sm_{run_token}_{scenario_id}",
+        "run_token": str(run_token),
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "part2_format": "clean_split",
+        "expected_captures": int(expected_captures),
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "container_tag": supermemory_container_tag(
+                    run_token, str(family["scenario_id"])
+                ),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def supermemory_work_root(config: Mapping[str, Any], arm: str) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "supermemory_work"
 
 
 def _scenario_families(
@@ -2345,6 +3046,90 @@ def _make_cognee_server(
     )
 
 
+def _make_supermemory_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path | None = None,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    factory = config.get("_supermemory_server_factory")
+    if workdir is None:
+        workdir = supermemory_work_root(config, "supermemory")
+    resolved = config["_supermemory_config"]
+    effort = config.get("memory_reasoning_effort")
+    kwargs: dict[str, Any] = {
+        "workdir": workdir,
+        "run_token": run_token,
+        "limiter": limiter,
+        "gateway": gateway,
+        "memory_reasoning_effort": str(effort) if effort is not None else None,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        return factory(resolved, **accepted)
+    return SupermemoryLocalServer(
+        resolved,
+        rates=_hindsight_rates(config),
+        **kwargs,
+    )
+
+
+def _make_supermemory_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    server: Any,
+    run_counter: dict[str, Any],
+    run_lock: threading.Lock,
+    run_token: str,
+    guard: BudgetGuard | None = None,
+    workdir: str | Path | None = None,
+) -> Any:
+    factory = config.get("_supermemory_backend_factory")
+    kwargs: dict[str, Any] = {
+        "server": server,
+        "guard": guard,
+        "scenario_id": str(scenario_id),
+        "workdir": workdir
+        if workdir is not None
+        else supermemory_work_root(config, "supermemory"),
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "run_token": run_token,
+        "run_counter": run_counter,
+        "run_lock": run_lock,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(config["_supermemory_config"], **accepted)
+        return factory(**accepted)
+    return SupermemoryBackend(config["_supermemory_config"], **kwargs)
+
+
 def _make_cognee_backend(
     config: Mapping[str, Any],
     scenario_id: str,
@@ -2391,6 +3176,104 @@ def _make_cognee_backend(
         return factory(**accepted)
     return CogneeBackend(
         config["_cognee_config"],
+        **kwargs,
+    )
+
+
+def _make_honcho_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path | None = None,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    factory = config.get("_honcho_server_factory")
+    if workdir is None:
+        workdir = honcho_work_root(config, "honcho")
+    resolved = config["_honcho_config"]
+    if factory is not None:
+        kwargs: dict[str, Any] = {
+            "workdir": workdir,
+            "run_token": run_token,
+            "limiter": limiter,
+            "gateway": gateway,
+        }
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(resolved, **accepted)
+        return factory(**accepted)
+    return HonchoServer(
+        resolved,
+        workdir=workdir,
+        run_token=run_token,
+        rates=_honcho_rates(config),
+        limiter=limiter,
+        gateway=gateway,
+        # The one memory reasoning effort of the run (provider.json),
+        # set on every Honcho LLM module as its thinking_effort.
+        memory_reasoning_effort=config.get("memory_reasoning_effort"),
+    )
+
+
+def _make_honcho_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    server: Any,
+    run_counter: dict[str, Any],
+    run_lock: threading.Lock,
+    run_token: str,
+    guard: BudgetGuard,
+    workdir: str | Path | None = None,
+) -> Any:
+    factory = config.get("_honcho_backend_factory")
+    kwargs: dict[str, Any] = {
+        "scenario_id": str(scenario_id),
+        "workdir": workdir
+        if workdir is not None
+        else honcho_work_root(config, "honcho"),
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "server": server,
+        "run_token": run_token,
+        "run_counter": run_counter,
+        "run_lock": run_lock,
+        "guard": guard,
+    }
+    if factory is not None:
+        try:
+            parameters = list(inspect.signature(factory).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        names = {p.name for p in parameters}
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+        accepted = {
+            key: value for key, value in kwargs.items() if has_var_kw or key in names
+        }
+        positional = [
+            p
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+            return factory(config["_honcho_config"], **accepted)
+        return factory(**accepted)
+    return HonchoBackend(
+        config["_honcho_config"],
         **kwargs,
     )
 
@@ -2709,6 +3592,8 @@ def _update_hindsight_manifest_server(
 def _hindsight_telescope_reconciles(
     server: Any,
     run_counter: Mapping[str, Any],
+    *,
+    prefix: str = "hindsight",
 ) -> bool | None:
     """Arm-end telescoping reconciliation for the hindsight route.
 
@@ -2727,9 +3612,99 @@ def _hindsight_telescope_reconciles(
     recall embeddings legitimately are not.
     """
 
-    if "hindsight_settled_llm_calls" not in run_counter:
+    if f"{prefix}_settled_llm_calls" not in run_counter:
         return None
-    baseline0 = run_counter.get("hindsight_proxy_baseline0")
+    baseline0 = run_counter.get(f"{prefix}_proxy_baseline0")
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        baseline0 = getattr(server, "proxy_baseline0", None)
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        return False
+    proxy = getattr(server, "proxy", None)
+    snapshot_fn = getattr(proxy, "snapshot", None)
+    if not callable(snapshot_fn):
+        return False
+    try:
+        final_snapshot = snapshot_fn()
+    except Exception:
+        return False
+    if not isinstance(final_snapshot, Mapping) or not final_snapshot:
+        return False
+    int_keys = (
+        "llm_calls",
+        "llm_prompt_tokens",
+        "llm_completion_tokens",
+        "llm_cached_tokens",
+    )
+    settled_keys = {key: f"{prefix}_settled_{key}" for key in int_keys}
+    for key in int_keys:
+        try:
+            expected = int(float(final_snapshot.get(key) or 0.0)) - int(
+                float(baseline0.get(key) or 0.0)
+            )
+            settled = int(run_counter.get(settled_keys[key], 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if settled != expected:
+            return False
+    try:
+        expected_cost = float(final_snapshot.get("llm_cost_usd") or 0.0) - float(
+            baseline0.get("llm_cost_usd") or 0.0
+        )
+        settled_cost = float(
+            run_counter.get(f"{prefix}_settled_llm_cost_usd", 0.0) or 0.0
+        )
+    except (TypeError, ValueError):
+        return False
+    return abs(settled_cost - expected_cost) <= 1e-9
+
+
+def _update_honcho_manifest_server(config: Any, server_info: Mapping[str, Any]) -> None:
+    """Record the one-server topology; digests must match the template."""
+
+    block = config.get("honcho") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    resolved = config.get("_honcho_config") if isinstance(config, dict) else None
+    image_digest = str(server_info.get("image_digest") or "")
+    if (
+        resolved is not None
+        and image_digest
+        and image_digest != str(resolved.image_digest)
+    ):
+        raise SessionActionError(
+            "honcho server image digest disagrees with the template"
+        )
+    block["probe_read_path"] = "plugin_hook_fork_recall_only"
+    block["server"] = {
+        "probe_read_path": "plugin_hook_fork_recall_only",
+        "image_digest": image_digest,
+        "workdir": str(server_info.get("workdir") or ""),
+        "families": list(server_info.get("families") or []),
+        "rounds_planned": int(server_info.get("rounds_planned") or 0),
+        "container_starts_ms": [
+            float(value) for value in server_info.get("container_starts_ms") or []
+        ],
+        "api_version": str(server_info.get("api_version") or ""),
+        "database_image": str(server_info.get("database_image") or ""),
+        "cache_image": str(server_info.get("cache_image") or ""),
+    }
+
+
+def _honcho_telescope_reconciles(
+    server: Any,
+    run_counter: Mapping[str, Any],
+) -> bool | None:
+    """Arm-end telescoping reconciliation for the honcho route.
+
+    Mirror of ``_hindsight_telescope_reconciles``: settled run-wide
+    LLM totals must equal ``final_snapshot - baseline0`` on the
+    route proxy; ``None`` when reconciliation does not apply (fake
+    servers/backends without settled totals), ``False`` on mismatch.
+    """
+
+    if "honcho_settled_llm_calls" not in run_counter:
+        return None
+    baseline0 = run_counter.get("honcho_proxy_baseline0")
     if not isinstance(baseline0, Mapping) or not baseline0:
         baseline0 = getattr(server, "proxy_baseline0", None)
     if not isinstance(baseline0, Mapping) or not baseline0:
@@ -2751,10 +3726,10 @@ def _hindsight_telescope_reconciles(
         "llm_cached_tokens",
     )
     settled_keys = {
-        "llm_calls": "hindsight_settled_llm_calls",
-        "llm_prompt_tokens": "hindsight_settled_llm_prompt_tokens",
-        "llm_completion_tokens": "hindsight_settled_llm_completion_tokens",
-        "llm_cached_tokens": "hindsight_settled_llm_cached_tokens",
+        "llm_calls": "honcho_settled_llm_calls",
+        "llm_prompt_tokens": "honcho_settled_llm_prompt_tokens",
+        "llm_completion_tokens": "honcho_settled_llm_completion_tokens",
+        "llm_cached_tokens": "honcho_settled_llm_cached_tokens",
     }
     for key in int_keys:
         try:
@@ -2770,9 +3745,7 @@ def _hindsight_telescope_reconciles(
         expected_cost = float(final_snapshot.get("llm_cost_usd") or 0.0) - float(
             baseline0.get("llm_cost_usd") or 0.0
         )
-        settled_cost = float(
-            run_counter.get("hindsight_settled_llm_cost_usd", 0.0) or 0.0
-        )
+        settled_cost = float(run_counter.get("honcho_settled_llm_cost_usd", 0.0) or 0.0)
     except (TypeError, ValueError):
         return False
     return abs(settled_cost - expected_cost) <= 1e-9
@@ -2867,6 +3840,63 @@ def _cognee_telescope_reconciles(
     except (TypeError, ValueError):
         return False
     return abs(settled_cost - expected_cost) <= 1e-9
+
+
+def _aggregate_honcho_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_honcho_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    return {
+        "captures": total("captures"),
+        "capture_missing": total("capture_missing"),
+        "segments_incomplete": total("segments_incomplete"),
+        "messages_queued": total("messages_queued"),
+        "seed_recall_calls": total("seed_recall_calls"),
+        "prompt_hook_calls": total("prompt_hook_calls"),
+        "hook_calls": total("hook_calls"),
+        "hook_failures": total("hook_failures"),
+        "recall_calls": total("recall_calls"),
+        "recall_retries": total("recall_retries"),
+        "recall_lines_dropped": total("recall_lines_dropped"),
+        "search_calls": total("search_calls"),
+        "flush_calls": total("flush_calls"),
+        "dreams_scheduled": total("dreams_scheduled"),
+        "barrier_wait_s": round(total_cost("barrier_wait_s"), 3),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "embedding_cost_usd": 0.0,
+        "tool_fed": total("tool_fed"),
+        "tool_queued": total("tool_queued"),
+        "tool_orphan_results": total("tool_orphan_results"),
+        "tool_calls_without_result": total("tool_calls_without_result"),
+        "mcp_tool_calls": 0,
+        "metering_complete": all(
+            bool(row.get("metering_complete")) for row in arm_memory_stats
+        ),
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "max_rounds_per_run": resolved.limits.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
 
 
 def _aggregate_cognee_stats(
@@ -3004,6 +4034,80 @@ def _aggregate_hindsight_stats(
     }
 
 
+def _aggregate_supermemory_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_supermemory_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    metering_complete = all(
+        bool(row.get("metering_complete")) for row in arm_memory_stats
+    )
+    family_errors = []
+    for row in arm_memory_stats:
+        parts: list[str] = []
+        if row.get("error"):
+            parts.append(str(row["error"]))
+        fork_errors = row.get("fork_errors") or []
+        if isinstance(fork_errors, list):
+            parts.extend(str(item) for item in fork_errors)
+        if parts:
+            family_errors.append(
+                {
+                    "scenario_id": str(
+                        row.get("scenario_id") or row.get("probe_id") or ""
+                    ),
+                    "error": "; ".join(parts),
+                }
+            )
+    return {
+        "captures": total("captures"),
+        "capture_missing": total("capture_missing"),
+        "stop_retries": total("stop_retries"),
+        "segments_incomplete": total("segments_incomplete"),
+        "rows_written": total("rows_written"),
+        "tool_fed": total("tool_fed"),
+        "hook_calls": total("hook_calls"),
+        "hook_failures": total("hook_failures"),
+        "recall_calls": total("recall_calls"),
+        "search_calls": total("search_calls"),
+        "recall_unavailable": total("recall_unavailable"),
+        "barrier_polls": total("barrier_polls"),
+        "barrier_waits": total("barrier_waits"),
+        "barrier_wait_s": round(
+            sum(float(row.get("barrier_wait_s") or 0.0) for row in arm_memory_stats),
+            3,
+        ),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "embedding_cost_usd": 0.0,
+        "mcp_tool_calls": 0,
+        "metering_complete": metering_complete,
+        "family_errors": family_errors,
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "max_rounds_per_run": resolved.limits.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
+
+
 def _aggregate_memory_stats(
     config: Mapping[str, Any],
     arm_memory_stats: list[dict[str, Any]],
@@ -3028,6 +4132,18 @@ def _aggregate_memory_stats(
         return _aggregate_cognee_stats(config, arm_memory_stats)
     if arm == "claude_mem":
         return _aggregate_claude_mem_stats(config, arm_memory_stats)
+    if arm == "memobase":
+        return _aggregate_memobase_stats(config, arm_memory_stats)
+    if arm == "honcho":
+        return _aggregate_honcho_stats(config, arm_memory_stats)
+    if arm == "letta":
+        return _aggregate_letta_stats(config, arm_memory_stats)
+    if arm == "graphiti":
+        return _aggregate_graphiti_stats(config, arm_memory_stats)
+    if arm == "supermemory":
+        return _aggregate_supermemory_stats(config, arm_memory_stats)
+    if arm == "langmem":
+        return _aggregate_langmem_stats(config, arm_memory_stats)
     resolved_mem0 = config["_mem0_config"]
 
     def total(key: str) -> int:
@@ -3137,12 +4253,16 @@ def _make_runner_egress_route_proxy(
 ) -> MeteringProxy:
     """Build the embedded gateway route proxy for runner clients.
 
-    Agent/judge clients and mem0 extraction (same process) are pointed
-    at this proxy by :func:`_apply_provider_egress_routing`. The proxy
-    forwards to the run's original provider ``base_url`` with the real
-    upstream key and acquires from the shared run-wide bucket on every
-    LLM attempt. Its ledger is informational only — agent/judge/mem0
-    money still settles through the runner guard/gate as before.
+    Agent/judge clients and langmem manager generations (same process)
+    are pointed at this proxy by
+    :func:`_apply_provider_egress_routing`; mem0 extraction uses its
+    own ``/mem0/`` route when registered (the mem0 key stays in
+    ``additional_client_api_keys`` here only for the unrouted fallback).
+    The proxy forwards to the run's original provider ``base_url`` with
+    the real upstream key and acquires from the shared run-wide bucket
+    on every LLM attempt. Its ledger is informational only —
+    agent/judge/langmem money still settles through the runner
+    guard/gate as before.
     """
 
     upstream = str(config.get("base_url") or "").rstrip("/")
@@ -3161,6 +4281,18 @@ def _make_runner_egress_route_proxy(
             additional_keys.append(
                 resolve_secret(
                     mem0_cfg.llm_api_key_env, mem0_cfg.llm_api_key_token_file, "llm"
+                )
+            )
+        except Exception:
+            pass
+    langmem_cfg = config.get("_langmem_config")
+    if langmem_cfg is not None:
+        try:
+            additional_keys.append(
+                resolve_langmem_secret(
+                    langmem_cfg.llm_api_key_env,
+                    langmem_cfg.llm_api_key_token_file,
+                    "llm",
                 )
             )
         except Exception:
@@ -3221,9 +4353,7 @@ def _make_ledgermind_core_route_proxy(
     return proxy
 
 
-def _make_mem0_route_proxy(
-    config: Mapping[str, Any], bucket: Any
-) -> MeteringProxy:
+def _make_mem0_route_proxy(config: Mapping[str, Any], bucket: Any) -> MeteringProxy:
     """Build the embedded gateway route proxy for mem0 extraction calls.
 
     mem0 gets its own route (instead of sharing the agent/judge runner
@@ -3266,13 +4396,18 @@ def _apply_provider_egress_routing(
     """Point in-process provider clients at the single gateway.
 
     Mutates the per-run ``config`` copy: the runner ``base_url`` (agent
-    + judge clients) and the frozen resolved mem0 ``llm_base_url`` go
-    to the gateway ``/runner/`` route; the frozen resolved LedgerMind
-    ``generation_base_url`` goes to ``/ledgermind-core/`` when routed.
-    Embedding endpoints (mem0 embedder, LedgerMind embedding/reranker)
-    are untouched, and the ReMe resolved config keeps the original
-    provider upstream (ReMe services talk to their per-shard gateway
-    routes with host.docker.internal URLs).
+    + judge clients) goes to the gateway ``/runner/`` route; the frozen
+    resolved mem0 ``llm_base_url`` goes to its own ``/mem0/`` route when
+    registered (otherwise ``/runner/``), so ``memory_reasoning_effort``
+    applies to mem0 extraction; the frozen resolved langmem
+    ``llm_base_url`` goes to ``/runner/`` (the runner route proxy accepts
+    the langmem key via ``additional_client_api_keys``); the frozen
+    resolved LedgerMind ``generation_base_url`` goes to
+    ``/ledgermind-core/`` when routed. Embedding endpoints (mem0
+    embedder, LedgerMind embedding/reranker) are untouched, and the ReMe
+    resolved config keeps the original provider upstream (ReMe services
+    talk to their per-shard gateway routes with host.docker.internal
+    URLs).
     """
 
     runner_url = gateway.host_route_url("runner")
@@ -3283,6 +4418,11 @@ def _apply_provider_egress_routing(
         routes = getattr(gateway, "routes", None) or {}
         mem0_url = gateway.host_route_url("mem0") if "mem0" in routes else runner_url
         config["_mem0_config"] = dataclasses.replace(mem0_cfg, llm_base_url=mem0_url)
+    langmem_cfg = config.get("_langmem_config")
+    if langmem_cfg is not None:
+        config["_langmem_config"] = dataclasses.replace(
+            langmem_cfg, llm_base_url=runner_url
+        )
     if core_routed:
         lm_cfg = config.get("_ledgermind_config")
         if lm_cfg is not None:
@@ -3386,6 +4526,19 @@ def run_arm(
             proxy_limiter=proxy_limiter,
             gateway=gateway,
         )
+    if arm == "letta":
+        return _run_letta_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
     if arm == "cognee":
         return _run_cognee_family_parallel(
             config,
@@ -3411,6 +4564,72 @@ def run_arm(
             quota_limiter=quota_limiter,
             proxy_limiter=proxy_limiter,
             gateway=gateway,
+        )
+    if arm == "memobase":
+        # One local Memobase server; one Memobase user per family.
+        return _run_memobase_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "honcho":
+        return _run_honcho_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "graphiti":
+        return _run_graphiti_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "supermemory":
+        return _run_supermemory_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "langmem":
+        # One continuous LangMem store per scenario family; probes only read.
+        return _run_langmem_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
         )
     if _workers_of(config) > 1:
         return _run_arm_parallel(
@@ -3651,6 +4870,19 @@ def _run_arm_parallel(
             proxy_limiter=proxy_limiter,
             gateway=gateway,
         )
+    if arm == "letta":
+        return _run_letta_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
     if arm == "cognee":
         return _run_cognee_family_parallel(
             config,
@@ -3676,6 +4908,72 @@ def _run_arm_parallel(
             quota_limiter=quota_limiter,
             proxy_limiter=proxy_limiter,
             gateway=gateway,
+        )
+    if arm == "memobase":
+        # One local Memobase server; one Memobase user per family.
+        return _run_memobase_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "honcho":
+        return _run_honcho_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "graphiti":
+        return _run_graphiti_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "supermemory":
+        return _run_supermemory_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "langmem":
+        # One continuous LangMem store per scenario family; probes only read.
+        return _run_langmem_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
         )
     limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
     thread_state = threading.local()
@@ -4546,6 +5844,349 @@ def _run_mem0_family_parallel(
     )
 
 
+def _make_langmem_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    run_counter: dict[str, int],
+    run_lock: threading.Lock | None = None,
+    generation_gate: GenerationGate | None = None,
+) -> LangMemBackend:
+    return LangMemBackend(
+        config["_langmem_config"],
+        scenario_id=str(scenario_id),
+        budget_tokens=config["memory_injection_budget_tokens"],
+        engine_factory=config.get("_langmem_engine_factory"),
+        run_counter=run_counter,
+        run_lock=run_lock,
+        generation_gate=generation_gate,
+    )
+
+
+def _langmem_expected_calls(families: list[dict[str, Any]]) -> int:
+    """Offline count of manager invokes for the continuous LangMem plan."""
+
+    return sum(
+        langmem_expected_manager_calls(entry["segments"])
+        for family in families
+        for entry in family["entries"]
+    )
+
+
+def _update_langmem_manifest_families(
+    config: Any, families: list[dict[str, Any]], *, expected_calls: int
+) -> None:
+    """Record the continuous family plan in ``config["langmem"]["continuous"]``."""
+
+    block = config.get("langmem") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "one InMemoryStore per scenario_id, namespace ('memories',)",
+        "probe_read_path": "store_search_only",
+        "part2_format": "clean_split",
+        "turn_unit": "one manager invoke per planner record",
+        "expected_manager_calls": int(expected_calls),
+        "calls_per_invoke_reserve": LANGMEM_CALLS_PER_INVOKE_RESERVE,
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def _aggregate_langmem_stats(
+    config: Mapping[str, Any], arm_memory_stats: list[dict[str, Any]]
+) -> dict[str, Any]:
+    resolved = config["_langmem_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    # Complete only when every family's metering is complete (same
+    # fail-closed shape as the cognee/hindsight aggregates); a family
+    # row without the flag counts as incomplete.
+    metering_complete = bool(arm_memory_stats) and all(
+        bool(row.get("metering_complete")) for row in arm_memory_stats
+    )
+    return {
+        "manager_calls": total("manager_calls"),
+        "retried_manager_calls": total("retried_manager_calls"),
+        "search_calls": total("search_calls"),
+        "retried_search_calls": total("retried_search_calls"),
+        "records_submitted": total("records_submitted"),
+        "empty_records": total("empty_records"),
+        "messages_fed": total("messages_fed"),
+        "tool_calls_fed": total("tool_calls_fed"),
+        "tool_results_fed": total("tool_results_fed"),
+        "system_dropped": total("system_dropped"),
+        "tool_results_without_id": total("tool_results_without_id"),
+        "fed_benchmark_tokens": total("fed_benchmark_tokens"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": sum(
+            float(row.get("extraction_cost_usd") or 0.0) for row in arm_memory_stats
+        ),
+        "failed_generations": total("failed_generations"),
+        "unparsed_generations": total("unparsed_generations"),
+        "metering_complete": metering_complete,
+        "caps": {
+            "max_manager_calls_per_family": resolved.max_manager_calls_per_family,
+            "max_manager_calls_per_run": resolved.max_manager_calls_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_generation_gate",
+    }
+
+
+def _run_langmem_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+) -> dict[str, Any]:
+    """Continuous family LangMem execution (one store + manager per scenario).
+
+    Same family contract as mem0: stage records are submitted once
+    (clean-split part 2) through ``ingest_rounds``, whose return is the
+    barrier (every manager invoke and its store writes finished), and
+    the probe only reads via ``recall`` (``store.search``). An ingest
+    failure poisons the rest of the family; a search failure marks only
+    that probe. Manager generations are metered through a counting-only
+    gate on the arm guard, exactly like mem0 extraction.
+    """
+
+    workers = _workers_of(config)
+    families = _scenario_families(jobs, part2_full_round=False)
+    expected_calls = _langmem_expected_calls(families)
+    run_counter: dict[str, int] = {"manager_calls": 0}
+    run_lock = threading.Lock()
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    manager_gate = (
+        generation_gate
+        if generation_gate is not None
+        else make_generation_gate(config, guard, unlimited=True, limiter=limiter)
+    )
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+
+    def stage_row(
+        backend: LangMemBackend, before: dict[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        row = backend.stats_delta(before)
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any], backend: LangMemBackend
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        scenario_id = str(family["scenario_id"])
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = backend.recall(query)
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            backend.close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    prepared: dict[str, LangMemBackend] = {}
+    try:
+        # Fail-fast prepare: config/package/embedder-dimension failures
+        # abort the run instead of producing per-probe memory_error rows.
+        for family in families:
+            backend = _make_langmem_backend(
+                config,
+                str(family["scenario_id"]),
+                run_counter=run_counter,
+                run_lock=run_lock,
+                generation_gate=manager_gate,
+            )
+            backend.prepare()
+            prepared[str(family["scenario_id"])] = backend
+        _update_langmem_manifest_families(
+            config, families, expected_calls=expected_calls
+        )
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [
+                pool.submit(
+                    process_family,
+                    family,
+                    prepared.pop(str(family["scenario_id"])),
+                )
+                for family in families
+            ]
+            for future in as_completed(futures):
+                results.update(future.result())
+    finally:
+        for backend in prepared.values():
+            try:
+                backend.close()
+            except Exception:
+                pass
+        prepared.clear()
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, manager_gate, results
+    )
+
+
 def _reme_recall(backend: Any, query: str, probe_id: str) -> Any:
     """Recall with explicit probe_id when the backend accepts it."""
 
@@ -4919,6 +6560,472 @@ def _cognee_recall(backend: Any, query: str, probe_id: str) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Graphiti arm (graphiti-core + its MCP server's own setup; see
+# harness/graphiti_backend.py for what is the developer's and why)
+# ---------------------------------------------------------------------------
+
+
+def _load_graphiti_overlay(
+    config: dict[str, Any], overlay: Mapping[str, Any], path: str | Path
+) -> None:
+    """Resolve ``graphiti_file`` from the scenario overlay (sidecar pattern).
+
+    Secret values are never stored: only env names / token-file refs.
+    ``llm.model``/``llm.base_url`` null resolve to the run's provider
+    model and endpoint as loaded here, before live egress routing
+    rewrites ``base_url`` to the runner route.
+    """
+
+    config["graphiti_file"] = overlay.get("graphiti_file")
+    config["graphiti_file_sha256"] = ""
+    config["graphiti_config_digest"] = ""
+    config["graphiti"] = {}
+    config.pop("_graphiti_config", None)
+    ref = config["graphiti_file"]
+    if ref is None:
+        return
+    if not isinstance(ref, str) or not ref.strip():
+        raise SessionActionError("graphiti_file must be a non-empty string")
+    graphiti_path = _resolve_sidecar_file(ref, path, "graphiti_file")
+    resolved = validate_graphiti_config(
+        load_json(graphiti_path),
+        run_base_url=str(config.get("base_url") or "") or None,
+        run_model=str(config.get("model") or "") or None,
+    )
+    config["_graphiti_config"] = resolved
+    config["graphiti_file_sha256"] = digest_file(graphiti_path)
+    config["graphiti_config_digest"] = digest_json(resolved.redacted_dict())
+    config["graphiti"] = {
+        "render_deviation": GRAPHITI_RENDER_DEVIATION,
+        "ingest_format": GRAPHITI_INGEST_FORMAT,
+        "graphiti_core": GRAPHITI_CORE_VERSION,
+        "mcp_server": {
+            "version": GRAPHITI_MCP_VERSION,
+            "commit": resolved.mcp_commit,
+            "file_sha256": dict(sorted(resolved.mcp_file_sha256.items())),
+        },
+        "database": {"provider": "falkordb", "image": resolved.image_ref},
+        "probe_read_path": "search_memory_facts+search_nodes (mcp tool defaults)",
+        "part2_format": "clean_split",
+        "topology": "one_graph_per_family",
+        "metering": {
+            "status": "metered_proxy",
+            "llm_model": resolved.llm_model,
+            "embedding_model": resolved.embedding_model,
+            "embedding_dimensions": resolved.embedding_dimensions,
+            "rates_usd_per_million": _cognee_rates(config),
+            "embedding_cost_usd_per_million": 0.0,
+        },
+        "deviations": [
+            "no MCP transport and no agent-chosen add_memory calls: the harness "
+            "replays every recorded round as one add_memory-equivalent episode "
+            "(source=message, 'user: ...'/'assistant: ...' lines, real round "
+            "time as reference_time), sequential per group like the server queue",
+            "tool calls and tool results are not fed (not conversation messages; "
+            "no Graphiti integration feeds raw tool output)",
+            "entity types = the ten shipped in the server's config/config.yaml, "
+            "built by the server's build_entity_types; no edge types (none shipped)",
+            "LLM/embedder/cross-encoder clients built by the server's own "
+            "factories; an OpenAI-compatible non-OpenAI endpoint selects "
+            "OpenAIGenericClient (structured_output_mode json_schema), as in the server",
+            "cross-encoder: CrossEncoderFactory with provider=openai returns "
+            "OpenAIRerankerClient (base_url = the family metering proxy; core "
+            "default model gpt-4.1-mini, pinned here to the run model); it is "
+            "never called on the RRF paths used (add_episode candidate search, "
+            "search/search_nodes), so no reranker calls are made and no BGE "
+            "weights are downloaded; startup asserts this client type",
+            "probe read = search_memory_facts (EDGE_HYBRID_SEARCH_RRF, max_facts 10) "
+            "then search_nodes (NODE_HYBRID_SEARCH_RRF, max_nodes 10, no "
+            "node-label/type filter set), rendered per item in graphiti-core's "
+            "key layout (FACT fact/valid_at/invalid_at lines, then ENTITY "
+            "entity_name/summary lines; FACTS/ENTITIES preamble only — no "
+            "EPISODES/COMMUNITIES sections, no core section headers), packed "
+            "whole into the shared memory budget",
+            "communities: not built (MCP add_memory default update_communities=false; "
+            "the server's search tools never read communities)",
+            "embeddings via the family metering route to the local Nemotron "
+            "(openai_compatible, 2048d); proxy normalizes encoding_format to float",
+            "one FalkorDB graph per family (Graphiti FalkorDB group_id = graph)",
+        ],
+    }
+
+
+def _graphiti_planned_episodes(jobs: list[dict[str, Any]]) -> int:
+    families = _scenario_families(jobs, part2_full_round=False)
+    return sum(
+        len(entry["segments"]) for family in families for entry in family["entries"]
+    )
+
+
+def _graphiti_route_name(scenario_id: str) -> str:
+    return "graphiti-" + re.sub(r"[^A-Za-z0-9_-]+", "_", str(scenario_id))
+
+
+def _make_graphiti_family_meter(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    llm_key: str,
+    embedding_key: str,
+    limiter: Any | None,
+    gateway: Any | None,
+) -> MeteringProxy:
+    """One metering proxy per family (exact per-family accounting)."""
+
+    resolved = config["_graphiti_config"]
+    route = _graphiti_route_name(scenario_id)
+    kwargs: dict[str, Any] = {
+        "upstream_llm_base_url": resolved.llm_base_url,
+        "upstream_embedding_base_url": resolved.embedding_base_url,
+        "llm_api_key": llm_key,
+        "embedding_api_key": embedding_key,
+        "rates": _cognee_rates(config),
+        "ledger_path": _egress_ledger_path(config, route),
+        "limiter": limiter,
+        "embedded": gateway is not None,
+        # graphiti-core's OpenAIEmbedder uses the OpenAI SDK default
+        # (base64); the local Nemotron endpoint accepts float only.
+        "normalize_embedding_encoding_format": True,
+        "reasoning_effort": config.get("memory_reasoning_effort"),
+        "reasoning_style": reasoning_style(resolved.llm_base_url),
+    }
+    proxy = MeteringProxy(**kwargs)
+    if gateway is not None:
+        gateway.register_route(route, proxy)
+    else:
+        proxy.start()
+    return proxy
+
+
+def _aggregate_graphiti_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_graphiti_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    family_errors = [
+        {
+            "scenario_id": str(row.get("scenario_id") or row.get("probe_id") or ""),
+            "error": str(row["error"]),
+        }
+        for row in arm_memory_stats
+        if row.get("error")
+    ]
+    return {
+        "episodes": total("episodes"),
+        "empty_records": total("empty_records"),
+        "rounds": total("rounds"),
+        "messages": total("messages"),
+        "dialogue_turns": total("dialogue_turns"),
+        "tool_messages_skipped": total("tool_messages_skipped"),
+        "logical_reference_times": total("logical_reference_times"),
+        "nodes_written": total("nodes_written"),
+        "edges_written": total("edges_written"),
+        "community_builds": total("community_builds"),
+        "search_calls": total("search_calls"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "embedding_cost_usd": 0.0,
+        "mcp_tool_calls": 0,
+        "metering_complete": all(
+            bool(row.get("metering_complete")) for row in arm_memory_stats
+        ),
+        "family_errors": family_errors,
+        "caps": {
+            "max_episodes_per_family": resolved.max_episodes_per_family,
+            "max_episodes_per_run": resolved.max_episodes_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
+
+
+def _run_graphiti_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Continuous family Graphiti execution (one graph per scenario).
+
+    Same shape and failure semantics as the mem0 family path: stage
+    segments are written once through ``ingest_rounds`` (its return is
+    the stage barrier), the probe only reads through ``recall``; an
+    ingest failure poisons the rest of the family, a search failure
+    marks only that probe ``memory_error``, agent ``ProviderError``
+    never poisons. Each family owns one metering proxy (gateway route
+    ``graphiti-<scenario>`` in live mode, sharing the run's egress
+    bucket) so its LLM/embedding spend settles exactly into the guard.
+    """
+
+    resolved = config["_graphiti_config"]
+    workers = _workers_of(config)
+    families = _scenario_families(jobs, part2_full_round=False)
+    run_counter: dict[str, int] = {"episodes": 0}
+    run_lock = threading.Lock()
+    run_token = uuid.uuid4().hex[:8]
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    meter_limiter = proxy_limiter if proxy_limiter is not None else limiter
+    test_factory = config.get("_graphiti_client_factory")
+    test_meter_factory = config.get("_graphiti_meter_factory")
+    secrets: tuple[str, str] | None = None
+
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+
+    def make_backend(scenario_id: str) -> tuple[GraphitiBackend, Any]:
+        nonlocal secrets
+        meter: Any = None
+        if test_meter_factory is not None:
+            meter = test_meter_factory(scenario_id)
+        if test_factory is not None:
+            factory = test_factory
+        else:
+            if secrets is None:
+                secrets = resolve_graphiti_secrets(resolved)
+            llm_key, embedding_key = secrets
+            meter = _make_graphiti_family_meter(
+                config,
+                scenario_id,
+                llm_key=llm_key,
+                embedding_key=embedding_key,
+                limiter=meter_limiter,
+                gateway=gateway,
+            )
+            base_url = str(meter.host_base_url)
+            factory = make_live_client_factory(
+                llm_base_url=base_url,
+                embedding_base_url=base_url,
+                api_key=str(meter.client_api_key),
+            )
+        backend = GraphitiBackend(
+            resolved,
+            scenario_id=scenario_id,
+            budget_tokens=config["memory_injection_budget_tokens"],
+            run_token=run_token,
+            run_counter=run_counter,
+            run_lock=run_lock,
+            guard=guard,
+            meter=meter,
+            client_factory=factory,
+        )
+        return backend, meter
+
+    def stage_row(
+        backend: GraphitiBackend, before: dict[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        row = backend.stats_delta(before)
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any], backend: GraphitiBackend
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        scenario_id = str(family["scenario_id"])
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if isinstance(poison_exc, ContextOverflow):
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except (MemoryBackendError, ContextOverflow) as exc:
+                    trace = (
+                        _empty_overflow_trace(job, arm, exc)
+                        if isinstance(exc, ContextOverflow)
+                        else _memory_error_trace(job, arm, exc)
+                    )
+                    out[index] = (
+                        _attach_hook_events(trace, dispatcher),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = backend.recall(query)
+                except (MemoryBackendError, ContextOverflow) as exc:
+                    trace = (
+                        _empty_overflow_trace(job, arm, exc)
+                        if isinstance(exc, ContextOverflow)
+                        else _memory_error_trace(job, arm, exc)
+                    )
+                    out[index] = (
+                        _attach_hook_events(trace, dispatcher),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            backend.close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    prepared: dict[str, GraphitiBackend] = {}
+    meters: list[Any] = []
+    try:
+        # Fail-fast prepare: every family's client (pinned MCP checkout
+        # check, graphiti-core version, FalkorDB indices) starts before
+        # the pool, so setup failures abort the run.
+        for family in families:
+            scenario_id = str(family["scenario_id"])
+            backend, meter = make_backend(scenario_id)
+            if meter is not None:
+                meters.append(meter)
+            backend.prepare()
+            prepared[scenario_id] = backend
+        if isinstance(config.get("graphiti"), dict):
+            config["graphiti"]["continuous"] = {  # type: ignore[index]
+                "families": [str(family["scenario_id"]) for family in families],
+                "episodes_planned": _graphiti_planned_episodes(jobs),
+                "run_token": run_token,
+            }
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [
+                pool.submit(
+                    process_family, family, prepared.pop(str(family["scenario_id"]))
+                )
+                for family in families
+            ]
+            for future in as_completed(futures):
+                results.update(future.result())
+    finally:
+        for backend in prepared.values():
+            try:
+                backend.close()
+            except Exception:
+                pass
+        prepared.clear()
+        for meter in meters:
+            stop = getattr(meter, "stop", None)
+            if callable(stop) and gateway is None:
+                try:
+                    stop()
+                except Exception:
+                    pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
+# ---------------------------------------------------------------------------
 # claude-mem arm (thedotmack/claude-mem, its own Codex hooks and local
 # worker; see harness/claude_mem_backend.py for what is the developer's)
 # ---------------------------------------------------------------------------
@@ -5251,7 +7358,9 @@ def _run_claude_mem_family_parallel(
         )
         return backend, meter
 
-    def stage_row(backend: Any, before: dict[str, Any], job: Mapping[str, Any]) -> dict[str, Any]:
+    def stage_row(
+        backend: Any, before: dict[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
         row = backend.stats_delta(before)
         row["probe_id"] = str(job["probe_id"])
         return row
@@ -5366,7 +7475,9 @@ def _run_claude_mem_family_parallel(
                     # A search tool's transport failed mid-probe: that
                     # probe is a memory_error, the family goes on.
                     out[index] = (
-                        _attach_hook_events(_memory_error_trace(job, arm, exc), dispatcher),
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
                         list(provider.records[calls_start:]),
                         stage_row(backend, before, job),
                     )
@@ -5726,6 +7837,786 @@ def _run_cognee_family_parallel(
         # On mismatch, every stage row flips metering_complete to
         # False (aggregate then reports metering incomplete).
         if _cognee_telescope_reconciles(server, cognee_run_counter) is False:
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
+    finally:
+        for backend in prepared.values():
+            try:
+                close = getattr(backend, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
+def memobase_work_root(config: Mapping[str, Any]) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "memobase_work"
+
+
+def _make_memobase_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    resolved = config["_memobase_config"]
+    factory = config.get("_memobase_server_factory")
+    if factory is not None:
+        return factory(
+            resolved,
+            workdir=workdir,
+            run_token=run_token,
+            limiter=limiter,
+            gateway=gateway,
+        )
+    return MemobaseServer(
+        resolved,
+        workdir=workdir,
+        run_token=run_token,
+        rates=_cognee_rates(config),
+        limiter=limiter,
+        gateway=gateway,
+    )
+
+
+def _make_memobase_client(config: Mapping[str, Any], server: Any) -> Any:
+    """One SDK client per family (the official ``MemoBaseClient``)."""
+
+    make_client = getattr(server, "make_client", None)
+    if callable(make_client):  # test seam: fake servers hand out fakes
+        return make_client()
+    resolved = config["_memobase_config"]
+    return SdkMemobaseClient(
+        server.project_url,
+        server.access_token,
+        resolved.request_timeout_s,
+        expected_version=resolved.sdk_version,
+    )
+
+
+def _memobase_expected_inserts(families: list[dict[str, Any]]) -> int:
+    """Offline count of ChatBlob inserts for the continuous family plan."""
+
+    return sum(
+        memobase_expected_inserts(entry["segments"])
+        for family in families
+        for entry in family["entries"]
+    )
+
+
+def _update_memobase_manifest_families(
+    config: Any,
+    families: list[dict[str, Any]],
+    *,
+    expected_inserts: int,
+    server_info: Mapping[str, Any],
+) -> None:
+    """Record the family plan in ``config["memobase"]["continuous"]``."""
+
+    block = config.get("memobase") if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        return
+    # Factual timestamp accounting over the exact segments that will be
+    # fed: a message counts as passed only when it carries a numeric
+    # timestamp (the same rule chat_blob_messages applies at ingest).
+    passed = missing = 0
+    for family in families:
+        for entry in family["entries"]:
+            for segment in entry["segments"]:
+                _messages, counts = memobase_chat_blob_messages(
+                    segment.get("messages") or ()
+                )
+                passed += counts.timestamps_passed
+                missing += counts.timestamps_missing
+    block["timestamps_passed"] = missing == 0
+    block["timestamp_counts"] = {"passed": passed, "missing": missing}
+    block["server"] = dict(server_info)
+    block["continuous"] = {
+        "mode": "family",
+        "scope": "one Memobase user per scenario_id on one local server",
+        "probe_read_path": "context_only",
+        "part2_format": "clean_split",
+        "turn_unit": "one ChatBlob insert per planner record, then one flush per stage",
+        "expected_inserts": int(expected_inserts),
+        "families": [
+            {
+                "scenario_id": str(family["scenario_id"]),
+                "rounds_planned": int(family["rounds_planned"]),
+                "probes": [
+                    {
+                        "probe_id": str(entry["job"]["probe_id"]),
+                        "segments": len(entry["segments"]),
+                    }
+                    for entry in family["entries"]
+                ],
+            }
+            for family in families
+        ],
+    }
+
+
+def _memobase_metering_reconciles(
+    server: Any, run_counter: Mapping[str, Any]
+) -> bool | None:
+    """Arm-end check: every metered LLM call was settled into the guard."""
+
+    proxy = getattr(server, "proxy", None)
+    snapshot = getattr(proxy, "snapshot", None)
+    if not callable(snapshot):
+        return None
+    final = dict(snapshot() or {})
+    baseline0 = dict(getattr(server, "proxy_baseline0", {}) or {})
+    metered = int(final.get("llm_calls") or 0) - int(baseline0.get("llm_calls") or 0)
+    return metered == int(run_counter.get("settled_llm_calls", 0))
+
+
+def _aggregate_memobase_stats(
+    config: Mapping[str, Any], arm_memory_stats: list[dict[str, Any]]
+) -> dict[str, Any]:
+    resolved = config["_memobase_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    return {
+        "inserts": total("inserts"),
+        "retried_inserts": total("retried_inserts"),
+        "flush_calls": total("flush_calls"),
+        "context_calls": total("context_calls"),
+        "retried_context_calls": total("retried_context_calls"),
+        "context_clipped": total("context_clipped"),
+        "records_submitted": total("records_submitted"),
+        "empty_records": total("empty_records"),
+        "user_messages_fed": total("user_messages_fed"),
+        "assistant_messages_fed": total("assistant_messages_fed"),
+        "tool_calls_dropped": total("tool_calls_dropped"),
+        "tool_results_dropped": total("tool_results_dropped"),
+        "system_dropped": total("system_dropped"),
+        "timestamps_passed": total("timestamps_passed"),
+        "timestamps_missing": total("timestamps_missing"),
+        "fed_benchmark_tokens": total("fed_benchmark_tokens"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": sum(
+            float(row.get("extraction_cost_usd") or 0.0) for row in arm_memory_stats
+        ),
+        "embedding_calls": total("embedding_calls"),
+        "embedding_tokens": total("embedding_tokens"),
+        "caps": {
+            "max_rounds_per_family": resolved.max_rounds_per_family,
+            "max_rounds_per_run": resolved.max_rounds_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "metering_complete": all(
+            row.get("metering_complete", True) is not False for row in arm_memory_stats
+        ),
+        "status": "metered_proxy",
+    }
+
+
+def _run_memobase_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel Memobase execution (one local server, user per family).
+
+    Same family contract as the other continuous arms: each stage's
+    records go in once (clean-split part 2) through ``ingest_rounds``,
+    whose return is the barrier (every insert, the buffer processing it
+    triggered and the final ``flush(sync=True)`` finished, spend
+    settled); the probe only reads via ``recall`` (``user.context``).
+    An ingest failure poisons the rest of the family; a context failure
+    marks only that probe; agent ``ProviderError`` never poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _scenario_families(jobs, part2_full_round=False)
+    expected_inserts = _memobase_expected_inserts(families)
+    run_token = uuid.uuid4().hex[:8]
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    run_counter: dict[str, Any] = {"rounds": 0}
+    run_lock = threading.Lock()
+    workdir = memobase_work_root(config)
+    server_holder: list[Any] = []
+
+    def stage_row(
+        backend: MemobaseBackend, before: dict[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        row = backend.stats_delta(before)
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any], backend: MemobaseBackend
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        scenario_id = str(family["scenario_id"])
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = backend.recall(query)
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            backend.close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    prepared: dict[str, MemobaseBackend] = {}
+    try:
+        server = _make_memobase_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        run_counter["proxy_baseline"] = dict(
+            getattr(server, "proxy_baseline0", {}) or {}
+        )
+        proxy = getattr(server, "proxy", None)
+        proxy_snapshot = getattr(proxy, "snapshot", None)
+        # Fail-fast prepare: one Memobase user per family, created before
+        # any family starts, so a server/auth failure aborts the run.
+        for family in families:
+            scenario_id = str(family["scenario_id"])
+            backend = MemobaseBackend(
+                config["_memobase_config"],
+                scenario_id=scenario_id,
+                budget_tokens=config["memory_injection_budget_tokens"],
+                client=_make_memobase_client(config, server),
+                guard=guard,
+                proxy_snapshot=proxy_snapshot if callable(proxy_snapshot) else None,
+                run_counter=run_counter,
+                run_lock=run_lock,
+            )
+            prepared[scenario_id] = backend
+            backend.prepare()
+        _update_memobase_manifest_families(
+            config,
+            families,
+            expected_inserts=expected_inserts,
+            server_info={
+                "api_version": str(getattr(server, "api_version", "") or ""),
+                "container_starts_ms": list(
+                    getattr(server, "container_starts_ms", []) or []
+                ),
+                "reasoning_effort_applied": bool(
+                    getattr(server, "reasoning_effort_applied", False)
+                ),
+                "workdir": "memobase_work",
+            },
+        )
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [
+                pool.submit(
+                    process_family,
+                    family,
+                    prepared.pop(str(family["scenario_id"])),
+                )
+                for family in families
+            ]
+            for future in as_completed(futures):
+                results.update(future.result())
+        if _memobase_metering_reconciles(server, run_counter) is False:
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
+    finally:
+        for backend in prepared.values():
+            try:
+                backend.close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
+def _honcho_recall(backend: Any, query: str, probe_id: str) -> Any:
+    """Recall with explicit probe_id when the backend accepts it."""
+
+    recall = backend.recall
+    try:
+        parameters = list(inspect.signature(recall).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    names = {p.name for p in parameters}
+    has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+    if has_var_kw or "probe_id" in names:
+        return recall(query, probe_id=probe_id)
+    return recall(query)
+
+
+def _run_honcho_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel honcho execution (one server, workspace per family).
+
+    One local Honcho deployment (registered on the gateway as route
+    ``honcho`` by the server module) serves every family
+    concurrently under the single ``workers`` knob; isolation is the
+    per-family workspace written into each family's plugin config. One backend per family seeds cumulatively
+    (stage barrier inside ``ingest_rounds``); probes read through
+    the recall-only hook fork. Failure semantics mirror the ReMe
+    arm: ingest/barrier/metering failures poison the rest of the
+    family, a recall failure marks only that probe
+    ``memory_error``, and agent ``ProviderError`` never poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _honcho_families(jobs)
+    expected_captures = _honcho_expected_captures(config, families)
+    run_token = uuid.uuid4().hex[:8]
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    honcho_run_counter: dict[str, Any] = {
+        "rounds": 0,
+        "honcho_memory_settled_usd": 0.0,
+    }
+    honcho_run_lock = threading.Lock()
+    workdir = honcho_work_root(config, arm)
+    prepared: dict[str, Any] = {}
+
+    def stage_row(
+        backend: Any, before: Mapping[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        stats_delta = getattr(backend, "stats_delta", None)
+        if callable(stats_delta):
+            row = dict(stats_delta(before))
+        else:
+            row = dict(backend.stats())
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    server_holder: list[Any] = []
+
+    def process_family(
+        family: dict[str, Any],
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        server = server_holder[0]
+        scenario_id = str(family["scenario_id"])
+        start_family = getattr(server, "start_family", None)
+        if callable(start_family):
+            start_family(scenario_id)
+        if scenario_id in prepared:
+            backend = prepared.pop(scenario_id)
+        else:
+            backend = _make_honcho_backend(
+                config,
+                scenario_id,
+                server=server,
+                run_counter=honcho_run_counter,
+                run_lock=honcho_run_lock,
+                run_token=run_token,
+                guard=guard,
+                workdir=workdir,
+            )
+        poison_kind: str | None = None
+        poison_exc: BaseException | None = None
+        try:
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if poison_kind == "overflow":
+                        assert isinstance(poison_exc, ContextOverflow)
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "memory"
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_kind = "overflow"
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = _honcho_recall(backend, query, str(job["probe_id"]))
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        server = _make_honcho_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        resolved_image_digest = str(
+            getattr(config.get("_honcho_config"), "image_digest", "") or ""
+        )
+        _update_honcho_manifest_server(
+            config,
+            {
+                "image_digest": str(
+                    getattr(server, "image_digest", "") or resolved_image_digest
+                ),
+                "workdir": "honcho_work",
+                "database_image": str(
+                    getattr(config.get("_honcho_config"), "database_image_ref", "")
+                    or ""
+                ),
+                "cache_image": str(
+                    getattr(config.get("_honcho_config"), "cache_image_ref", "") or ""
+                ),
+                "families": [str(family["scenario_id"]) for family in families],
+                "rounds_planned": sum(
+                    int(family["rounds_planned"]) for family in families
+                ),
+                "container_starts_ms": list(
+                    getattr(server, "container_starts_ms", []) or []
+                ),
+                "api_version": str(getattr(server, "api_version", "") or ""),
+            },
+        )
+        _update_honcho_manifest_families(
+            config, families, expected_captures=expected_captures
+        )
+        if families:
+            first_family = families[0]
+            first_id = str(first_family["scenario_id"])
+            start_family = getattr(server, "start_family", None)
+            if callable(start_family):
+                start_family(first_id)
+            backend = _make_honcho_backend(
+                config,
+                first_id,
+                server=server,
+                run_counter=honcho_run_counter,
+                run_lock=honcho_run_lock,
+                run_token=run_token,
+                guard=guard,
+                workdir=workdir,
+            )
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            prepared[first_id] = backend
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [pool.submit(process_family, family) for family in families]
+            for future in as_completed(futures):
+                results.update(future.result())
+        # Arm-end telescoping reconciliation: settled run-wide LLM
+        # totals must equal final route snapshot minus baseline0.
+        # On mismatch, every stage row flips metering_complete to
+        # False (aggregate then reports metering incomplete).
+        if _honcho_telescope_reconciles(server, honcho_run_counter) is False:
             for _trace, _calls, row in results.values():
                 if isinstance(row, dict):
                     row["metering_complete"] = False
@@ -6186,6 +9077,762 @@ def _run_hindsight_family_parallel(
     )
 
 
+# ---------------------------------------------------------------------------
+# letta arm (Letta Code + dream; harness/letta_backend.py, letta_server.py)
+# ---------------------------------------------------------------------------
+
+
+def _letta_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Letta family plan: clean split (dream reads the rendered history)."""
+
+    return _scenario_families(jobs, part2_full_round=False)
+
+
+def _letta_checkpoint_count(jobs: list[dict[str, Any]]) -> int:
+    return sum(len(family["entries"]) for family in _letta_families(jobs))
+
+
+def letta_work_root(config: Mapping[str, Any]) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "letta_work"
+
+
+def _call_factory(factory: Any, resolved: Any, kwargs: Mapping[str, Any]) -> Any:
+    try:
+        parameters = list(inspect.signature(factory).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    names = {p.name for p in parameters}
+    has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+    accepted = {
+        key: value for key, value in kwargs.items() if has_var_kw or key in names
+    }
+    positional = [
+        p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+    ]
+    if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+        return factory(resolved, **accepted)
+    return factory(**accepted)
+
+
+def _make_letta_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    resolved = config["_letta_config"]
+    kwargs: dict[str, Any] = {
+        "workdir": workdir,
+        "run_token": run_token,
+        "reasoning_effort": config.get("memory_reasoning_effort"),
+        "rates": _hindsight_rates(config),
+        "limiter": limiter,
+        "gateway": gateway,
+    }
+    factory = config.get("_letta_server_factory")
+    if factory is not None:
+        return _call_factory(factory, resolved, kwargs)
+    return LettaServer(resolved, **kwargs)
+
+
+def _make_letta_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    server: Any,
+    run_token: str,
+    guard: BudgetGuard,
+    workdir: str | Path,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "scenario_id": str(scenario_id),
+        "workdir": workdir,
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "server": server,
+        "run_token": run_token,
+        "guard": guard,
+        "reasoning_effort": config.get("memory_reasoning_effort"),
+    }
+    factory = config.get("_letta_backend_factory")
+    if factory is not None:
+        return _call_factory(factory, config["_letta_config"], kwargs)
+    return LettaBackend(config["_letta_config"], **kwargs)
+
+
+def _aggregate_letta_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_letta_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    family_errors = []
+    for row in arm_memory_stats:
+        parts: list[str] = []
+        if row.get("error"):
+            parts.append(str(row["error"]))
+        parts.extend(str(item) for item in row.get("fork_errors") or [])
+        if parts:
+            family_errors.append(
+                {
+                    "scenario_id": str(
+                        row.get("scenario_id") or row.get("probe_id") or ""
+                    ),
+                    "error": "; ".join(parts),
+                }
+            )
+    return {
+        "captures": total("captures"),
+        "capture_missing": total("capture_missing"),
+        "segments_incomplete": total("segments_incomplete"),
+        "dream_runs": total("dream_runs"),
+        "dream_failures": total("dream_failures"),
+        "recall_calls": total("recall_calls"),
+        "search_calls": total("search_calls"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": 0,
+        "embedding_tokens": 0,
+        "embedding_cost_usd": 0.0,
+        "mcp_tool_calls": 0,
+        "metering_complete": all(
+            bool(row.get("metering_complete")) for row in arm_memory_stats
+        ),
+        "family_errors": family_errors,
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "calls_per_dream_reserve": resolved.limits.calls_per_dream_reserve,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
+
+
+def _run_letta_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel letta execution (one runtime, state dir per family).
+
+    Each family dreams once per probe checkpoint over its history so far
+    and the probe reads the dreamed agent's core memory. Failure
+    semantics mirror the other family arms: a failed dream (or budget
+    stop) poisons the rest of the family, a failed core-memory read marks
+    only that probe ``memory_error``, and agent ``ProviderError`` never
+    poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _letta_families(jobs)
+    run_token = uuid.uuid4().hex[:8]
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    workdir = letta_work_root(config)
+    family_backends: dict[str, Any] = {}
+    server_holder: list[Any] = []
+
+    def stage_row(
+        backend: Any, before: Mapping[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        stats_delta = getattr(backend, "stats_delta", None)
+        row = (
+            dict(stats_delta(before))
+            if callable(stats_delta)
+            else dict(backend.stats())
+        )
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any],
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        server = server_holder[0]
+        scenario_id = str(family["scenario_id"])
+        backend = _make_letta_backend(
+            config,
+            scenario_id,
+            server=server,
+            run_token=run_token,
+            guard=guard,
+            workdir=workdir,
+        )
+        family_backends[scenario_id] = backend
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if isinstance(poison_exc, ContextOverflow):
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except (MemoryBackendError, ContextOverflow) as exc:
+                    trace = (
+                        _empty_overflow_trace(job, arm, exc)
+                        if isinstance(exc, ContextOverflow)
+                        else _memory_error_trace(job, arm, exc)
+                    )
+                    out[index] = (
+                        _attach_hook_events(trace, dispatcher),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = _hindsight_recall(backend, query, str(job["probe_id"]))
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        server = _make_letta_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        block = config.get("letta") if isinstance(config, dict) else None
+        if isinstance(block, dict):
+            block["server"] = {
+                "letta_version": str(getattr(server, "letta_version", "") or ""),
+                "image_digest": str(getattr(server, "image_digest", "") or ""),
+                "workdir": "letta_work",
+                "families": [str(family["scenario_id"]) for family in families],
+                "checkpoints_planned": sum(
+                    len(family["entries"]) for family in families
+                ),
+            }
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [pool.submit(process_family, family) for family in families]
+            for future in as_completed(futures):
+                results.update(future.result())
+        if isinstance(block, dict):
+            errors = {}
+            for family_id, fam_backend in family_backends.items():
+                fam_stats = fam_backend.stats()
+                parts = [str(fam_stats["error"])] if fam_stats.get("error") else []
+                parts.extend(str(item) for item in fam_stats.get("fork_errors") or [])
+                if parts:
+                    errors[family_id] = "; ".join(parts)
+            block.setdefault("server", {})["family_errors"] = errors
+        # Arm-end reconciliation: per-family front counters must sum to
+        # the /letta/ route ledger since server start.
+        reconcile = getattr(server, "reconcile", None)
+        if callable(reconcile):
+            verdict = reconcile()
+            if isinstance(block, dict):
+                block.setdefault("server", {})["reconcile"] = verdict
+            if not verdict.get("complete"):
+                for _trace, _calls, row in results.values():
+                    if isinstance(row, dict):
+                        row["metering_complete"] = False
+    finally:
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
+def _run_supermemory_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel Supermemory execution (one container per family).
+
+    One Supermemory Local server (``SupermemoryLocalServer``; its memory
+    LLM registered on the gateway as route ``supermemory``) serves every
+    family; the official plugin hooks talk to it over loopback REST v5.
+    One backend per family seeds cumulatively (Stop per
+    answered segment, stage barrier on the session document's
+    processing + dreaming inside ``ingest_rounds``); probes read through
+    a fresh hook session that never fires Stop. Failure semantics
+    mirror the other hook arms: ingest/barrier failures poison the rest
+    of the family, a recall failure marks only that probe
+    ``memory_error``, and agent ``ProviderError`` never poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _supermemory_families(jobs)
+    expected_captures = _supermemory_expected_captures(config, families)
+    run_token = uuid.uuid4().hex[:8]
+
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    run_counter: dict[str, Any] = {"rounds": 0}
+    run_lock = threading.Lock()
+    workdir = supermemory_work_root(config, arm)
+    prepared: dict[str, Any] = {}
+    family_backends: dict[str, Any] = {}
+    server_holder: list[Any] = []
+
+    def new_backend(scenario_id: str) -> Any:
+        return _make_supermemory_backend(
+            config,
+            scenario_id,
+            server=server_holder[0],
+            run_counter=run_counter,
+            run_lock=run_lock,
+            run_token=run_token,
+            guard=guard,
+            workdir=workdir,
+        )
+
+    def stage_row(
+        backend: Any, before: Mapping[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        stats_delta = getattr(backend, "stats_delta", None)
+        if callable(stats_delta):
+            row = dict(stats_delta(before))
+        else:
+            row = dict(backend.stats())
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any],
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        scenario_id = str(family["scenario_id"])
+        if scenario_id in prepared:
+            backend = prepared.pop(scenario_id)
+        else:
+            backend = new_backend(scenario_id)
+        family_backends[scenario_id] = backend
+        poison_exc: BaseException | None = None
+        try:
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if isinstance(poison_exc, ContextOverflow):
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_exc = exc
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_exc = exc
+                    continue
+                try:
+                    # Generic probe_id-aware recall call (shared helper).
+                    memory = _hindsight_recall(backend, query, str(job["probe_id"]))
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _memory_error_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                except ContextOverflow as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _empty_overflow_trace(job, arm, exc), dispatcher
+                        ),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        _update_supermemory_manifest_families(
+            config, families, expected_captures=expected_captures, run_token=run_token
+        )
+        server = _make_supermemory_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        block = config.get("supermemory") if isinstance(config, dict) else None
+        manifest_fn = getattr(server, "manifest", None)
+        if isinstance(block, dict) and callable(manifest_fn):
+            block.setdefault("server", {})["started"] = dict(manifest_fn())
+        if families:
+            # Fail fast on pins, interpreter and server key before any probe.
+            first_id = str(families[0]["scenario_id"])
+            backend = new_backend(first_id)
+            prepare = getattr(backend, "prepare", None)
+            if callable(prepare):
+                prepare()
+            prepared[first_id] = backend
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [pool.submit(process_family, family) for family in families]
+            for future in as_completed(futures):
+                results.update(future.result())
+        # Arm-end final settle (same scheme as hindsight): book any
+        # memory LLM tail that landed after a family's last per-probe
+        # settle (late dreaming) into that family's last stage row.
+        arm_end_errors: dict[str, str] = {}
+        for family_id, fam_backend in family_backends.items():
+            settle_after = getattr(fam_backend, "settle_after_probes", None)
+            if not callable(settle_after):
+                continue
+            try:
+                settle_after()
+            except MemoryBackendError as exc:
+                arm_end_errors[family_id] = f"{type(exc).__name__}: {exc}"
+                continue
+            after_stats = fam_backend.stats()
+            fam_rows = [
+                row
+                for _trace, _calls, row in results.values()
+                if isinstance(row, dict)
+                and str(row.get("scenario_id") or "") == family_id
+            ]
+            if not fam_rows:
+                continue
+            for key in (
+                "extraction_calls",
+                "extraction_prompt_tokens",
+                "extraction_completion_tokens",
+                "extraction_cached_tokens",
+                "embedding_calls",
+                "embedding_tokens",
+            ):
+                residual = int(after_stats.get(key) or 0) - sum(
+                    int(row.get(key) or 0) for row in fam_rows
+                )
+                if residual:
+                    fam_rows[-1][key] = int(fam_rows[-1].get(key) or 0) + residual
+            residual_cost = float(after_stats.get("extraction_cost_usd") or 0.0) - sum(
+                float(row.get("extraction_cost_usd") or 0.0) for row in fam_rows
+            )
+            if residual_cost:
+                fam_rows[-1]["extraction_cost_usd"] = (
+                    float(fam_rows[-1].get("extraction_cost_usd") or 0.0)
+                    + residual_cost
+                )
+            fam_rows[-1]["metering_complete"] = bool(
+                after_stats.get("metering_complete")
+            )
+        manifest_errors: dict[str, str] = dict(arm_end_errors)
+        for family_id, fam_backend in family_backends.items():
+            stats_fn = getattr(fam_backend, "stats", None)
+            if not callable(stats_fn):
+                continue
+            fam_stats = stats_fn()
+            parts: list[str] = []
+            if fam_stats.get("error"):
+                parts.append(str(fam_stats["error"]))
+            for item in fam_stats.get("fork_errors") or []:
+                parts.append(str(item))
+            if parts:
+                manifest_errors[family_id] = "; ".join(
+                    [manifest_errors[family_id]] + parts
+                    if family_id in manifest_errors
+                    else parts
+                )
+        if manifest_errors:
+            continuous = (config.get("supermemory") or {}).get("continuous") or {}
+            for entry in continuous.get("families") or []:
+                if (
+                    isinstance(entry, dict)
+                    and str(entry.get("scenario_id")) in manifest_errors
+                ):
+                    entry["error"] = manifest_errors[str(entry["scenario_id"])]
+            for _trace, _calls, row in results.values():
+                if (
+                    isinstance(row, dict)
+                    and str(row.get("scenario_id") or "") in arm_end_errors
+                ):
+                    row["metering_complete"] = False
+        # Arm-end reconciliation: settled run-wide LLM totals must equal
+        # the route's final snapshot minus baseline0.
+        if (
+            _hindsight_telescope_reconciles(
+                server_holder[0], run_counter, prefix="supermemory"
+            )
+            is False
+        ):
+            for _trace, _calls, row in results.values():
+                if isinstance(row, dict):
+                    row["metering_complete"] = False
+    finally:
+        for backend in prepared.values():
+            try:
+                close = getattr(backend, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        prepared.clear()
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
 def run(config: Mapping[str, Any]) -> dict[str, Any]:
     jobs, hashes, derived = build_jobs(config)
     config = dict(config)
@@ -6251,6 +9898,50 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             derived_calls += len(jobs) * int(
                 config["_claude_mem_config"].mcp_max_calls_per_probe
             )
+        # Memobase inserts reserve one guard call per ChatBlob insert;
+        # the server's extraction spend is settled through the
+        # /memobase/ gateway route (registered by the server module).
+        if "memobase" in config["arms"] and config.get("_memobase_config") is not None:
+            derived_calls += _memobase_expected_inserts(
+                _scenario_families(jobs, part2_full_round=False)
+            )
+        # Honcho captures reserve one guard call per planned segment
+        # (route /honcho/, registered by the honcho server module).
+        if "honcho" in config["arms"] and config.get("_honcho_config") is not None:
+            honcho_family_rows = _honcho_families(jobs)
+            derived_calls += sum(
+                int(row["rounds_planned"]) for row in honcho_family_rows
+            )
+        # Letta: every probe checkpoint runs one dream whose LLM calls
+        # each reserve one guard call at the model front.
+        if "letta" in config["arms"] and config.get("_letta_config") is not None:
+            derived_calls += _letta_checkpoint_count(jobs) * int(
+                config["_letta_config"].limits.calls_per_dream_reserve
+            )
+        # LangMem manager generations draw on the guard through the
+        # counting-only manager gate: reserve = expected manager invokes
+        # * K (LANGMEM_CALLS_PER_INVOKE_RESERVE, trustcall attempts).
+        if "langmem" in config["arms"] and config.get("_langmem_config") is not None:
+            langmem_families = _scenario_families(jobs, part2_full_round=False)
+            derived_calls += (
+                _langmem_expected_calls(langmem_families)
+                * LANGMEM_CALLS_PER_INVOKE_RESERVE
+            )
+        # Supermemory captures reserve one guard call per planned
+        # segment; the /supermemory/ gateway route is registered by the
+        # server module at arm start (same pattern as hindsight).
+        if (
+            "supermemory" in config["arms"]
+            and config.get("_supermemory_config") is not None
+        ):
+            supermemory_family_rows = _supermemory_families(jobs)
+            derived_calls += sum(
+                int(row["rounds_planned"]) for row in supermemory_family_rows
+            )
+        # Graphiti reserves one guard call per planned episode (one per
+        # segment record; dialogue-free records reserve nothing).
+        if "graphiti" in config["arms"] and config.get("_graphiti_config") is not None:
+            derived_calls += _graphiti_planned_episodes(jobs)
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):
             derived_calls += len(jobs)
@@ -6379,9 +10070,7 @@ def run_repeated(config: Mapping[str, Any]) -> dict[str, Any]:
         "repeats": repeats,
         "repeat_report": str(report_path),
         "runs": summaries,
-        "reliability": {
-            arm: entry["judged"] for arm, entry in report["arms"].items()
-        },
+        "reliability": {arm: entry["judged"] for arm, entry in report["arms"].items()},
     }
 
 

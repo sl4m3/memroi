@@ -1,6 +1,6 @@
 """Canonical scenario-config inventory.
 
-The benchmark launches from exactly seven shipped scenario configs, all
+The benchmark launches from exactly fifteen shipped scenario configs, all
 of them live on the current corpus; live configs must declare their
 parallelism/budget explicitly in the scenario file and must enable the
 semantic judge ``judge_enabled=true`` there (the loader rejects silent
@@ -9,6 +9,11 @@ is the canonical mem0 config (continuous family path) and
 ``all-reme.json`` its reme twin; ``all-hindsight.json`` is the
 hindsight twin; ``all-cognee.json`` is the cognee twin;
 ``all-claude-mem.json`` is the claude-mem twin;
+``all-honcho.json`` is the honcho twin; ``all-memobase.json`` is the
+memobase twin; ``all-letta.json`` is the letta twin;
+``all-supermemory.json`` is the supermemory twin;
+``all-graphiti.json`` is the graphiti twin;
+``all-langmem.json`` is the langmem twin;
 ``mini.json`` keeps the synthetic mini fixture by design.
 """
 
@@ -38,6 +43,12 @@ CANONICAL = {
     "all-hindsight.json",
     "all-cognee.json",
     "all-claude-mem.json",
+    "all-memobase.json",
+    "all-honcho.json",
+    "all-letta.json",
+    "all-langmem.json",
+    "all-supermemory.json",
+    "all-graphiti.json",
 }
 LIVE_FILES = (
     "mini.json",
@@ -49,6 +60,12 @@ LIVE_FILES = (
     "all-hindsight.json",
     "all-cognee.json",
     "all-claude-mem.json",
+    "all-memobase.json",
+    "all-honcho.json",
+    "all-letta.json",
+    "all-langmem.json",
+    "all-supermemory.json",
+    "all-graphiti.json",
 )
 LIVE_BUDGETS = {
     "mini.json": 3.0,
@@ -62,6 +79,13 @@ LIVE_BUDGETS = {
     # ($6.5, range 5.2-9.4) does not fit the canonical $3.0 cap.
     "all-cognee.json": 10.0,
     "all-claude-mem.json": 3.0,
+    "all-memobase.json": 3.0,
+    # Same cap as the cognee twin until a live projection exists.
+    "all-honcho.json": 10.0,
+    "all-letta.json": 3.0,
+    "all-langmem.json": 3.0,
+    "all-supermemory.json": 3.0,
+    "all-graphiti.json": 3.0,
 }
 ALL_SIX_ARMS = [
     "no_memory",
@@ -81,6 +105,12 @@ LIVE_ARMS_BY_FILE = {
     "all-hindsight.json": ["hindsight"],
     "all-cognee.json": ["cognee"],
     "all-claude-mem.json": ["claude_mem"],
+    "all-memobase.json": ["memobase"],
+    "all-honcho.json": ["honcho"],
+    "all-letta.json": ["letta"],
+    "all-langmem.json": ["langmem"],
+    "all-supermemory.json": ["supermemory"],
+    "all-graphiti.json": ["graphiti"],
 }
 MEM0_FILES = {"mini.json", "all.json", "all-mem0.json"}
 LEDGERMIND_FILES = {"mini.json", "all.json", "all-ledgermind.json"}
@@ -88,13 +118,19 @@ REME_FILES = {"mini.json", "all.json", "all-reme.json"}
 HINDSIGHT_FILES = {"all-hindsight.json"}
 COGNEE_FILES = {"all-cognee.json"}
 CLAUDE_MEM_FILES = {"all-claude-mem.json"}
+MEMOBASE_FILES = {"all-memobase.json"}
+HONCHO_FILES = {"all-honcho.json"}
+LETTA_FILES = {"all-letta.json"}
+LANGMEM_FILES = {"all-langmem.json"}
+SUPERMEMORY_FILES = {"all-supermemory.json"}
+GRAPHITI_FILES = {"all-graphiti.json"}
 
 
 def _raw(name: str) -> dict:
     return json.loads((SCENARIOS_DIR / name).read_text(encoding="utf-8"))
 
 
-def test_scenario_inventory_is_exactly_the_canonical_eight() -> None:
+def test_scenario_inventory_is_exactly_the_canonical_fifteen() -> None:
     assert {path.name for path in SCENARIOS_DIR.glob("*.json")} == CANONICAL
 
 
@@ -154,6 +190,36 @@ def test_live_scenario_configs_declare_explicit_gates(name: str) -> None:
         assert (SCENARIOS_DIR / raw["claude_mem_file"]).is_file()
     else:
         assert "claude_mem_file" not in raw
+    if name in MEMOBASE_FILES:
+        assert raw["memobase_file"]
+        assert (SCENARIOS_DIR / raw["memobase_file"]).is_file()
+    else:
+        assert "memobase_file" not in raw
+    if name in HONCHO_FILES:
+        assert raw["honcho_file"]
+        assert (SCENARIOS_DIR / raw["honcho_file"]).is_file()
+    else:
+        assert "honcho_file" not in raw
+    if name in LETTA_FILES:
+        assert raw["letta_file"]
+        assert (SCENARIOS_DIR / raw["letta_file"]).is_file()
+    else:
+        assert "letta_file" not in raw
+    if name in LANGMEM_FILES:
+        assert raw["langmem_file"]
+        assert (SCENARIOS_DIR / raw["langmem_file"]).is_file()
+    else:
+        assert "langmem_file" not in raw
+    if name in SUPERMEMORY_FILES:
+        assert raw["supermemory_file"]
+        assert (SCENARIOS_DIR / raw["supermemory_file"]).is_file()
+    else:
+        assert "supermemory_file" not in raw
+    if name in GRAPHITI_FILES:
+        assert raw["graphiti_file"]
+        assert (SCENARIOS_DIR / raw["graphiti_file"]).is_file()
+    else:
+        assert "graphiti_file" not in raw
 
 
 @pytest.mark.parametrize("missing_key", ["workers", "budget_cap_usd"])
@@ -188,6 +254,12 @@ def _write_tmp_scenario(tmp_path: Path, raw: dict) -> Path:
         "hindsight_file",
         "cognee_file",
         "claude_mem_file",
+        "memobase_file",
+        "honcho_file",
+        "letta_file",
+        "langmem_file",
+        "supermemory_file",
+        "graphiti_file",
     ):
         if ref_key in raw:
             raw[ref_key] = str(ROOT / "configs" / Path(raw[ref_key]).name)
@@ -382,3 +454,44 @@ def test_all_cognee_config_loads_with_corpus_paths() -> None:
     for key in ("corpus", "sessions", "rubric"):
         assert "memory-lifecycle-2026-11-22" in str(config[key])
         assert (ROOT / str(config[key])).is_file()
+
+
+def test_all_honcho_config_loads_with_corpus_paths() -> None:
+    # Canonical continuous-family honcho config: local self-hosted
+    # server only, judge-only scoring, current-corpus paths that exist.
+    config = runner.load_config(SCENARIOS_DIR / "all-honcho.json")
+    assert config["arms"] == ["honcho"]
+    assert config["judge_enabled"] is True
+    assert config["workers"] == 12
+    assert float(config["budget_cap_usd"]) == 10.0
+    assert config["top_k"] == 8
+    assert config["memory_injection_budget_tokens"] == 4096
+    resolved = config["_honcho_config"]
+    assert resolved is not None
+    assert resolved.server_version == "3.8.0"
+    assert resolved.embedding_dimensions == 1536
+    assert config["honcho"]["probe_read_path"] == "plugin_hook_fork_recall_only"
+    assert config["honcho"]["topology"] == "one_server"
+    assert config["honcho"]["plugin"]["version"] == "0.1.1"
+    assert "honcho.dev" not in json.dumps(resolved.redacted_dict())
+    for key in ("corpus", "sessions", "rubric"):
+        assert "memory-lifecycle-2026-11-22" in str(config[key])
+        assert (ROOT / str(config[key])).is_file()
+
+
+def test_all_graphiti_config_loads_with_corpus_paths() -> None:
+    config = runner.load_config(SCENARIOS_DIR / "all-graphiti.json")
+    assert config["arms"] == ["graphiti"]
+    assert config["judge_enabled"] is True
+    assert config["workers"] == 12
+    assert config["memory_injection_budget_tokens"] == 4096
+    resolved = config["_graphiti_config"]
+    assert resolved.core_version == "0.32.0"
+    assert resolved.mcp_version == "1.1.5"
+    assert resolved.db_provider == "falkordb"
+    # llm null -> the run's provider model and endpoint (pre-routing).
+    assert resolved.llm_model == config["model"]
+    assert resolved.llm_base_url == str(config["base_url"]).rstrip("/")
+    assert config["graphiti"]["topology"] == "one_graph_per_family"
+    for key in ("corpus", "sessions", "rubric"):
+        assert (ROOT / config[key]).is_file()
