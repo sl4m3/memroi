@@ -209,59 +209,360 @@ def synthetic_record(round_id: str, user: str, assistant: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# §7.1.1 render
+# §7.1.1 render: plugin-native distillation (no raw tool turns)
 # ---------------------------------------------------------------------------
 
 
-def test_render_dialogue_only_drops_tool_call_and_result():
-    # New dialogue-only semantics (user-directed simplification, replacing
-    # the old Appendix-A expectation that pinned a [tool_call]/[tool_result]
-    # turn): memory receives only meaningful dialogue, so the tool-only
-    # assistant message and its tool result produce no turns at all.
+def _tc(cid: str, name: str, arguments: dict) -> dict:
+    return {
+        "id": cid,
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+
+
+def _evidence_of(turns: list[dict]) -> str:
+    """Semantic-evidence block appended to the last assistant turn."""
+
+    for turn in reversed(turns):
+        if (
+            turn["role"] == "assistant"
+            and "\n\nAdditional repository" in turn["content"]
+        ):
+            return turn["content"].split("\n\nAdditional repository", 1)[1]
+    return ""
+
+
+def test_render_dialogue_only_changed_path_evidence_on_last_assistant():
+    # Plugin semantics: tool calls/results produce NO turns. Dialogue
+    # renders verbatim in order; write_file contributes its path to the
+    # evidence appended to the LAST assistant turn; read_file paths,
+    # file contents and successful commands never appear.
     rnd = [
-        {
-            "role": "user",
-            "content": "We are planning the Lumen Freight rollout. Initial deployment window: 2026-07-10. Owner: Ava Chen. Budget: 120000 USD.",
-        },
+        {"role": "user", "content": "build the thing"},
         {
             "role": "assistant",
-            "content": "Noted. The rollout is scheduled for 2026-07-10 with Ava Chen as owner and a 120000 USD budget.",
-        },
-        {
-            "role": "assistant",
-            "content": "",
+            "content": "working on it",
             "tool_calls": [
-                {
-                    "id": "call_3_0",
-                    "type": "function",
-                    "function": {"name": "unknown_tool", "arguments": "{}"},
-                }
+                _tc(
+                    "c1",
+                    "write_file",
+                    {"path": "/repo/a.py", "content": "FILE BODY SECRET"},
+                ),
+                _tc("c2", "read_file", {"path": "/repo/read_only.py"}),
+                _tc("c3", "terminal", {"command": "pytest -q"}),
+                _tc(
+                    "c4",
+                    "search_files",
+                    {"path": "/repo/searched.py", "pattern": "PATTERNSECRET"},
+                ),
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": '{"success": true}'},
+        {"role": "tool", "tool_call_id": "c2", "content": "READ BODY SECRET"},
+        {
+            "role": "tool",
+            "tool_call_id": "c3",
+            "content": '{"output": "1 passed", "exit_code": 0}',
+        },
+        {"role": "tool", "tool_call_id": "c4", "content": "SEARCH BODY SECRET"},
+        {"role": "assistant", "content": "done"},
+    ]
+    turns = mob.render_round(rnd)
+    assert [turn["role"] for turn in turns] == ["user", "assistant", "assistant"]
+    assert turns[0] == {"role": "user", "content": "build the thing"}
+    assert turns[1] == {"role": "assistant", "content": "working on it"}
+    assert turns[2]["content"].startswith(
+        "done\n\nAdditional repository details from this session"
+    )
+    evidence = _evidence_of(turns)
+    assert "Changed paths:\n- /repo/a.py" in evidence
+    assert "\n\nCommands run in this session:" not in evidence  # successful-only
+    joined = "\n".join(turn["content"] for turn in turns)
+    for secret in (
+        "FILE BODY SECRET",
+        "READ BODY SECRET",
+        "SEARCH BODY SECRET",
+        "/repo/read_only.py",
+        "/repo/searched.py",
+        "PATTERNSECRET",
+        "pytest -q",
+        "[tool call",
+        "[tool result",
+    ):
+        assert secret not in joined, secret
+    assert mob.tool_evidence_counts(rnd) == {
+        "tool_fed": 4,
+        "tool_pairs": 4,
+        "orphan_tool_results": 0,
+        "tool_calls_without_result": 0,
+        "evidence_paths": 1,
+        "evidence_failed_commands": 0,
+    }
+
+
+def test_render_failed_command_renders_all_segment_commands():
+    # One failed command gates the whole commands section: ALL segment
+    # commands render in _render_command_lines format, in order.
+    rnd = [
+        {"role": "user", "content": "run it"},
+        {
+            "role": "assistant",
+            "content": "trying",
+            "tool_calls": [
+                _tc("c1", "terminal", {"command": "pytest -q"}),
+                _tc("c2", "terminal", {"command": "echo hello"}),
             ],
         },
         {
             "role": "tool",
-            "tool_call_id": "call_3_0",
-            "content": "Ticket LF-101 opened for the rollout planning.",
+            "tool_call_id": "c1",
+            "content": '{"output": "boom\\nsecond line", "exit_code": 1}',
         },
-    ]
-    assert mob.render_round(rnd) == [
         {
-            "role": "user",
-            "content": "We are planning the Lumen Freight rollout. Initial deployment window: 2026-07-10. Owner: Ava Chen. Budget: 120000 USD.",
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": '{"output": "hello", "exit_code": 0}',
         },
+        {"role": "assistant", "content": "finished"},
+    ]
+    turns = mob.render_round(rnd)
+    evidence = _evidence_of(turns)
+    assert "Commands run in this session:" in evidence
+    assert '- [failed/test] pytest -q — {"output": "boom\\nsecond line"}' in evidence
+    assert '- [succeeded/shell] echo hello — {"output": "hello"}' in evidence
+    assert evidence.index("[failed/test]") < evidence.index("[succeeded/shell]")
+    counts = mob.tool_evidence_counts(rnd)
+    assert counts["evidence_failed_commands"] == 1
+    assert counts["evidence_paths"] == 0
+
+
+@pytest.mark.parametrize(
+    "result,expected_status",
+    [
+        ('{"exit_code": 1, "success": true}', "failed"),  # exit_code wins
+        ('{"exit_code": 0, "success": false}', "succeeded"),
+        ('{"isError": true}', "failed"),
+        ('{"isError": false, "success": false}', "succeeded"),  # isError wins
+        ('{"success": false}', "failed"),
+        ('{"success": true}', "succeeded"),
+    ],
+)
+def test_failed_detection_adapter_precedence(result, expected_status):
+    # hooks/adapter.py _post_tool: exit_code > isError > success.
+    rnd = [
+        {"role": "user", "content": "u"},
         {
             "role": "assistant",
-            "content": "Noted. The rollout is scheduled for 2026-07-10 with Ava Chen as owner and a 120000 USD budget.",
+            "content": "a",
+            "tool_calls": [_tc("c1", "terminal", {"command": "make build"})],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": result},
+        {
+            "role": "assistant",
+            "content": "b",
+            "tool_calls": [_tc("c2", "terminal", {"command": "npm run build"})],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": '{"exit_code": 2}'},
+    ]
+    evidence = _evidence_of(mob.render_round(rnd))
+    assert f"[{expected_status}/build] make build" in evidence
+    assert "[failed/build] npm run build" in evidence
+
+
+def test_render_successful_only_no_commands_section_anywhere():
+    rnd = [
+        {"role": "user", "content": "u"},
+        {
+            "role": "assistant",
+            "content": "a",
+            "tool_calls": [_tc("c1", "terminal", {"command": "pytest -q"})],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": '{"output": "ok", "exit_code": 0}',
+        },
+    ]
+    turns = mob.render_round(rnd)
+    joined = "\n".join(turn["content"] for turn in turns)
+    assert "Commands run in this session:" not in joined
+    assert "pytest -q" not in joined
+    assert mob.tool_evidence_counts(rnd)["evidence_failed_commands"] == 0
+
+
+def test_render_read_and_search_paths_not_in_evidence():
+    rnd = [
+        {"role": "user", "content": "u"},
+        {
+            "role": "assistant",
+            "content": "a",
+            "tool_calls": [
+                _tc("c1", "read_file", {"path": "/repo/only_read.py"}),
+                _tc("c2", "web_search", {"query": "some query secretwords"}),
+                _tc("c3", "Read", {"file_path": "/repo/plugin_read.py"}),
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "x"},
+        {"role": "tool", "tool_call_id": "c2", "content": "y"},
+        {"role": "tool", "tool_call_id": "c3", "content": "z"},
+    ]
+    turns = mob.render_round(rnd)
+    joined = "\n".join(turn["content"] for turn in turns)
+    assert "/repo/only_read.py" not in joined
+    assert "/repo/plugin_read.py" not in joined
+    assert "some query secretwords" not in joined
+    assert _evidence_of(turns) == ""
+    assert mob.tool_evidence_counts(rnd)["tool_pairs"] == 3
+
+
+def test_render_no_assistant_evidence_standalone_turn():
+    # build_extraction_messages: no assistant turn in segment -> the
+    # evidence becomes its own assistant turn.
+    rnd = [
+        {"role": "user", "content": "u"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [_tc("c1", "write_file", {"path": "/repo/new.py"})],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    assert mob.render_round(rnd) == [
+        {"role": "user", "content": "u"},
+        {
+            "role": "assistant",
+            "content": (
+                "Additional repository details from this session\n\n"
+                "Changed paths:\n- /repo/new.py"
+            ),
         },
     ]
 
 
-def test_render_keeps_assistant_text_verbatim_and_drops_tool_payloads():
-    # Replaces the old verbatim-arguments/results expectation: arguments
-    # and tool results are no longer sent to mem0 at all. What must stay
-    # verbatim under the new semantics is the assistant text itself.
+def test_render_placeholder_invents_no_path_or_command():
+    # tool_input_unavailable_in_source: pairs are processed/counted but
+    # no path/command is fabricated (even with a failed result).
+    placeholder = (
+        '{"__placeholder__": true, '
+        '"reason": "tool_input_unavailable_in_source", "source_key": "3"}'
+    )
+
+    def call(cid, name):
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": placeholder},
+        }
+
+    rnd = [
+        {"role": "user", "content": "u"},
+        {
+            "role": "assistant",
+            "content": "a",
+            "tool_calls": [call("c1", "write_file"), call("c2", "terminal")],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": '{"exit_code": 1, "output": "boom"}',
+        },
+    ]
+    turns = mob.render_round(rnd)
+    assert turns == [
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": "a"},
+    ]
+    counts = mob.tool_evidence_counts(rnd)
+    assert counts["tool_pairs"] == 2
+    assert counts["evidence_paths"] == 0
+    assert counts["evidence_failed_commands"] == 0
+
+
+def test_render_evidence_caps_twenty_paths_and_8000_block():
+    # 25 unique modified paths -> exactly the first 20 render.
+    calls = [
+        _tc(f"c{i}", "patch", {"file_path": f"/repo/f{i:02d}.py"}) for i in range(25)
+    ]
+    # Duplicate of the first path must not consume a slot.
+    calls.append(_tc("c25", "write_file", {"path": "/repo/f00.py"}))
+    rnd = [
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": "a", "tool_calls": calls},
+        *[
+            {"role": "tool", "tool_call_id": f"c{i}", "content": "ok"}
+            for i in range(26)
+        ],
+    ]
+    turns = mob.render_round(rnd)
+    evidence = "Additional repository" + _evidence_of(turns)
+    path_lines = [line for line in evidence.splitlines() if line.startswith("- /repo/")]
+    assert path_lines == [f"- /repo/f{i:02d}.py" for i in range(20)]
+    assert mob.tool_evidence_counts(rnd)["evidence_paths"] == 20
+
+    # Whole-block cap: many failed commands with long outputs bound the
+    # block at 8000 chars (upstream bounded marker may follow the cut).
+    long_calls = [
+        _tc(f"d{i}", "terminal", {"command": f"run-{i} " + "x" * 50}) for i in range(30)
+    ]
+    rnd2 = [
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": "a", "tool_calls": long_calls},
+        *[
+            {
+                "role": "tool",
+                "tool_call_id": f"d{i}",
+                "content": json.dumps({"output": "y" * 1000, "exit_code": 1}),
+            }
+            for i in range(30)
+        ],
+    ]
+    block = "Additional repository" + _evidence_of(mob.render_round(rnd2))
+    assert mob.MAX_EVIDENCE_CHARS == 8000
+    assert len(block) <= 8000 + len("\n...[truncated 99999 chars]")
+    assert "\n...[truncated " in block
+    assert block.startswith("Additional repository details from this session")
+    assert mob.tool_evidence_counts(rnd2)["evidence_failed_commands"] == 30
+
+
+def test_render_distiller_caps_command_2000_result_2500_evidence_500():
+    # Distiller-input caps mirror tool_payload; the rendered result in
+    # a command line is bounded to 500 before the one-line flattening.
+    rnd = [
+        {"role": "user", "content": "u"},
+        {
+            "role": "assistant",
+            "content": "a",
+            "tool_calls": [_tc("c1", "terminal", {"command": "x" * 3000})],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": json.dumps({"output": "y" * 3000, "exit_code": 1}),
+        },
+    ]
+    evidence = _evidence_of(mob.render_round(rnd))
+    assert "x" * 2000 in evidence
+    assert "...[truncated " in evidence  # 2000-char distiller bound marker
+    # Result preview is the bounded JSON dict: the 500 cap includes the
+    # '{"output": "' prefix (12 chars), leaving 488 payload chars.
+    assert "y" * 488 in evidence
+    assert "y" * 489 not in evidence
+    assert mob.MAX_COMMAND_CHARS == 2000
+    assert mob.MAX_RESULT_CHARS == 2500
+    assert mob.MAX_EVIDENCE_PATH_CHARS == 500
+    assert mob.MAX_EVIDENCE_RESULT_CHARS == 500
+
+
+def test_render_assistant_text_verbatim_other_tools_feed_nothing():
+    # Assistant text stays verbatim; non-evidence tools (vision_analyze)
+    # contribute no turns and no evidence -- their result text is absent.
     args = '{"z": 1, "a": "→ café \\"quoted\\"", "arr": [1, 2]}'
-    result = '<untrusted_tool_result>{"success": true, "analysis": "naïve — 42"}</untrusted_tool_result>'
+    result = (
+        '<untrusted_tool_result>{"success": true, '
+        '"analysis": "naïve — 42"}</untrusted_tool_result>'
+    )
     assistant_text = 'trying → café "quoted"'
     rnd = [
         {"role": "user", "content": "go"},
@@ -283,17 +584,12 @@ def test_render_keeps_assistant_text_verbatim_and_drops_tool_payloads():
         {"role": "user", "content": "go"},
         {"role": "assistant", "content": assistant_text},
     ]
-    joined = "\n".join(turn["content"] for turn in turns)
-    assert args not in joined
-    assert result not in joined
-    assert "[tool_call]" not in joined
-    assert "[tool_result]" not in joined
+    assert "naïve" not in "\n".join(turn["content"] for turn in turns)
 
 
-def test_render_skips_empty_and_system_and_tool_messages():
-    # The orphan tool result used to render as an assistant
-    # "[tool_result] ..." turn; under dialogue-only semantics tool
-    # messages are skipped entirely, like system/empty messages.
+def test_render_skips_empty_system_and_orphan_tool_messages():
+    # An orphan tool result (no pending call) renders nothing and is
+    # counted, like system/empty messages.
     rnd = [
         {"role": "system", "content": "internal"},
         {"role": "assistant", "content": "   "},
@@ -304,61 +600,59 @@ def test_render_skips_empty_and_system_and_tool_messages():
     assert mob.render_round(rnd) == [
         {"role": "user", "content": "real ask"},
     ]
+    assert mob.tool_evidence_counts(rnd) == {
+        "tool_fed": 0,
+        "tool_pairs": 0,
+        "orphan_tool_results": 1,
+        "tool_calls_without_result": 0,
+        "evidence_paths": 0,
+        "evidence_failed_commands": 0,
+    }
 
 
-def test_render_assistant_with_only_tool_calls_produces_no_turn():
+def test_render_assistant_with_only_tool_calls_produces_no_turns():
+    # Tool-only assistant messages render no turns at all; both calls
+    # are counted as without-result and feed no evidence (other tools).
     rnd = [
         {"role": "user", "content": "go"},
         {
             "role": "assistant",
             "content": "",
-            "tool_calls": [
-                {
-                    "id": "c1",
-                    "type": "function",
-                    "function": {"name": "record_x", "arguments": "{}"},
-                }
-            ],
+            "tool_calls": [_tc("c1", "record_x", {})],
         },
         {
             "role": "assistant",
             "content": None,
-            "tool_calls": [
-                {
-                    "id": "c2",
-                    "type": "function",
-                    "function": {"name": "record_y", "arguments": "{}"},
-                }
-            ],
+            "tool_calls": [_tc("c2", "record_y", {})],
         },
     ]
     assert mob.render_round(rnd) == [{"role": "user", "content": "go"}]
+    assert mob.tool_evidence_counts(rnd) == {
+        "tool_fed": 0,
+        "tool_pairs": 0,
+        "orphan_tool_results": 0,
+        "tool_calls_without_result": 2,
+        "evidence_paths": 0,
+        "evidence_failed_commands": 0,
+    }
 
 
-def test_render_tool_role_message_is_skipped():
+def test_render_matched_tool_result_produces_no_turn():
     rnd = [
         {"role": "user", "content": "ask"},
         {
             "role": "assistant",
             "content": "working on it",
-            "tool_calls": [
-                {
-                    "id": "c1",
-                    "type": "function",
-                    "function": {"name": "record_x", "arguments": "{}"},
-                }
-            ],
+            "tool_calls": [_tc("c1", "record_x", {})],
         },
         {"role": "tool", "tool_call_id": "c1", "content": "tool payload text"},
         {"role": "assistant", "content": "follow-up reply"},
     ]
-    turns = mob.render_round(rnd)
-    assert turns == [
+    assert mob.render_round(rnd) == [
         {"role": "user", "content": "ask"},
         {"role": "assistant", "content": "working on it"},
         {"role": "assistant", "content": "follow-up reply"},
     ]
-    assert all("tool payload text" not in turn["content"] for turn in turns)
 
 
 def test_render_user_assistant_dialogue_unchanged_verbatim():
@@ -380,41 +674,31 @@ def test_render_multiple_assistant_text_pieces_between_calls_keep_order():
         {
             "role": "assistant",
             "content": "first piece",
-            "tool_calls": [
-                {
-                    "id": "c1",
-                    "type": "function",
-                    "function": {"name": "record_x", "arguments": '{"a": 1}'},
-                }
-            ],
+            "tool_calls": [_tc("c1", "record_x", {"a": 1})],
         },
         {"role": "tool", "tool_call_id": "c1", "content": "result one payload"},
         {
             "role": "assistant",
             "content": "second piece",
-            "tool_calls": [
-                {
-                    "id": "c2",
-                    "type": "function",
-                    "function": {"name": "record_y", "arguments": '{"b": 2}'},
-                }
-            ],
+            "tool_calls": [_tc("c2", "record_y", {"b": 2})],
         },
         {"role": "tool", "tool_call_id": "c2", "content": "result two payload"},
         {"role": "assistant", "content": "third piece"},
     ]
-    turns = mob.render_round(rnd)
-    assert turns == [
+    assert mob.render_round(rnd) == [
         {"role": "user", "content": "do the thing"},
         {"role": "assistant", "content": "first piece"},
         {"role": "assistant", "content": "second piece"},
         {"role": "assistant", "content": "third piece"},
     ]
-    joined = "\n".join(turn["content"] for turn in turns)
-    assert "result one payload" not in joined
-    assert "result two payload" not in joined
-    assert "[tool_call]" not in joined
-    assert "[tool_result]" not in joined
+    assert mob.tool_evidence_counts(rnd) == {
+        "tool_fed": 2,
+        "tool_pairs": 2,
+        "orphan_tool_results": 0,
+        "tool_calls_without_result": 0,
+        "evidence_paths": 0,
+        "evidence_failed_commands": 0,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -443,67 +727,71 @@ def test_mini_p2_rounds_and_pairing(tmp_path):
     assert len(paired) == 3
 
 
-def test_segmentation_drops_tool_only_pairs_and_cuts_between_units():
-    # Replaces the old "never splits a call/result pair" expectation,
-    # which pinned [tool_call] turns paired with [tool_result] turns in
-    # one segment. Under dialogue-only semantics those pairs render to
-    # nothing: no tool text exists to split or leak. With a message cap
-    # active the empty units still count their source messages (user +
-    # first empty pair reach the cap of 3, the next empty unit flushes
-    # the [user] segment); the remaining empty units form no segment.
+def test_segmentation_evidence_attributed_by_call_unit_message_cap():
+    # Message-cap accounting counts every source unit (tool messages
+    # included); cuts fall between units. A write pair straddling the
+    # cut (call in segment 1, result in segment 2) is distilled whole
+    # by the record-scoped pass and attributed to the CALL's segment.
     msgs = [{"role": "user", "content": "start"}]
-    for i in range(6):
+    for i in range(3):
         msgs.append(
             {
                 "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": f"c{i}",
-                        "type": "function",
-                        "function": {"name": "t", "arguments": "{}"},
-                    }
-                ],
+                "content": f"a{i}",
+                "tool_calls": [_tc(f"c{i}", "write_file", {"path": f"/repo/r{i}.py"})],
             }
         )
         msgs.append(
-            {
-                "role": "tool",
-                "tool_call_id": f"c{i}",
-                "content": f"result {i} " + "x " * 40,
-            }
+            {"role": "tool", "tool_call_id": f"c{i}", "content": '{"success": true}'}
         )
     segs, _, _ = mob.segment_messages(
         msgs,
         rounds_per_add=1,
-        max_messages_per_add=3,
+        max_messages_per_add=4,
         max_rendered_tokens_per_add=None,
     )
-    assert segs == [[{"role": "user", "content": "start"}]]
+    assert segs == [
+        [
+            {"role": "user", "content": "start"},
+            {"role": "assistant", "content": "a0"},
+            {
+                "role": "assistant",
+                "content": (
+                    "a1\n\nAdditional repository details from this session\n\n"
+                    "Changed paths:\n- /repo/r0.py\n- /repo/r1.py"
+                ),
+            },
+        ],
+        [
+            {
+                "role": "assistant",
+                "content": (
+                    "a2\n\nAdditional repository details from this session\n\n"
+                    "Changed paths:\n- /repo/r2.py"
+                ),
+            },
+        ],
+    ]
     for seg in segs:
         for turn in seg:
-            assert "[tool_call]" not in turn["content"]
-            assert "[tool_result]" not in turn["content"]
-            assert "result" not in turn["content"]
+            assert turn["role"] in ("user", "assistant")
+            assert isinstance(turn["content"], str)
+            assert "[tool call" not in turn["content"]
+            assert "[tool result" not in turn["content"]
 
 
 def test_segmentation_message_cap_counts_tool_messages_between_text_turns():
-    # Pins the preserved aggregate accounting under a message cap: the
-    # tool message renders to nothing but still counts its one source
-    # message, so the cut falls after the second text turn; rendered
-    # segments contain only the dialogue turns, in order.
+    # Tool messages count their source messages toward the cap but
+    # render no turns: with a cap of 3 the first segment holds user +
+    # the assistant message carrying the call + its tool result (3
+    # source messages, 2 dialogue turns) and the cut falls before the
+    # next text turn.
     msgs = [
         {"role": "user", "content": "u"},
         {
             "role": "assistant",
             "content": "a1",
-            "tool_calls": [
-                {
-                    "id": "c1",
-                    "type": "function",
-                    "function": {"name": "t", "arguments": "{}"},
-                }
-            ],
+            "tool_calls": [_tc("c1", "record_x", {})],
         },
         {"role": "tool", "tool_call_id": "c1", "content": "tool payload"},
         {"role": "assistant", "content": "a2"},
@@ -525,6 +813,44 @@ def test_segmentation_message_cap_counts_tool_messages_between_text_turns():
             {"role": "assistant", "content": "a3"},
         ],
     ]
+
+
+def test_segmentation_token_cap_cuts_between_dialogue_turns_never_splits():
+    # The rendered-token cap applies to dialogue turns (evidence is
+    # bounded separately at 8000 chars): cuts fall between units,
+    # flattened segments reproduce the whole-round render exactly when
+    # no evidence is produced, and no segment exceeds the token cap.
+    msgs = [{"role": "user", "content": "start now please"}]
+    for i in range(3):
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": f"working {i} on it " + "word " * 20,
+                "tool_calls": [
+                    _tc(f"c{i}", "terminal", {"command": "run the thing now"})
+                ],
+            }
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"c{i}",
+                "content": '{"output": "done", "exit_code": 0}',
+            }
+        )
+    segs, _, _ = mob.segment_messages(
+        msgs,
+        rounds_per_add=1,
+        max_messages_per_add=None,
+        max_rendered_tokens_per_add=40,
+    )
+    assert len(segs) > 1
+    assert [turn for seg in segs for turn in seg] == mob.render_round(msgs)
+    for seg in segs:
+        joined = "\n".join(turn["content"] for turn in seg)
+        assert sab.token_count(joined) <= 40
+        assert "[tool call" not in joined
+        assert "[tool result" not in joined
 
 
 def test_segmentation_token_cap_cuts_between_text_turns_preserving_order():
@@ -1014,12 +1340,16 @@ def test_production_factory_missing_package_hint(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Continuous family ingest: dialogue-only delta path, duplicates, empty
+# Continuous family ingest: tool-evidence delta path, duplicates, empty
 # records, barrier, stage-delta accounting
 # ---------------------------------------------------------------------------
 
 
-def test_ingest_rounds_dialogue_only_on_delta_path(tmp_path, monkeypatch):
+def test_ingest_rounds_distills_evidence_on_delta_path(tmp_path, monkeypatch):
+    # Plugin distillation on the delta path: no tool turns reach add();
+    # the write path and the failed command land in the evidence block
+    # appended to the (only/last) assistant turn. tool_fed mirrors
+    # tool_pairs (redefined for runner-schema compatibility).
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     backend, fake, _ = make_backend(tmp_path, "LF")
     record = {
@@ -1034,11 +1364,27 @@ def test_ingest_rounds_dialogue_only_on_delta_path(tmp_path, monkeypatch):
                     {
                         "id": "c1",
                         "type": "function",
-                        "function": {"name": "record_x", "arguments": '{"k": 1}'},
-                    }
+                        "function": {
+                            "name": "write_file",
+                            "arguments": '{"path": "/repo/x.py", "content": "FILE SECRET"}',
+                        },
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "pytest -q"}',
+                        },
+                    },
                 ],
             },
-            {"role": "tool", "tool_call_id": "c1", "content": "tool payload secret"},
+            {"role": "tool", "tool_call_id": "c1", "content": '{"success": true}'},
+            {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "content": '{"output": "1 failed", "exit_code": 1}',
+            },
         ],
         "part": "full",
         "ordinal": 1,
@@ -1049,31 +1395,44 @@ def test_ingest_rounds_dialogue_only_on_delta_path(tmp_path, monkeypatch):
     added = fake.add_calls[0]["messages"]
     assert added == [
         {"role": "user", "content": "real user ask"},
-        {"role": "assistant", "content": "assistant text reply"},
+        {
+            "role": "assistant",
+            "content": (
+                "assistant text reply\n\n"
+                "Additional repository details from this session\n\n"
+                "Changed paths:\n- /repo/x.py\n\n"
+                "Commands run in this session:\n"
+                '- [failed/test] pytest -q — {"output": "1 failed"}'
+            ),
+        },
     ]
     joined = "\n".join(turn["content"] for turn in added)
     assert "must be ignored" not in joined
-    assert "tool payload secret" not in joined
     assert "internal system text" not in joined
+    assert "FILE SECRET" not in joined
+    assert "[tool call" not in joined
+    assert "[tool result" not in joined
+    assert delta["tool_fed"] == 2
+    assert delta["tool_pairs"] == 2
+    assert delta["evidence_paths"] == 1
+    assert delta["evidence_failed_commands"] == 1
+    assert delta["orphan_tool_results"] == 0
+    assert delta["tool_calls_without_result"] == 0
+    assert backend.stats()["evidence_paths"] == 1
+    assert backend.stats()["evidence_failed_commands"] == 1
 
 
 def test_ingest_rounds_empty_render_record_counts_submitted(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     backend, fake, _ = make_backend(tmp_path, "LF")
+    # A record with no renderable turns at all: system text, an empty
+    # assistant message, and an orphan tool result (not rendered,
+    # counted) -- no dialogue and no distilled evidence.
     record = {
         "round_id": "LF-r1",
         "messages": [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "c1",
-                        "type": "function",
-                        "function": {"name": "record_x", "arguments": "{}"},
-                    }
-                ],
-            },
+            {"role": "system", "content": "internal only"},
+            {"role": "assistant", "content": ""},
             {"role": "tool", "tool_call_id": "c1", "content": "tool output"},
         ],
         "part": "full",
@@ -1082,6 +1441,10 @@ def test_ingest_rounds_empty_render_record_counts_submitted(tmp_path, monkeypatc
     delta = backend.ingest_rounds([record])
     assert delta["add_calls"] == 0
     assert delta["empty_segments"] == 1
+    assert delta["orphan_tool_results"] == 1
+    assert delta["tool_fed"] == 0
+    assert delta["evidence_paths"] == 0
+    assert delta["evidence_failed_commands"] == 0
     assert delta["planner_segments_submitted"] == 1
     assert delta["segments_submitted"] == 1
     assert fake.add_calls == []
@@ -1127,6 +1490,12 @@ def test_ingest_rounds_stage_deltas_sum_to_cumulative(tmp_path, monkeypatch):
         "segments",
         "rounds",
         "messages",
+        "tool_fed",
+        "tool_pairs",
+        "evidence_paths",
+        "evidence_failed_commands",
+        "orphan_tool_results",
+        "tool_calls_without_result",
         "rendered_benchmark_tokens",
         "empty_segments",
     ):
@@ -1328,9 +1697,20 @@ def test_runner_ingest_error_poisons_only_its_family(tmp_path, monkeypatch):
         assert by_id[probe_id]["status"] != "memory_error"
     extraction = bundle["metrics"]["memory_extraction"]
     expected_xx_adds = len(_expected_stage_batches(xx_jobs))
-    assert extraction["add_calls"] == lf_stage1_adds + expected_xx_adds
+    # Gated path: a stage's sub-segments run as concurrent futures to
+    # completion before the earliest error is raised, so LF stage2
+    # attempts all of its sub-segments (exactly one fails — the
+    # injected RuntimeError — the rest succeed and count in
+    # add_calls; the entry itself is not marked submitted).
+    lf_stage2_adds = _stage_add_count(jobs, "LF", 1)
+    assert extraction["add_calls"] == (
+        lf_stage1_adds + (lf_stage2_adds - 1) + expected_xx_adds
+    )
+    # Successful sub-segments count as submitted on the gated path
+    # too (LF stage2's two successes included; the entry as a whole
+    # is not marked, so P3 stays poisoned above).
     assert extraction["planner_segments_submitted"] == (
-        lf_stage1_adds + expected_xx_adds
+        lf_stage1_adds + (lf_stage2_adds - 1) + expected_xx_adds
     )
 
 
@@ -1413,6 +1793,12 @@ def test_runner_family_deltas_probe_readonly_and_manifest(tmp_path, monkeypatch)
             assert goal not in added_text
     extraction = bundle["metrics"]["memory_extraction"]
     assert extraction["add_calls"] == len(expected_batches)
+    # Plugin-distillation counters ride the mem0 aggregate additively;
+    # mini tools are non-evidence tools, so evidence stays at zero and
+    # the redefined tool_fed mirrors tool_pairs.
+    assert extraction["evidence_paths"] == 0
+    assert extraction["evidence_failed_commands"] == 0
+    assert extraction["tool_fed"] == extraction["tool_pairs"]
     assert extraction["planner_segments_submitted"] == sum(
         int(f["rounds_planned"]) for f in families
     )

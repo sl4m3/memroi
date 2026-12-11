@@ -4,16 +4,31 @@ The heavy optional dependency ``mem0ai`` is imported lazily, only inside the
 production factory. Offline runs without the ``mem0`` extra never touch this
 module's mem0 code paths; unit tests inject a fake ``memory_factory``.
 
-Render contract: memory receives only the meaningful dialogue. Rounds are
-rendered as user turns verbatim plus assistant text turns; ``tool_calls``
-and tool messages are dropped entirely (no tool markers are synthesised).
-Rationale (user-directed simplification): mem0 stores text dialogue, and in
-real operation what is written to memory is the conversation, not an
-instrumentation log of tool calls/results -- the tool log is not memory
-content. Ingest segmentation cuts only between whole units (never inside
-one rendered turn) and keeps every segment within the local embedder's
-sequence limit (mem0 embeds each ``add`` payload whole and the embedder
-silently truncates beyond it).
+Render contract (native mem0 Codex plugin distillation, upstream main
+``integrations/codex-plugin/core/memory_core.py`` + ``hooks/adapter.py``):
+
+* Raw tool events are NEVER sent to extraction. ``add()`` receives only
+  ``user``/``assistant`` dialogue turns with string content (the only
+  form mem0ai 2.2.1 ``parse_messages`` forwards; raw ``role=tool``
+  messages / ``tool_calls`` fields would be silently dropped anyway).
+* Tool pairs of a segment are distilled locally exactly like the
+  plugin's ``tool_payload``/``build_episode`` (corpus tool names mapped
+  onto plugin categories, see ``_distill_tool_calls``): write/patch
+  calls contribute a modified path, terminal/command calls contribute
+  command + kind + result preview + failed status, read/search/other
+  calls contribute no evidence.
+* ``build_semantic_evidence`` semantics: the distilled evidence
+  (changed paths first 20, each bounded 500; command lines ONLY when
+  the segment contains a failed command, then ALL its commands as
+  ``[status/kind] command — result`` lines with the result bounded 500
+  onto one line; whole block bounded 8000) is appended to the content
+  of the segment's LAST assistant turn, or sent as a standalone
+  assistant turn when the segment has no assistant turn. Successful
+  tool results and file contents never reach extraction by product
+  design. Ingest segmentation cuts only between whole units (never
+  inside one rendered turn); the rendered-token cap is applied to the
+  dialogue turns (evidence is bounded separately at 8000 chars and is
+  counted in ``rendered_benchmark_tokens`` at add time).
 """
 
 from __future__ import annotations
@@ -33,6 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from harness.codex_transcript import as_text, tool_call_parts, tool_result_id
 from harness.session_action_baselines import (
     MemoryContext,
     SessionActionError,
@@ -43,9 +59,30 @@ from harness.run_retention import KEEP_STORE_DEFAULT
 from harness.session_action_providers import GenerationGate, estimate_prompt_tokens
 
 MEM0AI_PIN = "2.2.1"
+# Source: mem0 Codex plugin, upstream main integrations/codex-plugin/
+# core/memory_core.py (tool_payload/_tool_result_preview/build_episode/
+# build_semantic_evidence/build_extraction_messages/_render_command_lines)
+# + hooks/adapter.py (_post_tool failed detection), read 2026-12-11;
+# full analysis .opencode/analysis/mem0-plugin-capture-design.md.
 MEM0_RENDER_DEVIATION = (
-    "dialogue-only render: user turns verbatim and assistant text only; "
-    "tool_calls and tool results are not sent to mem0; "
+    "plugin-native distillation (mem0 codex-plugin memory_core.py, main, "
+    "read 2026-12-11): raw tool events are never sent to extraction -- "
+    "mem0 OSS parse_messages forwards only system/user/assistant string "
+    "content, and the plugin itself distills tool events locally; "
+    "add() therefore receives user/assistant dialogue only (verbatim, "
+    "source order), plus semantic evidence appended to the LAST "
+    "assistant turn of each segment (standalone assistant turn when the "
+    "segment has none): changed paths (first 20 unique modified paths, "
+    "each bounded 500 chars) and -- only when the segment contains a "
+    "failed command -- all segment command lines ([status/kind] command "
+    "-- result bounded 500 chars onto one line); whole evidence block "
+    "bounded 8000 chars. Successful tool results and file contents "
+    "never reach extraction by product design; read/search/other tool "
+    "calls contribute no evidence; tool_input_unavailable_in_source "
+    "inputs invent no path/command; orphan tool results and calls "
+    "without a result are counted, not rendered. tool_fed is "
+    "redefined as tool_pairs (matched tool pairs processed by the "
+    "distiller) for runner-schema compatibility; "
     "new round at each user message (lifecycle_rounds semantics)"
 )
 
@@ -125,46 +162,426 @@ class MemoryBackendError(SessionActionError):
 
 
 # ---------------------------------------------------------------------------
-# Round rendering: dialogue only (user turns + assistant text)
+# Dialogue rendering + plugin-style tool distillation / semantic evidence
 # ---------------------------------------------------------------------------
+#
+# Source (read 2026-12-11): mem0 Codex plugin upstream main
+# integrations/codex-plugin/core/memory_core.py -- ``tool_payload`` /
+# ``_tool_result_preview`` / ``build_episode`` /
+# ``build_semantic_evidence`` / ``build_extraction_messages`` /
+# ``_render_command_lines`` -- and hooks/adapter.py ``_post_tool``
+# (failed detection). Full analysis:
+# .opencode/analysis/mem0-plugin-capture-design.md.
+#
+# Corpus tool names map onto plugin categories:
+#   write_file/patch (+ Write/Edit/MultiEdit/NotebookEdit) -> modified
+#   read_file (+ Read)                                     -> read
+#   terminal/Bash, or any call carrying a ``command``      -> command
+#   search_files/web_search/web_extract/Grep/Glob/...      -> other
+# Only modified paths and (failed-gated) command lines ever enter the
+# evidence block; read/search/other calls contribute nothing to it.
+# Caps mirror upstream ``bounded()``: distiller input path <=1000 /
+# command <=2000 / result preview <=2500; evidence path and command
+# result <=500 each; whole evidence block <=8000. Unlike upstream
+# ``bounded()`` this helper does not apply secret redaction (sources
+# reaching this module are already redacted upstream; dialogue turns
+# are verbatim by contract).
+
+from bisect import bisect_left, bisect_right
+
+MAX_PATH_CHARS = 1000
+MAX_COMMAND_CHARS = 2000
+MAX_RESULT_CHARS = 2500
+MAX_EVIDENCE_PATHS = 20
+MAX_EVIDENCE_PATH_CHARS = 500
+MAX_EVIDENCE_RESULT_CHARS = 500
+MAX_EVIDENCE_CHARS = 8000
+
+# Upstream TEST_COMMAND_RE / BUILD_COMMAND_RE, verbatim (main).
+TEST_COMMAND_RE = re.compile(
+    r"(?:^|\s)(?:pytest|py\.test|jest|vitest|go\s+test|cargo\s+test|"
+    r"npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|"
+    r"mvn\s+test|gradle\s+test|make\s+test)(?:\s|$)",
+    re.IGNORECASE,
+)
+BUILD_COMMAND_RE = re.compile(
+    r"(?:^|\s)(?:npm|pnpm|yarn)\s+(?:run\s+)?build(?:\s|$)|"
+    r"(?:^|\s)(?:cargo|go|mvn|gradle|make)\s+build(?:\s|$)",
+    re.IGNORECASE,
+)
+
+_TOOL_INPUT_UNAVAILABLE = "tool_input_unavailable_in_source"
+_RESULT_PREVIEW_KEYS = (
+    "stdout",
+    "stderr",
+    "output",
+    "content",
+    "error",
+    "filePath",
+    "success",
+    "interrupted",
+)
+_WRITE_TOOL_NAMES = frozenset(
+    {"write_file", "patch", "write", "edit", "multiedit", "notebookedit"}
+)
+_READ_TOOL_NAMES = frozenset({"read_file", "read"})
+_COMMAND_TOOL_NAMES = frozenset({"terminal", "bash"})
 
 
-def render_rounds(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
-    """Render a whole prefix: dialogue turns in order, grouped by rounds."""
+def _plugin_bounded(value: Any, limit: int) -> str:
+    """Upstream ``bounded()`` minus redaction: strip, then cut + marker."""
 
-    turns: list[dict[str, str]] = []
-    for round_messages in split_rounds(messages):
-        turns.extend(render_round(round_messages))
-    return turns
+    text = (
+        value
+        if isinstance(value, str)
+        else json.dumps(value, ensure_ascii=False, default=str)
+    )
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[truncated {len(text) - limit} chars]"
+
+
+def _arguments_unavailable(arguments: Any) -> bool:
+    """True for the source placeholder marking absent tool input."""
+
+    if isinstance(arguments, Mapping):
+        return bool(
+            arguments.get("reason") == _TOOL_INPUT_UNAVAILABLE
+            or arguments.get("__placeholder__") is True
+        )
+    if isinstance(arguments, str):
+        return _TOOL_INPUT_UNAVAILABLE in arguments
+    return False
+
+
+def _failed_from_result_dict(result: Any) -> bool | None:
+    """Adapter ``_post_tool`` failed detection, in upstream precedence.
+
+    ``exit_code`` (int, non-bool) wins, then ``isError`` (bool), then
+    ``success`` (bool); anything else is unknown (``None``).
+    """
+
+    if not isinstance(result, Mapping):
+        return None
+    exit_code = result.get("exit_code")
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        return exit_code != 0
+    if isinstance(result.get("isError"), bool):
+        return bool(result["isError"])
+    if isinstance(result.get("success"), bool):
+        return not bool(result["success"])
+    return None
+
+
+def _parse_result_dict(content: Any) -> dict[str, Any] | None:
+    """Best-effort JSON-dict view of a tool result payload.
+
+    Corpus tool results are strings: bare JSON, an
+    ``<untrusted_tool_result>``-wrapped JSON document, or JSON behind a
+    prose prefix. Decode the first JSON object found; truncated or
+    non-JSON payloads yield ``None`` (preview falls back to raw text).
+    """
+
+    if isinstance(content, Mapping):
+        return dict(content)
+    text = as_text(content).strip()
+    if not text:
+        return None
+    candidates = [text]
+    wrapped = re.search(
+        r"<untrusted_tool_result[^>]*>(.*?)</untrusted_tool_result>",
+        text,
+        re.DOTALL,
+    )
+    if wrapped:
+        candidates.insert(0, wrapped.group(1).strip())
+    for candidate in candidates:
+        start = candidate.find("{")
+        if start < 0:
+            continue
+        try:
+            decoded, _end = json.JSONDecoder().raw_decode(candidate[start:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(decoded, dict):
+            return decoded
+    return None
+
+
+def _tool_result_preview(content: Any, parsed: Mapping[str, Any] | None) -> str:
+    """Upstream ``_tool_result_preview``: dict payloads keep only the
+    diagnostic keys (else the key list), everything bounded 2500."""
+
+    if parsed is not None:
+        selected = {key: parsed[key] for key in _RESULT_PREVIEW_KEYS if key in parsed}
+        if not selected:
+            selected = {"keys": sorted(parsed.keys())[:20]}
+        return _plugin_bounded(
+            json.dumps(selected, ensure_ascii=False, default=str), MAX_RESULT_CHARS
+        )
+    return _plugin_bounded(as_text(content), MAX_RESULT_CHARS)
+
+
+def _command_kind(command: str) -> str:
+    if TEST_COMMAND_RE.search(command):
+        return "test"
+    if BUILD_COMMAND_RE.search(command):
+        return "build"
+    return "shell"
+
+
+@dataclass
+class _DistilledCall:
+    """One tool call distilled plugin-style, attributed to its unit."""
+
+    unit_index: int
+    tool_name: str
+    category: str  # modified | read | command | other
+    path: str | None = None
+    command: str | None = None
+    command_kind: str = "shell"
+    status: str = "unknown"  # failed | succeeded | unknown
+    result_preview: str = ""
+    paired: bool = False
+
+
+def _extract_path(arguments: Mapping[str, Any]) -> str | None:
+    for key in ("file_path", "path", "notebook_path", "filePath"):
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            return _plugin_bounded(value, MAX_PATH_CHARS)
+    return None
+
+
+def _classify_call(unit_index: int, name: str, arguments: Any) -> _DistilledCall:
+    lname = str(name).lower()
+    call = _DistilledCall(unit_index=unit_index, tool_name=str(name), category="other")
+    args: Mapping[str, Any] = arguments if isinstance(arguments, Mapping) else {}
+    if _arguments_unavailable(arguments):
+        # Placeholder input: invent no path and no command.
+        if lname in _WRITE_TOOL_NAMES:
+            call.category = "modified"
+        elif lname in _READ_TOOL_NAMES:
+            call.category = "read"
+        elif lname in _COMMAND_TOOL_NAMES:
+            call.category = "command"
+        return call
+    if lname in _WRITE_TOOL_NAMES:
+        call.category = "modified"
+        call.path = _extract_path(args)
+    elif lname in _READ_TOOL_NAMES:
+        call.category = "read"
+        call.path = _extract_path(args)
+    elif lname in _COMMAND_TOOL_NAMES or isinstance(args.get("command"), str):
+        call.category = "command"
+        raw_command = args.get("command")
+        call.command = _plugin_bounded(
+            raw_command if isinstance(raw_command, str) else "",
+            MAX_COMMAND_CHARS,
+        )
+        call.command_kind = _command_kind(call.command)
+    return call
+
+
+def _distill_tool_calls(
+    units: Sequence["_Unit"],
+) -> tuple[list[_DistilledCall], dict[str, int]]:
+    """Walk units once, pairing calls with results by id (record scope).
+
+    Pairing mirrors the shared Codex transcript renderer: calls without
+    an id are not registered, tool results with no pending call are
+    orphans (counted, never distilled), calls still pending at scope
+    end are counted as without-result (their command status stays
+    ``unknown``; a write path is still distilled from its arguments).
+    ``tool_fed`` is redefined as ``tool_pairs`` (matched pairs the
+    distiller processed) for runner-schema compatibility.
+    """
+
+    calls: list[_DistilledCall] = []
+    pending: dict[str, _DistilledCall] = {}
+    tool_pairs = 0
+    orphan_tool_results = 0
+    for unit_index, unit in enumerate(units):
+        message = unit.messages[0]
+        role = str(message.get("role") or "")
+        if role == "assistant":
+            for call_id, name, arguments in tool_call_parts(message):
+                if not call_id:
+                    continue
+                call = _classify_call(unit_index, name, arguments)
+                calls.append(call)
+                pending[call_id] = call
+        elif role == "tool":
+            result_id = tool_result_id(message)
+            call = pending.pop(result_id, None) if result_id else None
+            if call is None:
+                orphan_tool_results += 1
+            else:
+                call.paired = True
+                tool_pairs += 1
+                if call.category == "command":
+                    parsed = _parse_result_dict(message.get("content"))
+                    failed = _failed_from_result_dict(parsed)
+                    call.status = (
+                        "unknown"
+                        if failed is None
+                        else "failed"
+                        if failed
+                        else "succeeded"
+                    )
+                    call.result_preview = _tool_result_preview(
+                        message.get("content"), parsed
+                    )
+    counts = {
+        "tool_fed": tool_pairs,
+        "tool_pairs": tool_pairs,
+        "orphan_tool_results": orphan_tool_results,
+        "tool_calls_without_result": len(pending),
+    }
+    return calls, counts
+
+
+def _render_command_lines(calls: Sequence[_DistilledCall]) -> list[str]:
+    """Upstream ``_render_command_lines`` format, verbatim."""
+
+    lines = []
+    for call in calls:
+        line = f"- [{call.status}/{call.command_kind}] {call.command}"
+        if call.result_preview:
+            bounded_result = _plugin_bounded(
+                call.result_preview, MAX_EVIDENCE_RESULT_CHARS
+            ).replace(chr(10), " ")
+            line += f" — {bounded_result}"
+        lines.append(line)
+    return lines
+
+
+def _evidence_for_calls(
+    calls: Sequence[_DistilledCall],
+) -> tuple[str, int, int]:
+    """Upstream ``build_semantic_evidence`` logic over distilled calls.
+
+    Returns (evidence_block, evidence_paths, evidence_failed_commands).
+    Modified paths: first 20 unique (order of appearance), each bounded
+    500. Commands render ONLY when at least one distilled command in
+    the segment failed, and then ALL of the segment's commands render.
+    The whole block is bounded 8000.
+    """
+
+    modified_paths: list[str] = []
+    seen: set[str] = set()
+    for call in calls:
+        if call.category != "modified" or not call.path or call.path in seen:
+            continue
+        seen.add(call.path)
+        modified_paths.append(call.path)
+        if len(modified_paths) >= MAX_EVIDENCE_PATHS:
+            break
+    commands = [call for call in calls if call.category == "command" and call.command]
+    if not any(call.status == "failed" for call in commands):
+        commands = []
+    if not modified_paths and not commands:
+        return "", 0, 0
+    lines = ["Additional repository details from this session"]
+    evidence_paths = 0
+    if modified_paths:
+        bounded_paths = [
+            _plugin_bounded(path, MAX_EVIDENCE_PATH_CHARS) for path in modified_paths
+        ]
+        evidence_paths = len(bounded_paths)
+        lines.extend(["", "Changed paths:", *[f"- {path}" for path in bounded_paths]])
+    evidence_failed = 0
+    if commands:
+        lines.extend(
+            ["", "Commands run in this session:", *_render_command_lines(commands)]
+        )
+        evidence_failed = sum(1 for call in commands if call.status == "failed")
+    return (
+        _plugin_bounded("\n".join(lines), MAX_EVIDENCE_CHARS),
+        evidence_paths,
+        evidence_failed,
+    )
+
+
+def _append_evidence(
+    turns: list[dict[str, str]], evidence: str
+) -> list[dict[str, str]]:
+    """Upstream ``build_extraction_messages``: evidence goes into the
+    LAST assistant turn's content, or becomes a standalone assistant
+    turn when the segment has no assistant turn."""
+
+    if not evidence:
+        return turns
+    out = [dict(turn) for turn in turns]
+    for turn in reversed(out):
+        if turn["role"] == "assistant":
+            turn["content"] = f"{turn['content']}\n\n{evidence}"
+            return out
+    out.append({"role": "assistant", "content": evidence})
+    return out
+
+
+def _dialogue_turns(message: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Dialogue-only render of one source message (no tool turns)."""
+
+    role = str(message.get("role") or "")
+    if role == "user":
+        content = str(message.get("content") or "")
+        if content.strip():
+            return [{"role": "user", "content": content}]
+    elif role == "assistant":
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return [{"role": "assistant", "content": content}]
+    return []
 
 
 def render_round(
     round_messages: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, str]]:
-    """Render one round as meaningful dialogue turns only.
+    """Render one round: dialogue turns plus its semantic evidence.
 
-    ``system`` messages are skipped and ``user`` turns are kept verbatim.
-    An ``assistant`` message contributes only its textual ``content`` (a
-    string that is non-empty after stripping); its ``tool_calls`` are
-    ignored entirely -- arguments are never rendered, and an assistant
-    message carrying only tool calls produces no turn. ``tool`` messages
-    are skipped entirely, including orphan results: no tool markers are
-    synthesised. Memory receives the conversation, not the tool log.
+    ``system`` messages are skipped, ``user`` turns are kept verbatim
+    and ``assistant`` texts render in source order -- tool calls and
+    results produce NO turns. The distilled tool evidence of the round
+    is appended to the last assistant turn (or stands alone as an
+    assistant turn when the round has no assistant text). Only
+    ``user``/``assistant`` turns with string content are produced --
+    exactly the contract mem0ai 2.2.1 ``add()`` extraction reads.
     """
 
+    units = [_Unit((dict(message),)) for message in round_messages]
+    calls, _counts = _distill_tool_calls(units)
     turns: list[dict[str, str]] = []
-    for message in round_messages:
-        role = str(message.get("role") or "")
-        if role == "user":
-            content = str(message.get("content") or "")
-            if content.strip():
-                turns.append({"role": "user", "content": content})
-        elif role == "assistant":
-            content = message.get("content")
-            if isinstance(content, str) and content.strip():
-                turns.append({"role": "assistant", "content": content})
-        # system, tool and any other roles render to nothing.
-    return turns
+    for unit in units:
+        turns.extend(_dialogue_turns(unit.messages[0]))
+    evidence, _paths, _failed = _evidence_for_calls(calls)
+    return _append_evidence(turns, evidence)
+
+
+def tool_evidence_counts(
+    messages: Sequence[Mapping[str, Any]],
+) -> dict[str, int]:
+    """Distiller counters for one scope treated as a single segment.
+
+    ``tool_pairs`` counts matched call+result pairs processed by the
+    distiller and ``tool_fed`` mirrors it (redefined, see
+    ``_distill_tool_calls``); ``orphan_tool_results`` counts results
+    with no pending call; ``tool_calls_without_result`` counts calls
+    still pending at scope end; ``evidence_paths`` /
+    ``evidence_failed_commands`` count what the semantic-evidence
+    builder would render for the scope as one segment. Production
+    per-record accounting uses the segmentation-aligned counters from
+    ``_segment_messages_with_counts`` instead.
+    """
+
+    units = [_Unit((dict(message),)) for message in messages]
+    calls, counts = _distill_tool_calls(units)
+    _evidence, evidence_paths, evidence_failed = _evidence_for_calls(calls)
+    counts["evidence_paths"] = evidence_paths
+    counts["evidence_failed_commands"] = evidence_failed
+    return counts
 
 
 def split_rounds(
@@ -188,32 +605,26 @@ def split_rounds(
 class _Unit:
     """One indelible ingest unit: exactly one source message.
 
-    A unit renders to at most one dialogue turn -- a ``user`` turn or an
-    ``assistant`` text turn -- or to nothing (``system``, ``tool``, or an
-    assistant message without text). Keeping every source message as its
-    own unit preserves the aggregate message-cap accounting in
+    A unit renders to a ``user`` turn, an ``assistant`` text turn, or to
+    nothing (``system``, ``tool``, or an assistant message without text
+    -- its tool calls still distill evidence into the segment that
+    contains the unit). Keeping every source message as its own unit
+    preserves the aggregate message-cap accounting in
     ``segment_messages``: each unit still counts its one source message
     toward ``max_messages_per_add`` when a cap is active, exactly as the
-    grouped units did in total.
+    grouped units did in total. Tool pairing state lives in the
+    whole-record distiller pass (see ``_distill_tool_calls``), so a pair
+    straddling a cap cut is still distilled correctly and attributed to
+    the segment containing its call unit.
     """
 
     messages: tuple[dict[str, Any], ...]
 
 
 def _round_units(round_messages: Sequence[Mapping[str, Any]]) -> list[_Unit]:
-    """Split a round into single-message units, in order.
-
-    Assistant messages are no longer grouped with their bound tool
-    results: tool messages (and tool-only assistant messages) become
-    units that render to nothing instead of being folded into the
-    assistant turn.
-    """
+    """Split a round into single-message units, in order."""
 
     return [_Unit((dict(message),)) for message in round_messages]
-
-
-def _unit_turns(unit: _Unit) -> list[dict[str, str]]:
-    return render_round(list(unit.messages))
 
 
 def segment_messages(
@@ -227,27 +638,91 @@ def segment_messages(
 
     Cuts happen only between units (never inside one rendered turn; a
     unit is a single source message, see ``_Unit``); the first unit of a
-    group always starts a segment. Units that render to nothing are
+    group always starts a segment. Units that render to no dialogue are
     skipped when no message cap is active, and still count their one
-    source message toward the cap when one is.
+    source message toward the cap when one is. Each segment's semantic
+    evidence (distilled from the calls whose unit falls in the segment)
+    is appended to its last assistant turn before the segment is
+    returned; a segment with no dialogue but with evidence still forms
+    a segment holding the standalone evidence turn. The rendered-token
+    cap is applied to dialogue turns; evidence is bounded separately
+    (8000 chars) at build time.
     """
 
+    segments, rounds, count, _counts = _segment_messages_with_counts(
+        messages,
+        rounds_per_add=rounds_per_add,
+        max_messages_per_add=max_messages_per_add,
+        max_rendered_tokens_per_add=max_rendered_tokens_per_add,
+    )
+    return segments, rounds, count
+
+
+def _segment_messages_with_counts(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    rounds_per_add: int,
+    max_messages_per_add: int | None,
+    max_rendered_tokens_per_add: int | None,
+) -> tuple[list[list[dict[str, str]]], int, int, dict[str, int]]:
+    """``segment_messages`` plus segmentation-aligned distiller counters."""
+
     rounds = split_rounds(messages)
-    segments: list[list[dict[str, str]]] = []
+    groups_units: list[list[_Unit]] = []
     for start in range(0, len(rounds), rounds_per_add):
         group_units: list[_Unit] = []
         for rnd in rounds[start : start + rounds_per_add]:
             group_units.extend(_round_units(rnd))
-        current: list[dict[str, str]] = []
+        groups_units.append(group_units)
+    flat_units = [unit for group in groups_units for unit in group]
+    calls, base_counts = _distill_tool_calls(flat_units)
+    call_units = [call.unit_index for call in calls]
+
+    segments: list[list[dict[str, str]]] = []
+    evidence_paths = 0
+    evidence_failed_commands = 0
+    current: list[dict[str, str]] = []
+    current_texts: list[str] = []
+    current_messages = 0
+    seg_start: int | None = None
+    seg_end = -1
+
+    def flush() -> None:
+        nonlocal current, current_texts, current_messages
+        nonlocal seg_start, seg_end, evidence_paths, evidence_failed_commands
+        if seg_start is None:
+            current = []
+            current_texts = []
+            current_messages = 0
+            seg_end = -1
+            return
+        lo = bisect_left(call_units, seg_start)
+        hi = bisect_right(call_units, seg_end)
+        evidence, n_paths, n_failed = _evidence_for_calls(calls[lo:hi])
+        turns = _append_evidence(current, evidence)
+        if turns:
+            segments.append(turns)
+            evidence_paths += n_paths
+            evidence_failed_commands += n_failed
+        current = []
+        current_texts = []
         current_messages = 0
-        current_texts: list[str] = []
+        seg_start = None
+        seg_end = -1
+
+    unit_index = -1
+    for group_units in groups_units:
         for unit in group_units:
-            unit_turns = _unit_turns(unit)
+            unit_index += 1
+            if seg_start is None:
+                seg_start = unit_index
+            unit_turns = _dialogue_turns(unit.messages[0])
             unit_messages = len(unit.messages)
             if not unit_turns and max_messages_per_add is None:
-                # A unit rendering to nothing (e.g. empty assistant) still
-                # counts messages only when a message cap is active; with
-                # no cap it cannot affect the token cap either.
+                # No dialogue and no message cap: the unit still belongs
+                # to the current segment range (its distilled calls' unit
+                # attribution), but counts toward no cap.
+                seg_end = unit_index
                 continue
             candidate_texts = current_texts + [t["content"] for t in unit_turns]
             candidate_tokens = (
@@ -266,16 +741,17 @@ def segment_messages(
                 and current_messages + unit_messages > max_messages_per_add
             )
             if over_tokens or over_messages:
-                segments.append(current)
-                current = []
-                current_texts = []
-                current_messages = 0
+                flush()
+                seg_start = unit_index
             current.extend(unit_turns)
             current_texts.extend(t["content"] for t in unit_turns)
             current_messages += unit_messages
-        if current:
-            segments.append(current)
-    return segments, len(rounds), len(messages)
+            seg_end = unit_index
+        flush()
+    counts = dict(base_counts)
+    counts["evidence_paths"] = evidence_paths
+    counts["evidence_failed_commands"] = evidence_failed_commands
+    return segments, len(rounds), len(messages), counts
 
 
 # ---------------------------------------------------------------------------
@@ -1010,6 +1486,7 @@ class _Counters:
     extraction_calls: int = 0
     extraction_prompt_tokens: int = 0
     extraction_completion_tokens: int = 0
+    extraction_cached_tokens: int = 0
     extraction_cost_usd: float = 0.0
     search_calls: int = 0
     retried_search_calls: int = 0
@@ -1018,6 +1495,15 @@ class _Counters:
     segments: int = 0
     rounds: int = 0
     messages: int = 0
+    # tool_fed mirrors tool_pairs since the plugin-distillation render:
+    # matched tool pairs processed by the distiller (no raw tool turns
+    # are fed any more); kept for runner-schema compatibility.
+    tool_fed: int = 0
+    tool_pairs: int = 0
+    evidence_paths: int = 0
+    evidence_failed_commands: int = 0
+    orphan_tool_results: int = 0
+    tool_calls_without_result: int = 0
     planner_segments_submitted: int = 0
     empty_segments: int = 0
     add_duration_ms_max: float = 0.0
@@ -1155,7 +1641,7 @@ class Mem0OssBackend:
         self._extraction_usage.append(_extract_usage_entry(response))
 
     def _record_extraction_settle(
-        self, prompt: int, completion: int, _cached: int, cost: float
+        self, prompt: int, completion: int, cached: int, cost: float
     ) -> None:
         # Called from _GatedMem0Llm settle in whichever thread ran the
         # generation: a segment thread on the gated parallel path.
@@ -1164,6 +1650,7 @@ class Mem0OssBackend:
             s.extraction_calls += 1
             s.extraction_prompt_tokens += int(prompt or 0)
             s.extraction_completion_tokens += int(completion or 0)
+            s.extraction_cached_tokens += int(cached or 0)
             s.extraction_cost_usd += float(cost or 0.0)
 
     def _mem0_config_dict(self) -> dict[str, Any]:
@@ -1381,6 +1868,7 @@ class Mem0OssBackend:
             "extraction_calls",
             "extraction_prompt_tokens",
             "extraction_completion_tokens",
+            "extraction_cached_tokens",
             "search_calls",
             "retried_search_calls",
             "retried_add_calls",
@@ -1388,6 +1876,12 @@ class Mem0OssBackend:
             "segments",
             "rounds",
             "messages",
+            "tool_fed",
+            "tool_pairs",
+            "evidence_paths",
+            "evidence_failed_commands",
+            "orphan_tool_results",
+            "tool_calls_without_result",
             "planner_segments_submitted",
             "empty_segments",
         ):
@@ -1413,6 +1907,17 @@ class Mem0OssBackend:
             s.planner_segments_submitted += 1
             s.rounds += int(entry["rounds"])
             s.messages += int(entry["messages"])
+            tool_counts = entry.get("tool_counts") or {}
+            s.tool_fed += int(tool_counts.get("tool_fed") or 0)
+            s.tool_pairs += int(tool_counts.get("tool_pairs") or 0)
+            s.evidence_paths += int(tool_counts.get("evidence_paths") or 0)
+            s.evidence_failed_commands += int(
+                tool_counts.get("evidence_failed_commands") or 0
+            )
+            s.orphan_tool_results += int(tool_counts.get("orphan_tool_results") or 0)
+            s.tool_calls_without_result += int(
+                tool_counts.get("tool_calls_without_result") or 0
+            )
             s.segments += len(entry["sub_segments"])
             if not entry["sub_segments"]:
                 s.empty_segments += 1
@@ -1460,7 +1965,7 @@ class Mem0OssBackend:
                     f"mem0_oss ingest for family {self.scenario_id}: "
                     f"segment {round_id} has no messages"
                 )
-            sub_segments, rounds, count = segment_messages(
+            sub_segments, rounds, count, tool_counts = _segment_messages_with_counts(
                 list(messages),
                 rounds_per_add=cfg.rounds_per_add,
                 max_messages_per_add=cfg.max_messages_per_add,
@@ -1472,6 +1977,7 @@ class Mem0OssBackend:
                     "sub_segments": sub_segments,
                     "rounds": rounds,
                     "messages": count,
+                    "tool_counts": tool_counts,
                 }
             )
         return planned
@@ -1485,8 +1991,10 @@ class Mem0OssBackend:
         gated path parallelizes extraction over the stage's sub-segments
         (store writes remain serialized by ``_WriteLockedStoreProxy``);
         the ungated path is sequential and stops on the first error.
-        Records rendering to zero dialogue turns count as submitted
-        empty segments (0 adds, never re-submitted). Counters are
+        Records rendering to zero turns (no dialogue and no semantic
+        evidence) count as submitted empty segments (0 adds, never
+        re-submitted); a record with evidence but no dialogue still
+        submits its standalone evidence turn. Counters are
         cumulative on the instance; the returned dict is this stage's
         delta against the snapshot taken at entry.
         """
@@ -1727,6 +2235,7 @@ class Mem0OssBackend:
             "extraction_calls": s.extraction_calls,
             "extraction_prompt_tokens": s.extraction_prompt_tokens,
             "extraction_completion_tokens": s.extraction_completion_tokens,
+            "extraction_cached_tokens": s.extraction_cached_tokens,
             "extraction_cost_usd": s.extraction_cost_usd,
             "search_calls": s.search_calls,
             "retried_search_calls": s.retried_search_calls,
@@ -1735,6 +2244,12 @@ class Mem0OssBackend:
             "segments": s.segments,
             "rounds": s.rounds,
             "messages": s.messages,
+            "tool_fed": s.tool_fed,
+            "tool_pairs": s.tool_pairs,
+            "evidence_paths": s.evidence_paths,
+            "evidence_failed_commands": s.evidence_failed_commands,
+            "orphan_tool_results": s.orphan_tool_results,
+            "tool_calls_without_result": s.tool_calls_without_result,
             "planner_segments_submitted": s.planner_segments_submitted,
             "empty_segments": s.empty_segments,
             "add_duration_ms_max": round(s.add_duration_ms_max, 3),
