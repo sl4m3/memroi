@@ -1,8 +1,8 @@
 {
   "schema_version": 4,
   "benchmark": "memory_lifecycle",
-  "version": "3-long-history-actions-memory-necessary-v2",
-  "status": "reviewed_memory_necessary_v2",
+  "version": "3-long-history-actions-memory-necessary-v3",
+  "status": "reviewed_memory_necessary_v3",
   "source_kind": "real_hermes_continuous_history",
   "sources": {
     "1946": {
