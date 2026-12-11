@@ -1,0 +1,132 @@
+"""Cross-arm run summary: accuracy, cost, cost per correct answer."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from harness.run_summary import render_table, summarize_run  # noqa: E402
+from tools import summarize_run as cli  # noqa: E402
+
+
+def _metrics(arm, passed, correct, cost, status="not_applicable", **extra):
+    statuses = {
+        f"P{i}": {"a": "correct" if i < correct else "incorrect", "b": "incorrect"}
+        for i in range(4)
+    }
+    payload = {
+        "arm": arm,
+        "probes_total": 4,
+        "probes_passed": passed,
+        "fields_correct": correct,
+        "field_statuses": statuses,
+        "costs": {"cost_usd": cost, "memory_cost_status": status},
+        "tokens": {"agent": 1000},
+        "memory_injection_tokens": 50,
+        "provider_calls": 10,
+    }
+    payload.update(extra)
+    return payload
+
+
+def _write(run_dir: Path, *rows) -> Path:
+    for row in rows:
+        target = run_dir / row["arm"]
+        target.mkdir(parents=True)
+        (target / "metrics.json").write_text(json.dumps(row), encoding="utf-8")
+    return run_dir
+
+
+def test_summary_compares_cost_and_accuracy_with_raw_history(tmp_path):
+    run_dir = _write(
+        tmp_path / "run",
+        _metrics("raw_history", 2, 3, 2.0),
+        _metrics("sqlite_fts5", 1, 2, 0.5),
+        _metrics("mem0_oss", 2, 3, 0.4, status="unmetered_calls_capped"),
+    )
+    summary = summarize_run(run_dir)
+    rows = {row["arm"]: row for row in summary["arms"]}
+    raw, fts, mem0 = rows["raw_history"], rows["sqlite_fts5"], rows["mem0_oss"]
+    assert raw["fields_total"] == 8 and raw["field_accuracy"] == 0.375
+    assert raw["cost_per_passed_probe_usd"] == 1.0
+    assert fts["vs_raw_history"] == {
+        "field_accuracy_delta": -0.125,
+        "probes_passed_delta": -1,
+        "cost_ratio": 0.25,
+        "comparable": True,
+    }
+    # mem0's extraction calls are not priced: cheaper-looking, not comparable.
+    assert mem0["cost_complete"] is False
+    assert mem0["vs_raw_history"]["comparable"] is False
+    table = render_table(summary)
+    assert "0.20*" in table and "lower bound" in table
+
+
+def test_zero_passes_has_no_cost_per_answer(tmp_path):
+    run_dir = _write(tmp_path / "run", _metrics("no_memory", 0, 0, 1.0))
+    row = summarize_run(run_dir)["arms"][0]
+    assert row["cost_per_passed_probe_usd"] is None
+    assert row["cost_per_correct_field_usd"] is None
+    assert "vs_raw_history" not in row
+
+
+def test_incomplete_ledgermind_metering_is_flagged(tmp_path):
+    run_dir = _write(
+        tmp_path / "run",
+        _metrics(
+            "ledgermind",
+            1,
+            1,
+            1.0,
+            status="metered_gateway_jev_telemetry",
+            memory_extraction={"metering_complete": False},
+        ),
+    )
+    assert summarize_run(run_dir)["arms"][0]["cost_complete"] is False
+
+
+def test_incomplete_metered_proxy_metering_is_flagged(tmp_path):
+    run_dir = _write(
+        tmp_path / "run",
+        _metrics("raw_history", 2, 3, 2.0),
+        _metrics(
+            "reme",
+            1,
+            1,
+            1.0,
+            status="metered_proxy",
+            memory_extraction={"metering_complete": False},
+        ),
+    )
+    summary = summarize_run(run_dir)
+    rows = {row["arm"]: row for row in summary["arms"]}
+    reme = rows["reme"]
+    assert reme["memory_cost_status"] == "metered_proxy_incomplete"
+    assert reme["cost_complete"] is False
+    assert reme["vs_raw_history"]["comparable"] is False
+    table = render_table(summary)
+    assert "0.50*" in table and "lower bound" in table
+
+
+def test_missing_metering_complete_is_flagged_fail_closed(tmp_path):
+    for index, status in enumerate(("metered_proxy", "metered_gateway_jev_telemetry")):
+        run_dir = _write(
+            tmp_path / f"run{index}",
+            _metrics("ledgermind", 1, 1, 1.0, status=status),
+        )
+        row = summarize_run(run_dir)["arms"][0]
+        assert row["memory_cost_status"] == f"{status}_incomplete"
+        assert row["cost_complete"] is False
+
+
+def test_cli_writes_summary_json(tmp_path, capsys):
+    run_dir = _write(tmp_path / "run", _metrics("raw_history", 1, 1, 1.0))
+    assert cli.main([str(run_dir)]) == 0
+    written = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert written["reference_arm"] == "raw_history"
+    assert "raw_history" in capsys.readouterr().out
