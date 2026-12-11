@@ -4,7 +4,7 @@
   "source": {
     "corpus": "corpus.json",
     "rubric": "rubric.json",
-    "corpus_sha256": "4f13df6e36cfadb3814cad628ecb3928669a090928e9b692fcfb7b7a400b487d"
+    "corpus_sha256": "98160bb37b2ba49c2cfdf9de89855bac4a21c339531adbd5ca4dd974c22d7468"
   },
   "scenarios": [
     {

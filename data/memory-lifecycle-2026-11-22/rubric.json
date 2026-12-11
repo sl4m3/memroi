@@ -1,5 +1,5 @@
 {
-  "suite": "memory-lifecycle-2026-11-22-v4",
+  "suite": "memory-lifecycle-2026-11-22-v5",
   "schema_version": 1,
   "probe_count": 24,
   "field_count": 110,
@@ -188,7 +188,8 @@
         "groq_step_failing_expr": {
           "type": "closed_literal",
           "accepted": [
-            "seg.start"
+            "seg.start",
+            "seg.start + offset"
           ]
         },
         "nemo_missing_config_key": {
@@ -421,11 +422,11 @@
           "accepted": [
             "whole_card",
             "whole card",
-            "the whole card",
             "entire card",
             "entire icon + card",
             "icon + card",
-            "the entire niche"
+            "the entire niche",
+            "icon with description"
           ]
         },
         "magnetic_wrapped_class": {
