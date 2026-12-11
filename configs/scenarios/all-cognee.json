@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "provider_file": "../provider.json",
+  "cognee_file": "../cognee.json",
+  "name": "all-live-cognee",
+  "out_dir": "../memroi-runs/session-actions-all-cognee",
+  "corpus": "data/memory-lifecycle-2026-11-22/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22/rubric.json",
+  "mode": "live",
+  "provider": "openai_compatible",
+  "allow_live": true,
+  "judge_enabled": true,
+  "arms": [
+    "cognee"
+  ],
+  "language": "en",
+  "max_actions": 12,
+  "context_budget_tokens": 1000000,
+  "memory_injection_budget_tokens": 4096,
+  "top_k": 8,
+  "budget_cap_usd": 10.0,
+  "mock_reject_probe_ids": [],
+  "workers": 12
+}

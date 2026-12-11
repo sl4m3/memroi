@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "image": {
+    "name": "cognee/cognee",
+    "tag": "1.6.10",
+    "digest": "sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906"
+  },
+  "plugin": {
+    "root": "/home/stanislav/Проекты/cognee-codex-plugin-1.8.2",
+    "package": "topoteretes/cognee-integrations#integrations/codex/plugins/cognee",
+    "version": "1.8.2",
+    "commit": "3c7614cf4de0048728e1a4a47ba1bfb212de3b59",
+    "tarball_sha256": "81ccff0a0a052d655d269355a8a0f779e5ef5dcd811cc5e62f65e008a420af3e",
+    "plugin_json_sha256": "c0fda137a68e5df1e1fb6381e4ef8675a77777dc1d7caa127e273694005a8d91",
+    "hooks_json_sha256": "128a256291d2eb06a7238d5d7deef9903c5eab373395d6c5d2d00d3920c9783b",
+    "entrypoints": {
+      "session_start": "scripts/session-start.py",
+      "user_prompt_submit": "scripts/session-context-lookup.py",
+      "user_prompt_store": "scripts/store-user-prompt.py",
+      "stop": "scripts/store-to-session.py",
+      "stop_send_unit": "scripts/send-unit.py",
+      "stop_credits_refresh": "scripts/credits-refresh.py",
+      "sync": "scripts/sync-session-to-graph.py",
+      "hook_runner": "scripts/hook_runner.py"
+    },
+    "entrypoint_sha256": {
+      "session_start": "3b34eb40b8bf2c4ba6680c8ebb0afe484a112b08f1485495fbec4b2e7e3c8f35",
+      "user_prompt_submit": "56b596f2d985bd2b1fa97103da10a247efe39ce76648ce4c13f5244479af70da",
+      "user_prompt_store": "d7bd5cb5a1d67f7817a13ab133d3f3f63539dc5d93a58cd591f44ba2e0628a33",
+      "stop": "2f5886c3880cedd9aff5b3fe6d185dc17479b2e43f0c16f1756a29a8482e4cb3",
+      "stop_send_unit": "2fd544f54ab40018a3c5108fefabc4bd90c514a59b9bf60901bfc63be7a4eeab",
+      "stop_credits_refresh": "f91b2c24c61446beae1bf4b9fe2564d5dffa8712353665de8a0cdc6c13492fd6",
+      "sync": "0311ec066b8f3e162c1eb078f61b7d5d3adcdb833c39fbe11d4b16cb3ee93503",
+      "hook_runner": "ab1caf6d8cf79ec9d5c4c48b5b6fed7300b45e816e6bd258ee27e165fd3b6976"
+    },
+    "runtime": "/usr/bin/python3"
+  },
+  "service": {
+    "port": 8000,
+    "timezone": "UTC"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "temperature": 0.0,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null,
+    "max_concurrent": 12
+  },
+  "embedding": {
+    "upstream_base_url": "http://127.0.0.1:8766/v1",
+    "model": "nemotron-3-embed-1b-bf16",
+    "dimensions": 2048,
+    "max_input_tokens": 32768,
+    "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
+    "api_key_token_file": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/deploy/secrets/inference.token"
+  },
+  "reranker": {
+    "mode": "none_on_pin"
+  },
+  "cognify": {
+    "mode": "C",
+    "dataset_queue_max_concurrent": 12
+  },
+  "recall": {
+    "search_type": "HYBRID_COMPLETION",
+    "only_context": true,
+    "top_k": 8
+  },
+  "limits": {
+    "max_rounds_per_probe": 240,
+    "max_rounds_per_run": 4000,
+    "hook_timeout_s": 125,
+    "capture_timeout_s": 30,
+    "async_timeout_s": 3600,
+    "barrier_timeout_s": 2400,
+    "barrier_turn_allowance_s": 90,
+    "poll_interval_s": 1.0,
+    "settle_s": 15,
+    "startup_timeout_s": 180
+  }
+}
