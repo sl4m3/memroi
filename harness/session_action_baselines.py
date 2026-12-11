@@ -2021,6 +2021,15 @@ def build_manifest(
         manifest["cognee"] = (
             dict(cognee_block) if isinstance(cognee_block, Mapping) else {}
         )
+    if config.get("claude_mem_file_sha256"):
+        manifest["claude_mem_file_sha256"] = str(config["claude_mem_file_sha256"])
+        manifest["claude_mem_config_digest"] = str(
+            config.get("claude_mem_config_digest") or ""
+        )
+        claude_mem_block = config.get("claude_mem")
+        manifest["claude_mem"] = (
+            dict(claude_mem_block) if isinstance(claude_mem_block, Mapping) else {}
+        )
     if config.get("judge_enabled"):
         from .session_action_judge import judge_manifest_block
 
@@ -2202,7 +2211,7 @@ def aggregate_metrics(
         metrics["memory_extraction"] = dict(memory_stats)
         metrics["costs"]["memory_cost_status"] = "unmetered_calls_capped"
     if (
-        arm in ("reme", "hindsight", "cognee", "ledgermind")
+        arm in ("reme", "hindsight", "cognee", "ledgermind", "claude_mem")
         and memory_stats is not None
     ):
         # Additive reme split (finding F4): the guard's spent USD

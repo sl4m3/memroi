@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "package": {
+    "name": "claude-mem",
+    "version": "17.3.5",
+    "license": "Apache-2.0",
+    "tarball_sha256": "430e03e7b0f57a3ec1433172e077d9c5019229913ec2ac2b6651e23706514e7c",
+    "root": "${CLAUDE_MEM_PLUGIN_ROOT:-~/.cache/memroi/claude-mem-17.3.5/package/plugin}",
+    "file_sha256": {
+      "scripts/worker-service.cjs": "f46379a80706fbeed6c7e1d648518c29fd9ff2b10095e69f8e1f5fce2c499420",
+      "scripts/bun-runner.js": "9fd93810b26722462a912ae9e608846950b96f7f193d11b6957b45939b921c12",
+      "hooks/codex-hooks.json": "5d8f07171b7895799028692ae3f05aa6063271ea32614f1e87f36914bc8615d0"
+    }
+  },
+  "runtime": {
+    "node": "${MEMROI_NODE:-node}"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": null
+  },
+  "settings": {
+    "CLAUDE_MEM_CHROMA_ENABLED": "false"
+  },
+  "limits": {
+    "max_hook_events_per_family": 600,
+    "max_hook_events_per_run": 3000,
+    "barrier_timeout_s": 2400,
+    "poll_interval_s": 2.0,
+    "settle_polls": 3,
+    "worker_start_timeout_s": 120,
+    "status_timeout_s": 10
+  }
+}

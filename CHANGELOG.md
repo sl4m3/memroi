@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **New arm `claude_mem`:** claude-mem 17.3.5 (thedotmack/claude-mem,
+  npm `claude-mem`, Apache-2.0) run the way it runs under Codex: the
+  recorded sessions are replayed through its own Codex hooks
+  (SessionStart, UserPromptSubmit, PostToolUse, Stop) against a local
+  claude-mem worker per scenario; its observer LLM writes observations and
+  summaries; a probe reads the SessionStart context of a fresh session,
+  packed into the shared 4096-token budget. Observer calls go through a
+  per-family metering route with the run's `memory_reasoning_effort`.
+  Package and plugin files are pinned by sha256. Deviations are listed in
+  the manifest and in `docs/CLAUDE_MEM.md`.
 - **Real message times for every arm:** history messages carry the
   recorded source time from the corpus. `raw_history` shows a `time`
   field, `sqlite_fts5` shows the time on each recalled row (not indexed),

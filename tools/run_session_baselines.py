@@ -12,6 +12,7 @@ import argparse
 import dataclasses
 import inspect
 import json
+import re
 import os
 import sys
 import threading
@@ -103,6 +104,14 @@ from harness.cognee_backend import (  # noqa: E402
     validate_cognee_config,
 )
 from harness.cognee_server import CogneeServer  # noqa: E402
+from harness.claude_mem_backend import (  # noqa: E402
+    CLAUDE_MEM_INGEST_FORMAT,
+    CLAUDE_MEM_RENDER_DEVIATION,
+    CLAUDE_MEM_VERSION,
+    ClaudeMemBackend,
+    resolve_claude_mem_secret,
+    validate_claude_mem_config,
+)
 from harness.reme_server import RemeShardServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
@@ -128,6 +137,7 @@ VALID_ARMS = (
     "reme",
     "hindsight",
     "cognee",
+    "claude_mem",
 )
 LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
@@ -223,6 +233,11 @@ DEFAULTS: dict[str, Any] = {
     "cognee_image_digest": "",
     "cognee": {},
     "_cognee_config": None,
+    "claude_mem_file": None,
+    "claude_mem_file_sha256": "",
+    "claude_mem_config_digest": "",
+    "claude_mem": {},
+    "_claude_mem_config": None,
 }
 
 
@@ -740,6 +755,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "detached plugin watchers (exit/idle) are terminated at backend close so no post-run improve fires after the server closes",
             ],
         }
+    _load_claude_mem_overlay(config, overlay, path)
     # Semantic-judge settings are measured run configuration, read only
     # from the scenario overlay (same pattern as hooks_file/mem0_file):
     # judge_* keys in the provider file are deliberately ignored, so
@@ -981,6 +997,20 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "hook entrypoints and inference services); offline is "
                 "allowed only with a test _cognee_server_factory or "
                 "_cognee_backend_factory seam"
+            )
+    if "claude_mem" in config["arms"]:
+        if not config.get("_claude_mem_config"):
+            raise SessionActionError(
+                "claude_mem arm requires claude_mem_file with a resolvable "
+                "claude_mem config"
+            )
+        if config["mode"] == "offline" and not config.get(
+            "_claude_mem_backend_factory"
+        ):
+            raise SessionActionError(
+                "claude_mem arm requires live mode (local claude-mem worker, "
+                "its Codex hooks and inference services); offline is allowed "
+                "only with a test _claude_mem_backend_factory seam"
             )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
@@ -2995,6 +3025,8 @@ def _aggregate_memory_stats(
         return _aggregate_hindsight_stats(config, arm_memory_stats)
     if arm == "cognee":
         return _aggregate_cognee_stats(config, arm_memory_stats)
+    if arm == "claude_mem":
+        return _aggregate_claude_mem_stats(config, arm_memory_stats)
     resolved_mem0 = config["_mem0_config"]
 
     def total(key: str) -> int:
@@ -3366,6 +3398,19 @@ def run_arm(
             proxy_limiter=proxy_limiter,
             gateway=gateway,
         )
+    if arm == "claude_mem":
+        return _run_claude_mem_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
     if _workers_of(config) > 1:
         return _run_arm_parallel(
             config,
@@ -3607,6 +3652,19 @@ def _run_arm_parallel(
         )
     if arm == "cognee":
         return _run_cognee_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "claude_mem":
+        return _run_claude_mem_family_parallel(
             config,
             arm,
             jobs,
@@ -4859,6 +4917,474 @@ def _cognee_recall(backend: Any, query: str, probe_id: str) -> Any:
     return recall(query)
 
 
+# ---------------------------------------------------------------------------
+# claude-mem arm (thedotmack/claude-mem, its own Codex hooks and local
+# worker; see harness/claude_mem_backend.py for what is the developer's)
+# ---------------------------------------------------------------------------
+
+
+def _load_claude_mem_overlay(
+    config: dict[str, Any], overlay: Mapping[str, Any], path: str | Path
+) -> None:
+    """Resolve ``claude_mem_file`` from the scenario overlay (sidecar pattern).
+
+    Secret values are never stored: only env names / token-file refs.
+    ``llm.model``/``llm.base_url`` null resolve to the run's provider
+    model and endpoint as loaded here, before live egress routing
+    rewrites ``base_url`` to the runner route.
+    """
+
+    config["claude_mem_file"] = overlay.get("claude_mem_file")
+    config["claude_mem_file_sha256"] = ""
+    config["claude_mem_config_digest"] = ""
+    config["claude_mem"] = {}
+    config.pop("_claude_mem_config", None)
+    ref = config["claude_mem_file"]
+    if ref is None:
+        return
+    if not isinstance(ref, str) or not ref.strip():
+        raise SessionActionError("claude_mem_file must be a non-empty string")
+    cm_path = _resolve_sidecar_file(ref, path, "claude_mem_file")
+    resolved = validate_claude_mem_config(
+        load_json(cm_path),
+        run_base_url=str(config.get("base_url") or "") or None,
+        run_model=str(config.get("model") or "") or None,
+    )
+    config["_claude_mem_config"] = resolved
+    config["claude_mem_file_sha256"] = digest_file(cm_path)
+    config["claude_mem_config_digest"] = digest_json(resolved.redacted_dict())
+    config["claude_mem"] = {
+        "render_deviation": CLAUDE_MEM_RENDER_DEVIATION,
+        "ingest_format": CLAUDE_MEM_INGEST_FORMAT,
+        "package": {
+            "name": "claude-mem",
+            "version": CLAUDE_MEM_VERSION,
+            "source": "npm",
+            "license": resolved.license,
+            "tarball_sha256": resolved.tarball_sha256,
+            "file_sha256": dict(sorted(resolved.file_sha256.items())),
+        },
+        "integration": "codex hooks (plugin/hooks/codex-hooks.json)",
+        "probe_read_path": "SessionStart additionalContext of a fresh Codex session",
+        "part2_format": "clean_split",
+        "topology": "one_worker_and_data_dir_per_family",
+        "settings": dict(sorted(resolved.settings.items())),
+        "metering": {
+            "status": "metered_proxy",
+            "llm_model": resolved.llm_model,
+            "rates_usd_per_million": _cognee_rates(config),
+        },
+        "deviations": [
+            "replay of the recorded session through the shipped Codex hooks: "
+            "SessionStart(startup) once per family session, UserPromptSubmit per "
+            "user message, PostToolUse per recorded tool call paired with its "
+            "recorded result (Hermes tool names verbatim), Stop with the "
+            "assistant's final text at each turn end; PreToolUse (file-context) "
+            "is not fired (it only injects file history into a live agent)",
+            "hooks accept no timestamps: claude-mem stamps events with its own "
+            "clock, so dates in its context index are run-time dates",
+            "hook command = the final line of the registered command (node "
+            "scripts/bun-runner.js scripts/worker-service.cjs hook codex <event>); "
+            "the registered /bin/sh wrapper only locates the plugin under ~/.claude",
+            "probe read = SessionStart additionalContext of a fresh Codex session "
+            "in the same project (read-only; checked by row counts), split into "
+            "lines and packed whole into the shared memory budget; no "
+            "UserPromptSubmit for the probe (it would store the probe question)",
+            "no claude-mem MCP tools (search/timeline/get_observations) and no "
+            "mem-search skill for the probe agent: every memroi arm is recall-only; "
+            "the index lists observation titles, full observations are normally "
+            "fetched through those tools",
+            "CLAUDE_MEM_CHROMA_ENABLED=false: Chroma backs only MCP search and "
+            "semantic injection (off by default), neither reaches the probe; on "
+            "would download chroma-mcp at run time",
+            "telemetry off (DO_NOT_TRACK=1, CLAUDE_MEM_TELEMETRY=0)",
+            "observer LLM = openai-compatible provider pointed at the family "
+            "metering route (run model and endpoint); the route sets the run's "
+            "memory_reasoning_effort; claude-mem's streaming request is refused "
+            "by the meter and its own non-streaming fallback is used",
+            "one local claude-mem install (HOME, data dir, worker port) per family",
+        ],
+    }
+
+
+def _claude_mem_planned_stages(jobs: list[dict[str, Any]]) -> int:
+    families = _scenario_families(jobs, part2_full_round=False)
+    return sum(len(family["entries"]) for family in families)
+
+
+def claude_mem_work_root(config: Mapping[str, Any]) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "claude_mem_work"
+
+
+def _claude_mem_route_name(scenario_id: str) -> str:
+    return "claude-mem-" + re.sub(r"[^A-Za-z0-9_-]+", "_", str(scenario_id))
+
+
+def _make_claude_mem_family_meter(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    llm_key: str,
+    limiter: Any | None,
+    gateway: Any | None,
+) -> MeteringProxy:
+    """One metering proxy per family (exact per-family accounting).
+
+    The worker only ever sees this proxy's per-start client key; the
+    real upstream key stays in the proxy.
+    """
+
+    resolved = config["_claude_mem_config"]
+    route = _claude_mem_route_name(scenario_id)
+    proxy = MeteringProxy(
+        upstream_llm_base_url=resolved.llm_base_url,
+        upstream_embedding_base_url="",
+        llm_api_key=llm_key,
+        embedding_api_key="",
+        rates=_cognee_rates(config),
+        ledger_path=_egress_ledger_path(config, route),
+        limiter=limiter,
+        embedded=gateway is not None,
+        reasoning_effort=config.get("memory_reasoning_effort"),
+        reasoning_style=reasoning_style(resolved.llm_base_url),
+    )
+    if gateway is not None:
+        gateway.register_route(route, proxy)
+    else:
+        proxy.start()
+    return proxy
+
+
+def _aggregate_claude_mem_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_claude_mem_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def last_per_family(key: str) -> int:
+        latest: dict[str, int] = {}
+        for row in arm_memory_stats:
+            sid = str(row.get("scenario_id") or "")
+            latest[sid] = max(latest.get(sid, 0), int(row.get(key) or 0))
+        return sum(latest.values())
+
+    family_errors = [
+        {
+            "scenario_id": str(row.get("scenario_id") or row.get("probe_id") or ""),
+            "error": str(row["error"]),
+        }
+        for row in arm_memory_stats
+        if row.get("error")
+    ]
+    return {
+        "stages": total("stages"),
+        "rounds": total("rounds"),
+        "messages": total("messages"),
+        "session_starts": total("session_starts"),
+        "user_prompts": total("user_prompts"),
+        "tool_uses": total("tool_uses"),
+        "stops": total("stops"),
+        "orphan_tool_results": total("orphan_tool_results"),
+        "unanswered_tool_calls": total("unanswered_tool_calls"),
+        "skipped_messages": total("skipped_messages"),
+        "hook_calls": total("hook_calls"),
+        "hook_failures": total("hook_failures"),
+        "probe_reads": total("probe_reads"),
+        "barrier_waits": total("barrier_waits"),
+        "observations": last_per_family("observations"),
+        "summaries": last_per_family("summaries"),
+        "extraction_calls": total("observer_calls"),
+        "extraction_prompt_tokens": total("observer_prompt_tokens"),
+        "extraction_completion_tokens": total("observer_completion_tokens"),
+        "extraction_cached_tokens": total("observer_cached_tokens"),
+        "extraction_cost_usd": sum(
+            float(row.get("observer_cost_usd") or 0.0) for row in arm_memory_stats
+        ),
+        "rejected_stream_calls": total("rejected_stream_calls"),
+        "mcp_tool_calls": 0,
+        "metering_complete": all(
+            bool(row.get("metering_complete")) for row in arm_memory_stats
+        ),
+        "family_errors": family_errors,
+        "caps": {
+            "max_hook_events_per_family": resolved.max_hook_events_per_family,
+            "max_hook_events_per_run": resolved.max_hook_events_per_run,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
+
+
+def _run_claude_mem_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Continuous family claude-mem execution (one install per scenario).
+
+    Same shape and failure semantics as the other family paths: stage
+    segments are replayed once through ``ingest_rounds`` (its return is
+    the stage barrier), the probe only reads through ``recall``; an
+    ingest failure poisons the rest of the family, a recall failure
+    marks only that probe ``memory_error``, agent ``ProviderError``
+    never poisons. Each family owns one metering proxy (gateway route
+    ``claude-mem-<scenario>`` in live mode, sharing the run's egress
+    bucket) so the observer LLM's spend settles exactly into the guard.
+    """
+
+    resolved = config["_claude_mem_config"]
+    workers = _workers_of(config)
+    families = _scenario_families(jobs, part2_full_round=False)
+    run_counter: dict[str, int] = {"events": 0}
+    run_lock = threading.Lock()
+    run_token = uuid.uuid4().hex[:8]
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    meter_limiter = proxy_limiter if proxy_limiter is not None else limiter
+    test_factory = config.get("_claude_mem_backend_factory")
+    work_root = claude_mem_work_root(config) / run_token
+    secret: str | None = None
+
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+
+    def make_backend(scenario_id: str) -> tuple[Any, Any]:
+        nonlocal secret
+        common: dict[str, Any] = {
+            "scenario_id": scenario_id,
+            "budget_tokens": config["memory_injection_budget_tokens"],
+            "run_token": run_token,
+            "work_root": work_root,
+            "memory_reasoning_effort": config.get("memory_reasoning_effort"),
+            "run_counter": run_counter,
+            "run_lock": run_lock,
+            "guard": guard,
+        }
+        if test_factory is not None:
+            backend = test_factory(resolved, **common)
+            return backend, getattr(backend, "meter", None)
+        if secret is None:
+            secret = resolve_claude_mem_secret(resolved)
+        meter = _make_claude_mem_family_meter(
+            config,
+            scenario_id,
+            llm_key=secret,
+            limiter=meter_limiter,
+            gateway=gateway,
+        )
+        backend = ClaudeMemBackend(
+            resolved,
+            llm_base_url=str(meter.host_base_url),
+            llm_api_key=str(meter.client_api_key),
+            meter=meter,
+            **common,
+        )
+        return backend, meter
+
+    def stage_row(backend: Any, before: dict[str, Any], job: Mapping[str, Any]) -> dict[str, Any]:
+        row = backend.stats_delta(before)
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any], backend: Any
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        scenario_id = str(family["scenario_id"])
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if isinstance(poison_exc, ContextOverflow):
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        assert isinstance(poison_exc, MemoryBackendError)
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except (MemoryBackendError, ContextOverflow) as exc:
+                    trace = (
+                        _empty_overflow_trace(job, arm, exc)
+                        if isinstance(exc, ContextOverflow)
+                        else _memory_error_trace(job, arm, exc)
+                    )
+                    out[index] = (
+                        _attach_hook_events(trace, dispatcher),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = backend.recall(query)
+                except (MemoryBackendError, ContextOverflow) as exc:
+                    trace = (
+                        _empty_overflow_trace(job, arm, exc)
+                        if isinstance(exc, ContextOverflow)
+                        else _memory_error_trace(job, arm, exc)
+                    )
+                    out[index] = (
+                        _attach_hook_events(trace, dispatcher),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(
+                            _provider_error_trace(job, arm, exc), dispatcher
+                        ),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            backend.close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    prepared: dict[str, Any] = {}
+    meters: list[Any] = []
+    try:
+        # Fail-fast prepare: every family's install (pinned plugin files,
+        # worker start and health, version check) comes up before the
+        # pool, so setup failures abort the run before any spend.
+        for family in families:
+            scenario_id = str(family["scenario_id"])
+            backend, meter = make_backend(scenario_id)
+            if meter is not None and test_factory is None:
+                meters.append(meter)
+            prepared[scenario_id] = backend
+            backend.prepare()
+        if isinstance(config.get("claude_mem"), dict):
+            config["claude_mem"]["continuous"] = {  # type: ignore[index]
+                "families": [str(family["scenario_id"]) for family in families],
+                "stages_planned": _claude_mem_planned_stages(jobs),
+                "run_token": run_token,
+            }
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [
+                pool.submit(
+                    process_family, family, prepared.pop(str(family["scenario_id"]))
+                )
+                for family in families
+            ]
+            for future in as_completed(futures):
+                results.update(future.result())
+    finally:
+        for backend in prepared.values():
+            try:
+                backend.close()
+            except Exception:
+                pass
+        prepared.clear()
+        for meter in meters:
+            stop = getattr(meter, "stop", None)
+            if callable(stop) and gateway is None:
+                try:
+                    stop()
+                except Exception:
+                    pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
 def _run_cognee_family_parallel(
     config: Mapping[str, Any],
     arm: str,
@@ -5661,6 +6187,12 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             derived_calls += sum(
                 int(row["rounds_planned"]) for row in cognee_family_rows
             )
+        # claude-mem reserves one guard call per replayed stage.
+        if (
+            "claude_mem" in config["arms"]
+            and config.get("_claude_mem_config") is not None
+        ):
+            derived_calls += _claude_mem_planned_stages(jobs)
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):
             derived_calls += len(jobs)
