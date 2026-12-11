@@ -325,6 +325,12 @@ class RemeShardServer:
             "      parameters:",
             f"        max_tokens: {int(cfg.llm_max_tokens)}",
             f"        temperature: {float(cfg.llm_temperature)}",
+            # The plugin's scheduled execute_dream is driven by the
+            # backend at each probe barrier (REME_DREAM_DEVIATION); the
+            # service's own wall-clock dream cron must not fire mid-run.
+            "jobs:",
+            "  dream_cron:",
+            "    enabled: false",
         ]
         path = family_root / "reme-service.yaml"
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")

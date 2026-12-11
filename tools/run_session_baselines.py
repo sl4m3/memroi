@@ -79,6 +79,7 @@ from harness.ledgermind_backend import (  # noqa: E402
 from harness.ledgermind_server import LedgerMindLocalServer  # noqa: E402
 from harness.metering_proxy import GatewayProxy, MeteringProxy  # noqa: E402
 from harness.reme_backend import (  # noqa: E402
+    REME_DREAM_DEVIATION,
     REME_INGEST_FORMAT,
     REME_RENDER_DEVIATION,
     RemeBackend,
@@ -509,8 +510,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "embedding_cost_usd_per_million": 0.0,
             },
             "deviations": [
-                "searchLimit=8 (plugin default 5), parity with top_k=8",
-                "autoMemoryInterval=1: host submits rounds one by one through the hook without waiting for agent processing (detached async Stop; rounds are not glued into batches and the host does not serialize processing — the service/core processes as the product does, asynchronously); stage barrier force-flushes via native SessionStart and waits for queue receipts",
+                "searchLimit=5 and autoMemoryInterval=5: the plugin defaults (reme_config.DEFAULTS); the stage barrier force-flushes the rest via native SessionStart and waits for queue receipts",
+                REME_DREAM_DEVIATION,
                 "timezone=UTC in plugin config and service TZ (plugin default Asia/Shanghai)",
                 "UserPromptSubmit fired during seeding replay; additionalContext discarded",
                 "probe-fork uses recall-only plugin config (autoMemoryEnabled=false, autoRecall=true) and no Stop",
