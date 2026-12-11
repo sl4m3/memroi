@@ -17,9 +17,10 @@
   agent memory tools any more; the generic `memory_tools` seam in the probe
   loop and claude-mem's MCP search tools are removed (memroi measures only
   what a memory injects on its own). ReMe runs Auto Dream once per
-  transcript day a stage spans, in day order, as ReMe's own LongMemEval
-  runner does. The mem0 `codex_plugin` profile follows the plugin's own
-  query guards (skip under 20 characters, cut at 6000). Stale deviation
+  transcript day, deduped across stages for the whole family run and
+  in day order, as ReMe's own LongMemEval runner does. The mem0
+  `codex_plugin` profile follows the plugin's own query guards (skip
+  under 20 characters, cut at 6000). Stale deviation
   texts for LedgerMind and Memobase corrected; Hindsight's reranker
   endpoint takes `MEMROI_RERANKER_URL` like LedgerMind's; a race in the
   claude-mem stray-reaper test is fixed.

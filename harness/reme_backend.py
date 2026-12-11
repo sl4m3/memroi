@@ -613,6 +613,35 @@ def _rollout_last_ts(records: Sequence[Mapping[str, Any]]) -> float | None:
     return None
 
 
+def _rollout_days(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    """UTC days of rendered rows, in order, first occurrence wins.
+
+    Rows carry the messages' real timestamps clamped forward by the
+    history floor (see ``render_codex_rollout``), so a segment crossing
+    midnight contributes both days while the order stays monotonic and
+    the PR#8 floor semantics are preserved.
+    """
+
+    from datetime import datetime
+
+    days: list[str] = []
+    seen: set[str] = set()
+    for record in records:
+        stamp = record.get("timestamp") if isinstance(record, Mapping) else None
+        if not isinstance(stamp, str) or not stamp:
+            continue
+        try:
+            day = (
+                datetime.fromisoformat(stamp.replace("Z", "+00:00")).date().isoformat()
+            )
+        except ValueError:
+            continue
+        if day not in seen:
+            seen.add(day)
+            days.append(day)
+    return days
+
+
 def build_codex_transcript(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -802,19 +831,21 @@ REME_PLUGIN_AUTO_MEMORY_INTERVAL = 5
 # Auto Dream: the plugin's MCP runtime calls the service's ``auto_dream``
 # tool once a day (dreamCron "0 23 * * *" in the plugin timezone) through
 # ``reme_runtime.execute_dream``; ReMe's own LongMemEval runner dreams at
-# every day change and once more before the questions. A benchmark run
+# every day change and once more before the questions, deduping dream
+# dates for the whole item (``dream_dates_triggered``). A benchmark run
 # never reaches the wall-clock 23:00 of the history's day, so the arm runs
 # the plugin's own ``execute_dream`` (scheduled origin) at each probe
-# barrier, once for every transcript day the stage wrote, in day order
-# (as the LongMemEval runner dreams at every day change): the nightly
-# consolidation has happened before the user comes back with a question.
-# The service's own ``dream_cron`` is switched off so no wall-clock run
-# can fire in the middle of a run.
+# barrier, once for every transcript day not yet dreamed in this run, in
+# day order: the nightly consolidation has happened before the user
+# comes back with a question, and a day already dreamed in an earlier
+# stage never dreams again. The service's own ``dream_cron`` is switched
+# off so no wall-clock run can fire in the middle of a run.
 REME_DREAM_DEVIATION = (
     "auto_dream: the plugin's execute_dream (origin=scheduled) runs at each "
-    "probe barrier once per transcript day the stage wrote, in day order "
-    "(ReMe's LongMemEval runner dreams at every day change), instead of at "
-    "23:00 wall clock; "
+    "probe barrier once per transcript day not yet dreamed in this run, "
+    "in day order, never twice for the same day (ReMe's LongMemEval "
+    "runner dreams at every day change and dedupes dream_dates_triggered "
+    "for the whole item), instead of at 23:00 wall clock; "
     "service jobs.dream_cron is disabled so the schedule is deterministic"
 )
 _DREAM_SNIPPET = (
@@ -919,6 +950,11 @@ class RemeBackend:
         self.server = server
         self._hook_runner = hook_runner
         self._dream_seq = 0
+        # Dream days already run in this backend instance (whole family
+        # run), mirroring the LongMemEval runner's item-wide
+        # ``dream_dates_triggered`` set: a day written by two stages
+        # dreams exactly once.
+        self._dream_done_days: set[str] = set()
         self.run_token = run_token or uuid.uuid4().hex[:8]
         self._run_counter: dict[str, Any] = (
             run_counter if run_counter is not None else {"rounds": 0}
@@ -1502,9 +1538,11 @@ class RemeBackend:
         attempted_complete = 0
         stage_turn_ids: list[str] = []
         # Transcript days this stage wrote, in order: Auto Dream runs once
-        # per day, as ReMe's own LongMemEval runner dreams at every day
-        # change (a stage can span more days than the service's scan_days
-        # window, so one dream for the last day would miss earlier days).
+        # per day per run (deduped across stages in ``_dream_done_days``),
+        # as ReMe's own LongMemEval runner dreams at every day change (a
+        # stage can span more days than the service's scan_days window, so
+        # one dream for the last day would miss earlier days; a segment
+        # crossing midnight contributes both days).
         stage_days: list[str] = []
         for record in records:
             turn_id = str(record["round_id"])
@@ -1542,9 +1580,13 @@ class RemeBackend:
             if not user_text:
                 self._stats.segments_incomplete += 1
                 continue
-            day = self._transcript_day()
-            if not stage_days or stage_days[-1] != day:
-                stage_days.append(day)
+            # Every distinct day this segment's rendered rows carry, in
+            # order (a midnight-crossing segment yields both days);
+            # fall back to the last-row day when rows carry no stamps.
+            segment_days = _rollout_days(built) or [self._transcript_day()]
+            for day in segment_days:
+                if not stage_days or stage_days[-1] != day:
+                    stage_days.append(day)
             self._claim_round_slot()
             # Native host order (analysis §3.1): UserPromptSubmit fires
             # for every seeded prompt; its additionalContext is
@@ -1626,6 +1668,11 @@ class RemeBackend:
                 stage_turn_ids=stage_turn_ids,
             )
             for day in stage_days or [self._transcript_day()]:
+                if day in self._dream_done_days:
+                    # Already dreamed in an earlier stage of this run:
+                    # the duplicate day generates no dream work and the
+                    # barrier semantics are unchanged.
+                    continue
                 dream_before = self._proxy_snapshot()
                 self._run_auto_dream(day)
                 # Digest nodes written by the dream are indexed
@@ -1653,9 +1700,18 @@ class RemeBackend:
         return datetime.fromtimestamp(last, tz=timezone.utc).date().isoformat()
 
     def _run_auto_dream(self, day: str | None = None) -> None:
-        """Run the plugin's own scheduled consolidation (see REME_DREAM_DEVIATION)."""
+        """Run the plugin's own scheduled consolidation (see REME_DREAM_DEVIATION).
+
+        Each calendar day dreams at most once per backend instance
+        (mirroring the LongMemEval runner's ``dream_dates_triggered``):
+        the day is recorded before the run, so a failed dream is
+        counted in the stats but never retried for the same day.
+        """
 
         day = day or self._transcript_day()
+        if day in self._dream_done_days:
+            return
+        self._dream_done_days.add(day)
         plugin_dir = self.config.resolved_hook_script_path().parent.parent
         self._dream_seq += 1
         argv = [

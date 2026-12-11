@@ -1362,13 +1362,15 @@ def test_auto_dream_runs_plugin_execute_dream_at_barrier(tmp_path, monkeypatch):
     backend.ingest_rounds([complete_segment("E2-r1")])
     backend.ingest_rounds([complete_segment("E2-r2")])
     runs = [json.loads(line) for line in dream_log.read_text().splitlines()]
-    assert len(runs) == 2
+    # Both stages wrote the same (unstamped, tick-clock) day: the
+    # instance-level dedup dreams it exactly once, at the first stage's
+    # barrier; the second stage's duplicate day generates no dream.
+    assert len(runs) == 1
     assert all(run["origin"] == "scheduled" for run in runs)
     assert runs[0]["date"] == backend._transcript_day()
-    assert runs[0]["scheduled_at"] != runs[1]["scheduled_at"]
     assert runs[0]["home"] == str(backend._seed_home)
     stats = backend.stats()
-    assert stats["dream_runs"] == 2
+    assert stats["dream_runs"] == 1
     assert stats["dream_failures"] == 0
 
 
@@ -1393,6 +1395,46 @@ def test_auto_dream_runs_once_per_day_a_stage_spans(tmp_path, monkeypatch):
     assert [run["date"] for run in runs] == ["2026-06-27", "2026-07-04"]
     assert len({run["scheduled_at"] for run in runs}) == 2
     assert backend.stats()["dream_runs"] == 2
+
+
+def test_auto_dream_once_per_day_across_successive_stages(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    hook = _plugin_layout(tmp_path)
+    dream_log = tmp_path / "dreams.jsonl"
+    monkeypatch.setenv("FAKE_REME_DREAM_LOG", str(dream_log))
+    backend, _server, _rec, _counters = make_backend(tmp_path, monkeypatch, hook)
+    morning = datetime(2026, 6, 27, 10, 0, tzinfo=timezone.utc).timestamp()
+    evening = datetime(2026, 6, 27, 18, 0, tzinfo=timezone.utc).timestamp()
+    next_day = datetime(2026, 6, 28, 9, 0, tzinfo=timezone.utc).timestamp()
+    # One calendar day in two successive stages dreams exactly once
+    # (the LongMemEval runner's item-wide dream_dates_triggered); a
+    # later stage on a new day dreams that day once more.
+    backend.ingest_rounds([_stamped(complete_segment("E2-r1"), morning)])
+    backend.ingest_rounds([_stamped(complete_segment("E2-r2"), evening)])
+    backend.ingest_rounds([_stamped(complete_segment("E2-r3"), next_day)])
+    runs = [json.loads(line) for line in dream_log.read_text().splitlines()]
+    assert [run["date"] for run in runs] == ["2026-06-27", "2026-06-28"]
+    assert backend.stats()["dream_runs"] == 2
+    assert backend.stats()["dream_failures"] == 0
+
+
+def test_auto_dream_segment_crossing_midnight_dreams_both_days(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    hook = _plugin_layout(tmp_path)
+    dream_log = tmp_path / "dreams.jsonl"
+    monkeypatch.setenv("FAKE_REME_DREAM_LOG", str(dream_log))
+    backend, _server, _rec, _counters = make_backend(tmp_path, monkeypatch, hook)
+    # _stamped stamps message i at start + 60s*i: the user lands before
+    # midnight and the closing messages after it, so the segment spans
+    # two transcript days and both dream exactly once, in order.
+    start = datetime(2026, 6, 27, 23, 57, tzinfo=timezone.utc).timestamp()
+    backend.ingest_rounds([_stamped(complete_segment("E2-r1"), start)])
+    runs = [json.loads(line) for line in dream_log.read_text().splitlines()]
+    assert [run["date"] for run in runs] == ["2026-06-27", "2026-06-28"]
+    assert backend.stats()["dream_runs"] == 2
+    assert backend.stats()["dream_failures"] == 0
 
 
 def test_auto_dream_failure_is_counted_not_fatal(tmp_path, monkeypatch):
