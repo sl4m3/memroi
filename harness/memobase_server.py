@@ -20,8 +20,10 @@ embeddings) goes through the run's ``GatewayProxy`` on the
 autonomous use: the container gets the route URL and the proxy's dummy
 client key; real upstream credentials never leave the host process.
 The root ``ACCESS_TOKEN``, the database and the redis passwords are
-generated per run, written only to ``0600`` env files in the run's
-work directory and deleted on close.
+generated per run, written only to ``0600`` files (env files, plus a
+read-only mounted ``redis.conf`` for redis — its password never appears
+in the long-lived ``redis-server`` argv) in the run's work directory
+and deleted on close.
 """
 
 from __future__ import annotations
@@ -60,6 +62,9 @@ _DEFAULT_RATES: dict[str, float] = {
 MEMOBASE_PROXY_REQUEST_TIMEOUT_S = 180.0
 _DB_USER = "memobase"
 _DB_NAME = "memobase"
+# The redis password lives in this read-only mounted config file, never
+# in the redis-server argv (visible in host `ps` / `docker inspect`).
+_REDIS_CONF_CONTAINER_PATH = "/run/memroi/redis.conf"
 
 
 def _subprocess_docker_runner(argv: Sequence[str]) -> tuple[int, str, str]:
@@ -196,19 +201,52 @@ class MemobaseServer:
             )
         return stdout
 
-    def _write_env_file(self, name: str, values: Mapping[str, str]) -> Path:
+    def _write_secret_file(self, name: str, content: str) -> Path:
+        """Create a ``0600`` secret file atomically; any failure is loud.
+
+        ``O_CREAT|O_EXCL`` plus an ``fchmod`` on the open descriptor
+        means the file is never world-readable, even briefly, and a
+        pre-existing path (stale secret from an earlier run) fails the
+        start instead of being silently overwritten with new secrets.
+        """
+
         self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.workdir / name
-        path.write_text(
-            "".join(f"{key}={value}\n" for key, value in values.items()),
-            encoding="utf-8",
-        )
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
         self._env_files.append(path)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    fd = -1
+                    handle.write(content)
+            except BaseException:
+                if fd >= 0:
+                    os.close(fd)
+                raise
+        except OSError as exc:
+            raise SessionActionError(
+                f"memobase server: cannot write secret file {name}: {exc}"
+            ) from exc
         return path
+
+    def _write_env_file(self, name: str, values: Mapping[str, str]) -> Path:
+        return self._write_secret_file(
+            name, "".join(f"{key}={value}\n" for key, value in values.items())
+        )
+
+    def _redis_conf(self) -> str:
+        return (
+            "bind 0.0.0.0 -::1\n"
+            "protected-mode no\n"
+            "port 6379\n"
+            f"requirepass {self._redis_password}\n"
+        )
+
+    def _write_redis_conf(self) -> Path:
+        return self._write_secret_file(
+            f"mb-redis-{self._safe_token(self.run_token)}.conf", self._redis_conf()
+        )
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -271,13 +309,15 @@ class MemobaseServer:
                 "db",
                 ["--env-file", str(db_env), cfg.database.ref],
             )
+            redis_conf = self._write_redis_conf()
             self._run_container(
                 "redis",
                 [
+                    "-v",
+                    f"{redis_conf}:{_REDIS_CONF_CONTAINER_PATH}:ro",
                     cfg.redis.ref,
                     "redis-server",
-                    "--requirepass",
-                    self._redis_password,
+                    _REDIS_CONF_CONTAINER_PATH,
                 ],
             )
             self._wait_backing_services()
@@ -356,15 +396,19 @@ class MemobaseServer:
                 )
                 db_ready = code == 0
             if not redis_ready:
+                # No password in host argv or env: inside the container,
+                # redis-cli reads REDISCLI_AUTH extracted from the
+                # read-only mounted redis.conf (transient exec only).
                 code, out, _err = self._docker(
                     [
                         "docker",
                         "exec",
-                        "-e",
-                        f"REDISCLI_AUTH={self._redis_password}",
                         self._name("redis"),
-                        "redis-cli",
-                        "ping",
+                        "sh",
+                        "-c",
+                        'REDISCLI_AUTH=$(sed -n "s/^requirepass //p" '
+                        f"{_REDIS_CONF_CONTAINER_PATH}); "
+                        "export REDISCLI_AUTH; exec redis-cli ping",
                     ]
                 )
                 redis_ready = code == 0 and "PONG" in (out or "")

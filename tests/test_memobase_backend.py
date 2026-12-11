@@ -445,6 +445,10 @@ class RecordingDocker:
             self.env_snapshots[path + ":mode"] = oct(os.stat(path).st_mode & 0o777)
         if argv[:2] == ["docker", "exec"] and "redis-cli" in argv:
             return 0, "PONG\n", ""
+        if argv[:2] == ["docker", "exec"] and any(
+            "redis.conf" in a and "ping" in a for a in argv
+        ):
+            return 0, "PONG\n", ""
         return 0, "", ""
 
 
@@ -501,6 +505,12 @@ def test_server_starts_the_upstream_stack_locally_and_cleans_up(tmp_path, monkey
         assert argv[argv.index("--network") + 1] == "memroi-mb-net-t0k3n"
     api = runs[2]
     assert any(a.startswith("127.0.0.1:") for a in api)  # loopback only
+    # redis password never in any docker argv (long-lived server or exec
+    # health check): it rides only in the read-only mounted redis.conf.
+    assert not any(server._redis_password in a for c in docker.calls for a in c)
+    redis_run = runs[1]
+    assert any(a.endswith(":/run/memroi/redis.conf:ro") for a in redis_run)
+    assert redis_run[redis_run.index("redis-server") + 1] == "/run/memroi/redis.conf"
     assert server.project_url.startswith("http://127.0.0.1:")
     assert preflight[0]["dimensions"] == 2048
     assert preflight[0]["encoding_format"] == "float"
@@ -546,7 +556,19 @@ def test_server_starts_the_upstream_stack_locally_and_cleans_up(tmp_path, monkey
     ]
     assert ["docker", "network", "rm", "memroi-mb-net-t0k3n"] in docker.calls
     assert not list((tmp_path / "work").glob("*.env"))
+    assert not list((tmp_path / "work").glob("*.conf"))
     assert proxy.stopped is True
+
+
+def test_secret_file_write_is_atomic_0600_and_refuses_overwrite(tmp_path, monkeypatch):
+    server, _docker, _ = make_server(tmp_path, monkeypatch)
+    path = server._write_secret_file("mb-x-t0k3n.conf", "requirepass abc\n")
+    assert path.read_text(encoding="utf-8") == "requirepass abc\n"
+    assert oct(os.stat(path).st_mode & 0o777) == "0o600"
+    with pytest.raises(sab.SessionActionError, match="cannot write secret file"):
+        server._write_secret_file("mb-x-t0k3n.conf", "requirepass other\n")
+    assert path.read_text(encoding="utf-8") == "requirepass abc\n"
+    server.close()
 
 
 def test_server_passes_reasoning_effort_to_the_proxy(tmp_path, monkeypatch):
