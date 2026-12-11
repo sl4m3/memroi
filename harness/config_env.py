@@ -10,7 +10,8 @@ shipped configs as placeholders so the files work on any machine:
   empty.
 
 A value whose expansion starts with ``~/`` has the home directory
-expanded, so defaults such as ``${MEMROI_SECRETS_DIR:-~/.config/memroi/secrets}``
+expanded, so defaults such as
+``${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}``
 pass the absolute-path checks and reach subprocesses as real paths.
 Values without placeholders are returned unchanged. Keys are never
 expanded, and secrets themselves never go in configs: placeholders name

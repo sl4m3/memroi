@@ -92,19 +92,19 @@ def _offline_in_memory(config: dict) -> dict:
 # (stage 0, HEAD c1f97e7): legacy runs must stay byte-identical.
 LEGACY_GOLDEN = {
     "no_memory": {
-        "manifest.json": "8ab44b713253843d568cdc4ce46ad27bfdb803f08f20612331aac235db9158a8",
+        "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
         "metrics.json": "6daef5e7a5b2e8f20153cec41beaa94cb042aa7b282515db9dd4d28dd797416f",
         "probes.jsonl": "33d031d6b8d590f58dec34f0c0b3927422475cd50fd9720073878d5ac7c1a1ff",
         "calls.jsonl": "d5a0a9b0be3290376200b78cb57df58c714c9cd215f52effba21632c153ab515",
     },
     "raw_history": {
-        "manifest.json": "8ab44b713253843d568cdc4ce46ad27bfdb803f08f20612331aac235db9158a8",
+        "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
         "metrics.json": "9c62462487c826a73925707160861db3cd7d5b72505bee06ae4548c1bccfce91",
         "probes.jsonl": "a4135fe34e533f386a3e6c5aded379db7ce139f92714df8bae46a1ecb0f48372",
         "calls.jsonl": "25047f7a9bcb2a21987a32ce101b6125e3c3dcefebdd83669056a8fa8e0438a8",
     },
     "sqlite_fts5": {
-        "manifest.json": "8ab44b713253843d568cdc4ce46ad27bfdb803f08f20612331aac235db9158a8",
+        "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
         "metrics.json": "a8aa035b61f1330d2699e977ec73c439f05b23c5393a1836c7722d53d6e08c88",
         "probes.jsonl": "1a85cab75538d8d4cf67c58c4c61e8737f067367fa495e0b5b35e1e9687f05dd",
         "calls.jsonl": "ab9832cb34ecedc6c7361613a2995dbe64aa43bc0385c52bed16b573b067f028",

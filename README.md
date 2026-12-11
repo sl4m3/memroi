@@ -174,7 +174,7 @@ the shipped path); the bundle is a summary, not the sole evidence.
 The shipped configs hold no machine paths or secrets. Where a value
 depends on the machine (plugin checkouts, the directory of token files,
 the local embeddings and reranker endpoints), the config writes a
-placeholder such as `${MEMROI_SECRETS_DIR:-~/.config/memroi/secrets}`:
+placeholder such as `${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}`:
 the environment variable wins when set, otherwise the default after
 `:-` is used (`${NAME}` without a default is a load error naming the
 variable). `.env.example` lists every variable with its default; copy

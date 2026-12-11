@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from harness.config_env import ConfigEnvError, expand_config_env  # noqa: E402
 from harness.session_action_baselines import (  # noqa: E402
     evaluate_action_task,
     frozen_task,
@@ -296,7 +297,10 @@ def _live_judge(args: argparse.Namespace, parser: argparse.ArgumentParser):
         parser.error("semantic rescore requires --budget-cap-usd > 0")
     provider_cfg: dict[str, Any] = {}
     if args.provider_file is not None:
-        provider_cfg = load_json(args.provider_file)
+        try:
+            provider_cfg = expand_config_env(load_json(args.provider_file))
+        except ConfigEnvError as exc:
+            parser.error(f"{args.provider_file}: {exc}")
     model = args.judge_model or provider_cfg.get("model")
     if not model:
         parser.error(

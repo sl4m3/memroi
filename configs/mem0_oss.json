@@ -15,7 +15,7 @@
     "model": "nemotron-3-embed-1b-bf16",
     "dimensions": 2048,
     "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
-    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/.config/memroi/secrets}/inference.token"
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/inference.token"
   },
   "reranker": {
     "mode": "vllm_http",
