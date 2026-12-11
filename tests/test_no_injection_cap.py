@@ -56,3 +56,67 @@ def test_memobase_uses_its_own_1000_token_default_and_no_clip():
     text = "\n".join(["profile line " + "z " * 200] * 30)
     assert mbb.fit_context(text, None) == (text, sab.token_count(text), False, 0)
     assert mbb.MEMOBASE_CONTEXT_MAX_TOKEN_SIZE == 1000
+
+
+def _manifest(*, arm=None, **config):
+    return sab.build_manifest(
+        config=config,
+        tasks={},
+        rubrics={},
+        prompts={},
+        catalogs={},
+        source_hashes={},
+        derived=False,
+        arm=arm,
+    )
+
+
+def test_manifest_records_no_cap_for_memory_arm_bundles():
+    # Only sqlite_fts5 packs under memory_injection_budget_tokens; a
+    # memory bundle (and the raw_history/no_memory baselines) must not
+    # claim that cap in its manifest.
+    for arm in ("mem0_oss", "claude_mem", "graphiti", "raw_history", "no_memory"):
+        manifest = _manifest(arm=arm, arms=[arm], memory_injection_budget_tokens=4096)
+        assert manifest["memory_injection_token_budget_tokens"] is None
+        assert manifest["memory_injection_token_budget_tokens_by_arm"] == {arm: None}
+
+
+def test_manifest_records_fts5_cap_for_sqlite_bundle():
+    manifest = _manifest(
+        arm="sqlite_fts5", arms=["sqlite_fts5"], memory_injection_budget_tokens=4096
+    )
+    assert manifest["memory_injection_token_budget_tokens"] == 4096
+    assert manifest["memory_injection_token_budget_tokens_by_arm"] == {
+        "sqlite_fts5": 4096
+    }
+    # The recorded value is the configured cap, not a hardcoded default.
+    custom = _manifest(
+        arm="sqlite_fts5", arms=["sqlite_fts5"], memory_injection_budget_tokens=8192
+    )
+    assert custom["memory_injection_token_budget_tokens"] == 8192
+
+
+def test_manifest_multi_arm_run_uses_per_arm_map():
+    config = {
+        "arms": ["sqlite_fts5", "mem0_oss", "raw_history"],
+        "memory_injection_budget_tokens": 4096,
+    }
+    # Without a bundle arm the scalar stays null (no single cap applied
+    # to every bundle); the per-arm map is authoritative.
+    bare = _manifest(**config)
+    assert bare["memory_injection_token_budget_tokens"] is None
+    assert bare["memory_injection_token_budget_tokens_by_arm"] == {
+        "sqlite_fts5": 4096,
+        "mem0_oss": None,
+        "raw_history": None,
+    }
+    # With the bundle arm (how the runner builds per-arm bundles) the
+    # scalar is that bundle's actually applied cap.
+    assert (
+        _manifest(arm="mem0_oss", **config)["memory_injection_token_budget_tokens"]
+        is None
+    )
+    assert (
+        _manifest(arm="sqlite_fts5", **config)["memory_injection_token_budget_tokens"]
+        == 4096
+    )

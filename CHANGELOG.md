@@ -8,7 +8,10 @@
   a limit has none. Memobase now asks `user.context()` at its shipped
   default `max_token_size=1000`. Only the `sqlite_fts5` baseline keeps
   `memory_injection_budget_tokens` (4096); `raw_history` still injects
-  the whole history and `no_memory` nothing.
+  the whole history and `no_memory` nothing. Bundle manifests record
+  the cap actually applied per arm (`memory_injection_token_budget_tokens`
+  is 4096 only for the `sqlite_fts5` bundle, `null` otherwise, with a
+  per-arm map alongside).
 
 - **Memory-arm audit fixes (active memory only):** no arm offers the probe
   agent memory tools any more; the generic `memory_tools` seam in the probe

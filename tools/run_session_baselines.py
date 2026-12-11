@@ -4775,6 +4775,7 @@ def run_arm(
         catalogs={job["probe_id"]: action_catalog(job["task"]) for job in jobs},
         source_hashes=hashes,
         derived=derived,
+        arm=arm,
     )
     memory_stats_agg = _aggregate_memory_stats(
         config, arm_memory_stats, generation_gate=generation_gate, arm=arm
@@ -5174,6 +5175,7 @@ def _assemble_and_write_arm_bundle(
         catalogs={job["probe_id"]: action_catalog(job["task"]) for job in jobs},
         source_hashes=hashes,
         derived=derived,
+        arm=arm,
     )
     metrics = aggregate_metrics(
         arm=arm,
@@ -6649,8 +6651,11 @@ def _load_graphiti_overlay(
             "node-label/type filter set), rendered per item in graphiti-core's "
             "key layout (FACT fact/valid_at/invalid_at lines, then ENTITY "
             "entity_name/summary lines; FACTS/ENTITIES preamble only — no "
-            "EPISODES/COMMUNITIES sections, no core section headers), packed "
-            "whole into the shared memory budget",
+            "EPISODES/COMMUNITIES sections, no core section headers), injected "
+            "whole in rank order with no benchmark injection cap (the "
+            "canonical runner passes budget_tokens=None, so "
+            "pack_complete_context keeps every returned item; the MCP "
+            "defaults max_facts=10/max_nodes=10 are the only limits)",
             "communities: not built (MCP add_memory default update_communities=false; "
             "the server's search tools never read communities)",
             "embeddings via the family metering route to the local Nemotron "
@@ -7108,7 +7113,11 @@ def _load_claude_mem_overlay(
             "the registered /bin/sh wrapper only locates the plugin under ~/.claude",
             "probe read = SessionStart additionalContext of a fresh Codex session "
             "in the same project (read-only; checked by row counts), split into "
-            "lines and packed whole into the shared memory budget; no "
+            "lines and injected whole as claude-mem returns it, with no "
+            "benchmark injection cap (the harness keeps the newest lines "
+            "only when a budget is given; the canonical runner passes "
+            "budget_tokens=None, so claude-mem's own SessionStart "
+            "trimming to 10,000 characters is the only limit); no "
             "UserPromptSubmit for the probe (it would store the probe question)",
             "active memory only: the plugin's MCP server (plugin/.mcp.json, "
             "scripts/mcp-server.cjs) is not offered to the probe agent; like every "

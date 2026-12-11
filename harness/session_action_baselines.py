@@ -1997,6 +1997,26 @@ def _resolved_repeats(config: Mapping[str, Any]) -> int:
     return raw
 
 
+def memory_injection_budget_for_arm(arm: Any, config: Mapping[str, Any]) -> int | None:
+    """Benchmark injection cap actually applied to ``arm`` in this run.
+
+    Only the sqlite_fts5 baseline packs under a cap
+    (``memory_injection_budget_tokens``, 4096 by default): memory arms
+    run with ``budget_tokens=None`` and inject what they deliver under
+    their own developer limits, ``raw_history`` is bounded only by the
+    model context window, and ``no_memory`` injects nothing. The
+    manifest records this per arm so a memory bundle never claims the
+    FTS5 cap applied to it.
+    """
+
+    if str(arm or "") != "sqlite_fts5":
+        return None
+    raw = config.get("memory_injection_budget_tokens", MEMORY_INJECTION_TOKEN_BUDGET)
+    if raw is None:
+        raw = MEMORY_INJECTION_TOKEN_BUDGET
+    return int(raw)
+
+
 def build_manifest(
     *,
     config: Mapping[str, Any],
@@ -2006,6 +2026,7 @@ def build_manifest(
     catalogs: Mapping[str, Sequence[Mapping[str, Any]]],
     source_hashes: Mapping[str, str],
     derived: bool,
+    arm: str | None = None,
 ) -> dict[str, Any]:
     rubric_versions = {
         int(value.get("version", 2))
@@ -2017,6 +2038,20 @@ def build_manifest(
             f"mixed rubric versions in one bundle: {sorted(rubric_versions)}"
         )
     rubric_version = next(iter(rubric_versions), 2)
+    arms = [str(item) for item in (config.get("arms") or ())]
+    budgets_by_arm = {
+        name: memory_injection_budget_for_arm(name, config) for name in arms
+    }
+    if arm is not None:
+        budgets_by_arm[str(arm)] = memory_injection_budget_for_arm(arm, config)
+        bundle_budget: int | None = budgets_by_arm[str(arm)]
+    elif len(arms) == 1:
+        bundle_budget = budgets_by_arm[arms[0]]
+    else:
+        # No bundle arm known and the manifest covers several arms (or
+        # none): the per-arm map below is authoritative and the scalar
+        # stays null rather than claiming one arm's cap for every bundle.
+        bundle_budget = None
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "protocol": ACTION_PROTOCOL,
@@ -2052,9 +2087,8 @@ def build_manifest(
         "task_derived": derived,
         "tokenizer_method": "benchmark_tokens",
         "tokenizer_pattern": _TOOL_RE.pattern,
-        "memory_injection_token_budget_tokens": int(
-            config.get("memory_injection_budget_tokens", MEMORY_INJECTION_TOKEN_BUDGET)
-        ),
+        "memory_injection_token_budget_tokens": bundle_budget,
+        "memory_injection_token_budget_tokens_by_arm": budgets_by_arm,
         "context_budget_tokens": int(
             config.get("context_budget_tokens", DEFAULT_CONTEXT_BUDGET_TOKENS)
         ),
@@ -2065,7 +2099,7 @@ def build_manifest(
         "max_actions": int(config.get("max_actions", DEFAULT_MAX_ACTIONS)),
         "language": str(config.get("language", DEFAULT_LANGUAGE)),
         "top_k": int(config.get("top_k", DEFAULT_TOP_K)),
-        "arms": list(config.get("arms") or []),
+        "arms": arms,
         "scenarios": list(config.get("scenarios") or ()),
         "provider_file_sha256": str(config.get("provider_file_sha256") or ""),
         "provider": str(config.get("provider") or "recording_mock"),

@@ -221,6 +221,18 @@ def test_offline_mini_produces_three_verified_bundles(
         assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
         assert bundle["manifest"]["self_test"] is True
         assert bundle["manifest"]["task_derived"] is True
+        # The manifest records the cap actually applied to this bundle:
+        # 4096 only for sqlite_fts5, null for the other baselines.
+        expected_budget = 4096 if arm == "sqlite_fts5" else None
+        assert (
+            bundle["manifest"]["memory_injection_token_budget_tokens"]
+            == expected_budget
+        )
+        assert bundle["manifest"]["memory_injection_token_budget_tokens_by_arm"] == {
+            "no_memory": None,
+            "raw_history": None,
+            "sqlite_fts5": 4096,
+        }
         assert bundle["metrics"]["probes_total"] == 3
         assert bundle["metrics"]["self_test"] is True
         assert bundle["metrics"]["costs"]["cost_usd"] == 0.0
