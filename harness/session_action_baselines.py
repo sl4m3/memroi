@@ -336,16 +336,45 @@ def _csv_tokens(text: str) -> set[str]:
     return tokens
 
 
+# Deterministic literal canonicalisation for rubric v3 (``canonical-v1``).
+# It removes presentation-only differences so a formatting variant is
+# decided by code, not by the semantic judge: Unicode compatibility forms
+# (NFKC), typographic quotes, quotes/backticks at either end and trailing
+# sentence punctuation. It never touches characters inside an identifier.
+LITERAL_CANONICALIZER = "canonical-v1"
+_WRAPPING_QUOTES = "\"'`\u201c\u201d\u2018\u2019\u00ab\u00bb"
+_TRAILING_PUNCT = ".,;:"
+
+# Unit spellings accepted for each rubric ``unit`` of a ``quantity`` field.
+# The value is compared exactly; only the unit's spelling may vary.
+QUANTITY_UNITS: dict[str, frozenset[str]] = {
+    "px": frozenset({"px", "pixel", "pixels"}),
+    "ms": frozenset({"ms", "msec", "millisecond", "milliseconds"}),
+    "s": frozenset({"s", "sec", "secs", "second", "seconds"}),
+    "": frozenset(),
+}
+
+
+def canonical_literal_v3(value: Any) -> str:
+    """``normalize_literal`` plus the canonical-v1 presentation rules."""
+
+    import unicodedata
+
+    text = value if isinstance(value, str) else str(value)
+    text = unicodedata.normalize("NFKC", text)
+    text = normalize_literal(text)
+    previous = None
+    while previous != text:
+        previous = text
+        text = text.strip().strip(_WRAPPING_QUOTES).rstrip(_TRAILING_PUNCT)
+    return " ".join(text.split())
+
+
 def _classify_quantity_v3(rule: Mapping[str, Any], text: str) -> str:
     match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*([a-z]+)?", text)
     if not match:
         return "incorrect"
-    units = {
-        "px": {"px"},
-        "ms": {"ms"},
-        "s": {"s", "sec", "seconds"},
-        "": set(),
-    }
+    units = QUANTITY_UNITS
     unit = match.group(2) or ""
     allowed_unit = not unit or unit in units.get(str(rule.get("unit", "")), set())
     try:
@@ -365,7 +394,7 @@ def classify_v3(rule: Mapping[str, Any], observed: Any) -> str:
 
     if not isinstance(observed, str):
         return "unknown"
-    text = normalize_literal(observed)
+    text = canonical_literal_v3(observed)
     if text == "" or text == "unknown":
         return "unknown"
     field_type = str(rule.get("type") or "closed_literal")
@@ -375,9 +404,9 @@ def classify_v3(rule: Mapping[str, Any], observed: Any) -> str:
         accepted = [str(item) for item in rule.get("accepted", [])]
         if not accepted:
             return "incorrect"
-        wanted = _csv_tokens(normalize_literal(accepted[0]))
+        wanted = _csv_tokens(canonical_literal_v3(accepted[0]))
         return "correct" if _csv_tokens(text) == wanted else "incorrect"
-    accepted = {normalize_literal(item) for item in rule.get("accepted", [])}
+    accepted = {canonical_literal_v3(item) for item in rule.get("accepted", [])}
     return "correct" if text in accepted else "incorrect"
 
 
@@ -2106,6 +2135,23 @@ def aggregate_metrics(
             ),
             "upgraded": upgraded,
             "errors": sum(len(block.get("errors") or {}) for block in judge_blocks),
+            # Same probes scored without the judge (deterministic literal
+            # match only), so the judge's contribution is visible per arm.
+            "literal_probes_passed": sum(
+                bool((item.get("literal") or {}).get("success"))
+                for item in evaluations
+                if isinstance(item.get("judge"), Mapping)
+            ),
+            "judged_probes_passed": sum(
+                bool(item.get("success"))
+                for item in evaluations
+                if isinstance(item.get("judge"), Mapping)
+            ),
+            "literal_fields_correct": sum(
+                int((item.get("literal") or {}).get("correct_field_count") or 0)
+                for item in evaluations
+                if isinstance(item.get("judge"), Mapping)
+            ),
             "cost_usd": round(
                 sum(float(block.get("cost_usd") or 0.0) for block in judge_blocks), 8
             ),

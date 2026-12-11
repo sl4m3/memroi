@@ -774,7 +774,16 @@ def test_run_action_probe_with_judge_upgrades_without_wire_leak():
         "fields_adjudicated": 1,
         "upgraded": 1,
         "errors": 0,
+        "literal_probes_passed": 0,
+        "judged_probes_passed": 1,
+        "literal_fields_correct": 0,
         "cost_usd": 0.001,
+    }
+    # The literal-only outcome survives next to the judged one.
+    assert evaluation["literal"] == {
+        "success": False,
+        "field_statuses": {"test_status": "incorrect"},
+        "correct_field_count": 0,
     }
     # §7.12: no expected value / judge prompt in agent wire or call records.
     wire = json.dumps(result["trace"]["conversation"], ensure_ascii=False)

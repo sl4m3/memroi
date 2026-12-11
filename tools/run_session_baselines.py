@@ -111,6 +111,7 @@ from harness.session_action_providers import (  # noqa: E402
 )
 from harness.session_action_judge import (  # noqa: E402
     judge_config_from_config,
+    judge_uses_agent_model,
     make_live_semantic_judge,
 )
 
@@ -178,6 +179,7 @@ DEFAULTS: dict[str, Any] = {
     "judge_reasoning_effort": "minimal",
     "judge_temperature": 0.0,
     "judge_max_output_tokens": 1024,
+    "judge_allow_same_model": False,
     "mem0_file": None,
     "mem0_file_sha256": "",
     "mem0_config_digest": "",
@@ -748,6 +750,10 @@ def load_config(path: str | Path) -> dict[str, Any]:
     if int(judge_max_output) != judge_max_output or int(judge_max_output) <= 0:
         raise SessionActionError("judge_max_output_tokens must be a positive integer")
     config["judge_max_output_tokens"] = int(judge_max_output)
+    allow_same = overlay.get("judge_allow_same_model", False)
+    if not isinstance(allow_same, bool):
+        raise SessionActionError("judge_allow_same_model must be a boolean")
+    config["judge_allow_same_model"] = allow_same
     # Memory backends in this contour are local and make no model calls:
     # reasoning effort belongs to the agent alone. Accept the explicit
     # agent_* name from provider/scenario configs.
@@ -1015,6 +1021,16 @@ def validate_config(config: Mapping[str, Any]) -> None:
         config.get("judge_model") or config.get("model")
     ):
         raise SessionActionError("judge requires a model (judge_model or model)")
+    if (
+        config.get("judge_enabled")
+        and judge_uses_agent_model(config)
+        and config.get("judge_allow_same_model") is not True
+    ):
+        raise SessionActionError(
+            "the judge resolves to the agent's own model; set judge_model to "
+            "a different model, or set judge_allow_same_model=true in the "
+            "scenario file to accept it (the manifest discloses it)"
+        )
 
 
 def scenario_events(corpus: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:

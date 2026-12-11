@@ -13,6 +13,7 @@
   "provider": "openai_compatible",
   "allow_live": true,
   "judge_enabled": true,
+  "judge_allow_same_model": true,
   "arms": [
     "no_memory",
     "raw_history",
