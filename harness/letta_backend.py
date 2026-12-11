@@ -1079,6 +1079,17 @@ class LettaBackend:
             raise MemoryBackendError(
                 f"letta: reading core memory of {self._agent_id} failed: {exc}"
             ) from exc
+        if core.revision is None:
+            # Fail closed: no committed MemFS HEAD means the dreamed
+            # agent's repository is missing/unreadable, not legitimately
+            # empty memory (a live revision with zero files stays legal
+            # above). Silently returning text='' would score the probe
+            # as a no-memory arm with no error anywhere.
+            raise MemoryBackendError(
+                f"letta: agent {self._agent_id} has no committed MemFS "
+                f"revision at {memory_dir} (missing .git/HEAD); "
+                f"refusing to recall empty core memory for probe {probe_id or '?'}"
+            )
         packed, tokens, _truncated, omitted, selected = pack_complete_context(
             core.blocks, self.budget_tokens
         )

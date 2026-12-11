@@ -358,6 +358,7 @@ def test_front_keeps_explicit_reasoning_effort_and_plain_json(front_env) -> None
     assert upstream.requests[-1]["body"]["reasoning_effort"] == "high"
     assert json.loads(body)["choices"][0]["message"]["content"] == "hi"
 
+
 def test_server_proxy_overrides_explicit_reasoning_effort(tmp_path: Path, monkeypatch) -> None:
     """Through the real server wiring the metering route is the final
     arbiter: an explicit product ``reasoning_effort`` never reaches the
@@ -401,7 +402,6 @@ def test_server_proxy_overrides_explicit_reasoning_effort(tmp_path: Path, monkey
     finally:
         server.close()
         upstream.close()
-
 
 
 def test_front_budget_stop_and_upstream_errors_are_not_counted(front_env) -> None:
@@ -486,6 +486,7 @@ class FakeLettaServer:
         self.dreams: list[dict] = []
         self.usage: dict[str, dict] = {}
         self.fail_on: set[int] = set()
+        self.ghost = False
         self.closed = False
         self._n = 0
         self._lock = threading.Lock()
@@ -523,6 +524,16 @@ class FakeLettaServer:
         if n in self.fail_on:
             return {"exit_code": 1, "stdout": "", "stderr": "boom"}
         agent = f"agent-local-{n}"
+        if self.ghost:
+            # Dream reports a valid agent_id but no MemFS repository was
+            # ever created under the state dir (the ghost-agent case).
+            return {
+                "exit_code": 0,
+                "stdout": json.dumps(
+                    {"type": "result", "is_error": False, "agent_id": agent, "num_turns": 2}
+                ),
+                "stderr": "",
+            }
         repo = Path(state_dir) / "lc-local-backend" / "memfs" / agent / "memory"
         repo.mkdir(parents=True)
         _git(repo, "init", "-q")
@@ -612,6 +623,24 @@ def test_backend_failed_dream_raises_and_recall_needs_a_dream(tmp_path: Path) ->
     assert stats["extraction_calls"] == 3  # spent calls stay booked
     with pytest.raises(MemoryBackendError, match="no dreamed agent"):
         backend.recall("q")
+
+
+def test_backend_ghost_agent_recall_fails_closed(tmp_path: Path) -> None:
+    """A dream that returns a valid agent_id but leaves no committed
+    MemFS repository must not recall as silently-empty memory."""
+    server = FakeLettaServer()
+    server.ghost = True
+    backend = lb.LettaBackend(
+        _resolved(),
+        scenario_id="s",
+        workdir=tmp_path,
+        budget_tokens=4096,
+        server=server,
+        run_token="tok",
+    )
+    backend.ingest_rounds([_segment("a", 1764000000.0)])
+    with pytest.raises(MemoryBackendError, match="no committed MemFS revision"):
+        backend.recall("q", probe_id="p1")
 
 
 # ---------------------------------------------------------------------------
