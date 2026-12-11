@@ -1370,6 +1370,135 @@ def test_plugin_profile_checkpoint_on_source_chars(tmp_path, llm_key):
     assert len(fake.add_calls) == 2
 
 
+def _record_with_messages(round_id: str, messages: list[dict]) -> dict:
+    return {"round_id": round_id, "messages": messages, "part": "full", "ordinal": 0}
+
+
+def _user_turns_per_add(fake) -> list[int]:
+    return [
+        sum(1 for turn in call["messages"] if turn["role"] == "user")
+        for call in fake.add_calls
+    ]
+
+
+def test_plugin_profile_messages_count_assistant_texts_once_per_record(
+    tmp_path, llm_key
+):
+    # Upstream glues a round's assistant texts into ONE transcript
+    # message: 3 rounds x (user + 3 assistant texts) are 6 messages and
+    # 3 exchanges -- the exchanges trigger (5) flushes first, not the
+    # messages trigger (10).
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw())
+    records = [
+        _record_with_messages(
+            f"LF-r{i}",
+            [{"role": "user", "content": f"q{i}"}]
+            + [{"role": "assistant", "content": f"a{i}-{j}"} for j in range(3)],
+        )
+        for i in range(1, 7)
+    ]
+    backend.ingest_rounds(records)
+    assert _user_turns_per_add(fake) == [5, 1]
+
+
+def test_plugin_profile_messages_trigger_flushes_before_five_exchanges(
+    tmp_path, llm_key
+):
+    # Isolated messages trigger: 2 user texts + 1 assistant text per
+    # record = 3 upstream messages; 10 are pending after 4 records,
+    # before the 5-exchange trigger.
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw())
+    records = [
+        _record_with_messages(
+            f"LF-r{i}",
+            [
+                {"role": "user", "content": f"q{i}a"},
+                {"role": "user", "content": f"q{i}b"},
+                {"role": "assistant", "content": f"a{i}"},
+            ],
+        )
+        for i in range(1, 9)
+    ]
+    backend.ingest_rounds(records)
+    assert len(fake.add_calls) == 2
+    assert _user_turns_per_add(fake) == [8, 8]
+
+
+def _add_estimated_tokens(call: dict) -> int:
+    return sab.token_count("\n".join(turn["content"] for turn in call["messages"]))
+
+
+def test_plugin_profile_oversized_single_message_split_under_cap(tmp_path, llm_key):
+    # One user message alone exceeds the estimated 24000-token budget:
+    # it is cut into consecutive same-role turns across adds, losing
+    # nothing, every add within the estimated budget.
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw())
+    big_user = "word " * 26000
+    assert sab.token_count(big_user) > mob.MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS
+    backend.ingest_rounds([synthetic_record("LF-r1", big_user, "done")])
+    assert len(fake.add_calls) >= 2
+    for call in fake.add_calls:
+        assert (
+            _add_estimated_tokens(call) <= mob.MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS
+        )
+    glued_user = "".join(
+        turn["content"]
+        for call in fake.add_calls
+        for turn in call["messages"]
+        if turn["role"] == "user"
+    )
+    assert glued_user == big_user
+    assert fake.add_calls[-1]["messages"][-1]["content"] == "done"
+
+
+def test_plugin_profile_token_dense_evidence_stays_under_cap(tmp_path, llm_key):
+    # Dialogue alone fits the budget, but token-dense evidence paths
+    # push the rendered add over it: the estimate must include the
+    # evidence, and the single record splits by messages with its
+    # evidence carried whole on the last add.
+    backend, fake, _ = make_backend(tmp_path, raw=plugin_raw())
+    paths = [f"/p{i}" + "/a" * 140 for i in range(20)]
+    calls = [
+        _tc(f"c{i}", "write_file", {"path": path, "content": "body"})
+        for i, path in enumerate(paths)
+    ]
+    messages = [
+        {"role": "user", "content": "a " * 10000},
+        {"role": "assistant", "content": "working", "tool_calls": calls},
+        *(
+            {"role": "tool", "tool_call_id": f"c{i}", "content": '{"success": true}'}
+            for i in range(20)
+        ),
+        {"role": "assistant", "content": "b " * 10000},
+    ]
+    backend.ingest_rounds([_record_with_messages("LF-r1", messages)])
+    assert len(fake.add_calls) >= 2
+    for call in fake.add_calls:
+        assert (
+            _add_estimated_tokens(call) <= mob.MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS
+        )
+    evidence_adds = [
+        index
+        for index, call in enumerate(fake.add_calls)
+        if any("Additional repository" in turn["content"] for turn in call["messages"])
+    ]
+    assert evidence_adds == [len(fake.add_calls) - 1]
+    last = "\n".join(turn["content"] for turn in fake.add_calls[-1]["messages"])
+    for path in paths:
+        assert path in last
+    assert backend.stats()["evidence_paths"] == 20
+
+
+def test_plugin_profile_planner_segments_submitted_counts_block_records(
+    tmp_path, llm_key
+):
+    # planner_segments_submitted counts planner segments (records),
+    # not checkpoint blocks: 12 records in 3 blocks submit 12.
+    backend, _fake, _ = make_backend(tmp_path, raw=plugin_raw())
+    backend.ingest_rounds(_rounds(12))
+    assert backend.stats()["planner_segments_submitted"] == 12
+
+
 def test_plugin_profile_recall_matches_plugin_format(tmp_path, llm_key):
     script = {"search_results": [{"memory": "alpha  fact"}, {"memory": "beta fact"}]}
     backend, fake, _ = make_backend(tmp_path, raw=plugin_raw(), script=script)
@@ -1657,9 +1786,7 @@ def test_gated_ingest_preserves_history_order(tmp_path, monkeypatch):
                 in_flight["now"] -= 1
 
     fake.add = slow_first_add  # type: ignore[method-assign]
-    records = [
-        synthetic_record(f"LF-r{i}", f"u{i}", f"a{i}") for i in range(1, 8)
-    ]
+    records = [synthetic_record(f"LF-r{i}", f"u{i}", f"a{i}") for i in range(1, 8)]
     backend.ingest_rounds(records)
     order = [call["messages"][0]["content"] for call in fake.add_calls]
     assert order == [f"u{i}" for i in range(1, 8)]
@@ -2065,6 +2192,25 @@ def test_sidecar_resolves_next_to_scenario(tmp_path):
     assert config["mem0_config_digest"].startswith("sha256:")
     assert config["mem0"]["reranker_mode"] == "off"
     assert config["mem0"]["ingest"]["max_rendered_benchmark_tokens_per_add"] == 3500
+
+
+def test_sidecar_plugin_profile_manifest_ingest(tmp_path):
+    # Under the codex_plugin profile the manifest states the plugin
+    # checkpoint parameters; the legacy rounds/caps fields (present in
+    # the config file but ignored) are marked inapplicable, not facts.
+    (tmp_path / "mem0conf.json").write_text(json.dumps(plugin_raw()), encoding="utf-8")
+    config = runner.load_config(_scenario_dict(tmp_path, mem0_file="mem0conf.json"))
+    ingest = config["mem0"]["ingest"]
+    assert ingest["checkpoint_exchanges"] == mob.MEM0_PLUGIN_CHECKPOINT_EXCHANGES
+    assert ingest["checkpoint_messages"] == mob.MEM0_PLUGIN_CHECKPOINT_MESSAGES
+    assert ingest["checkpoint_source_chars"] == mob.MEM0_PLUGIN_CHECKPOINT_SOURCE_CHARS
+    assert (
+        ingest["max_extraction_input_tokens_estimated"]
+        == mob.MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS
+    )
+    assert ingest["rounds_per_add"] is None
+    assert ingest["max_messages_per_add"] is None
+    assert ingest["max_rendered_benchmark_tokens_per_add"] is None
 
 
 def test_sidecar_missing_file_raises(tmp_path):
