@@ -125,7 +125,23 @@ Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl`, and
 `calls.jsonl` under the config's `out_dir`, labelled
 `protocol: "action_task"` and checked by the dedicated
 `verify_action_bundle` verifier in
-`harness/session_action_baselines.py`.
+`harness/session_action_baselines.py`. That verifier checks layout and
+labels only; to check that a bundle's score actually follows from its
+evidence, run the scoring audit, which replays every probe's actions
+through the simulator, re-scores them against the published rubric
+(re-applying stored judge verdicts) and recomputes the score-bearing
+evaluation keys and metrics listed in `harness/bundle_audit.py`:
+
+```bash
+python tools/audit_bundle.py <out_dir>/<name> \
+  --data-dir data/memory-lifecycle-2026-11-22
+```
+
+It exits non-zero if the probe set, any re-derived evaluation key,
+judge aggregate, token total or data digest does not re-derive, and
+never calls a provider. `costs.cost_usd` is not re-derived: the
+runner's guard total also settles judge and memory-backend spend that
+never enters `calls.jsonl` (see `harness/bundle_audit.py`).
 
 To compare arms, `python tools/summarize_run.py <out_dir>/<name>`
 writes `summary.json` beside the arm bundles and prints, per arm,
@@ -242,6 +258,9 @@ operator code — no sandbox is promised. See
 - `tools/run_session_baselines.py` — the only runner.
 - `harness/run_summary.py`, `tools/summarize_run.py` — cross-arm
   accuracy and cost summary of a finished run.
+- `harness/bundle_audit.py`, `tools/audit_bundle.py` — scoring audit
+  that replays a bundle and re-derives its score-bearing evaluations
+  and metrics.
 - `configs/provider.json` — the one model/provider preset;
   `configs/scenarios/*.json` — the eight canonical run configs
   (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,

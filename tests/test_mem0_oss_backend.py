@@ -1511,6 +1511,41 @@ def test_ingest_rounds_stage_deltas_sum_to_cumulative(tmp_path, monkeypatch):
     assert len(fake.add_calls) == 3
 
 
+def test_gated_ingest_preserves_history_order(tmp_path, monkeypatch):
+    # mem0 reconciles each add against what is already stored, so the add
+    # order decides which value is current. Even when earlier adds are the
+    # slowest, the gated path must submit them strictly in history order.
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    gate = SimpleNamespace(concurrency=8)
+    backend, fake, _ = make_backend(tmp_path, "LF", gate=gate)
+    import time as _time
+
+    real_add = fake.add
+    in_flight = {"now": 0, "max": 0}
+    lock = threading.Lock()
+
+    def slow_first_add(messages, **kwargs):
+        with lock:
+            in_flight["now"] += 1
+            in_flight["max"] = max(in_flight["max"], in_flight["now"])
+        index = int(messages[0]["content"][1:])
+        _time.sleep(0.02 * (8 - index))
+        try:
+            return real_add(messages, **kwargs)
+        finally:
+            with lock:
+                in_flight["now"] -= 1
+
+    fake.add = slow_first_add  # type: ignore[method-assign]
+    records = [
+        synthetic_record(f"LF-r{i}", f"u{i}", f"a{i}") for i in range(1, 8)
+    ]
+    backend.ingest_rounds(records)
+    order = [call["messages"][0]["content"] for call in fake.add_calls]
+    assert order == [f"u{i}" for i in range(1, 8)]
+    assert in_flight["max"] == 1
+
+
 def test_ingest_rounds_barrier_is_completion_of_adds(tmp_path, monkeypatch):
     # Gated path with slow adds: ingest_rounds must not return (and recall
     # must not be callable before it) until every segment add completed.
