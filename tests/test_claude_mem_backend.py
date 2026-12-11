@@ -340,6 +340,7 @@ def _backend(
     effort: str | None = "minimal",
     run_counter: dict[str, int] | None = None,
     mcp: FakeMcp | None = None,
+    start_worker: bool = False,
 ) -> tuple[cm.ClaudeMemBackend, FakeWorker]:
     meter = meter if meter is not None else FakeMeter()
     worker = worker or FakeWorker(meter)
@@ -356,7 +357,10 @@ def _backend(
         meter=meter,
         hook_runner=worker.run,
         status_fetcher=worker.status,
-        worker_launcher=worker.launch,
+        # start_worker exercises the real _start_worker health poll
+        # (the version check lives there); default keeps the fake
+        # launcher that replaces the whole start.
+        worker_launcher=None if start_worker else worker.launch,
         worker_stopper=worker.stop,
         sleep=lambda _s: None,
         port=39001,
@@ -784,6 +788,78 @@ def test_recall_failure_is_memory_backend_error(tmp_path) -> None:
     worker.fail_command = "context"
     with pytest.raises(MemoryBackendError, match="SessionStart"):
         backend.recall("q")
+
+
+def _resolved_no_chroma() -> cm.ResolvedClaudeMemConfig:
+    base = _resolved()
+    return dataclasses.replace(
+        base,
+        settings={**dict(base.settings), "CLAUDE_MEM_CHROMA_ENABLED": "false"},
+    )
+
+
+class _HealthWorker(FakeWorker):
+    """FakeWorker whose /api/health payload is scripted per test."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__(None)
+        self.payload = payload
+
+    def status(self, url: str, *, timeout: float) -> dict[str, Any]:
+        if url.endswith("/api/health"):
+            return self.payload
+        return super().status(url, timeout=timeout)
+
+    def run(self, argv, stdin_text, *, timeout, cwd, env):  # noqa: ANN001
+        if argv[-1] == "start":
+            self.started = True
+            return 0, "", ""
+        return super().run(argv, stdin_text, timeout=timeout, cwd=cwd, env=env)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": "ok", "version": cm.CLAUDE_MEM_VERSION},
+        {"status": "ok", "worker": {"version": cm.CLAUDE_MEM_VERSION}},
+        {"ok": True, "version": "0.0.0", "worker": {"version": cm.CLAUDE_MEM_VERSION}},
+        {"ok": True, "version": cm.CLAUDE_MEM_VERSION, "worker": {"version": "0.0.0"}},
+    ],
+)
+def test_worker_health_version_any_field_matching_the_pin_starts(
+    tmp_path, payload
+) -> None:
+    backend, worker = _backend(
+        tmp_path,
+        worker=_HealthWorker(payload),
+        resolved=_resolved_no_chroma(),
+        start_worker=True,
+    )
+    backend.prepare()
+    assert worker.started
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": "ok"},
+        {"status": "ok", "version": "17.3.4"},
+        {"status": "ok", "worker": {"version": "17.3.4"}},
+        {"status": "ok", "version": "17.3.4", "worker": {"version": "16.0.0"}},
+        {"ok": True, "worker": {}},
+    ],
+)
+def test_worker_health_without_the_pinned_version_fails_closed(
+    tmp_path, payload
+) -> None:
+    backend, _worker = _backend(
+        tmp_path,
+        worker=_HealthWorker(payload),
+        resolved=_resolved_no_chroma(),
+        start_worker=True,
+    )
+    with pytest.raises(SessionActionError, match="pinned version"):
+        backend.prepare()
 
 
 def test_close_stops_the_worker_once(tmp_path) -> None:

@@ -421,9 +421,7 @@ def validate_claude_mem_config(
         llm_model=model,
         llm_base_url=base_url.rstrip("/"),
         llm_api_key_env=key_env,
-        llm_api_key_token_file=(
-            str(Path(key_file).expanduser()) if key_file else None
-        ),
+        llm_api_key_token_file=(str(Path(key_file).expanduser()) if key_file else None),
         settings=settings,
         max_hook_events_per_family=_positive_int(
             limits["max_hook_events_per_family"], "limits.max_hook_events_per_family"
@@ -501,7 +499,9 @@ def verify_plugin_root(resolved: ResolvedClaudeMemConfig) -> dict[str, float]:
     try:
         registration = json.loads((root / "hooks/codex-hooks.json").read_text("utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise SessionActionError(f"claude_mem: unreadable codex-hooks.json: {exc}") from exc
+        raise SessionActionError(
+            f"claude_mem: unreadable codex-hooks.json: {exc}"
+        ) from exc
     return parse_hook_timeouts(registration)
 
 
@@ -571,9 +571,7 @@ def plan_hook_events(
             if not text:
                 plan.skipped_messages += 1
                 continue
-            plan.events.append(
-                HookEvent("UserPromptSubmit", {"prompt": text})
-            )
+            plan.events.append(HookEvent("UserPromptSubmit", {"prompt": text}))
             plan.user_prompts += 1
         elif role == "assistant":
             calls = tool_call_parts(message)
@@ -585,9 +583,7 @@ def plan_hook_events(
             text = as_text(message.get("content")).strip()
             if not calls and text:
                 # Codex fires Stop when the assistant ends its turn.
-                plan.events.append(
-                    HookEvent("Stop", {"last_assistant_message": text})
-                )
+                plan.events.append(HookEvent("Stop", {"last_assistant_message": text}))
                 plan.stops += 1
             elif not calls:
                 plan.skipped_messages += 1
@@ -747,7 +743,11 @@ def prefetch_chroma(
     for key in ("uv", "python", "home"):
         paths[key].mkdir(parents=True, exist_ok=True)
     if paths["model"].is_dir() and any(paths["model"].iterdir()):
-        return {"chroma_enabled": True, "prefetched": False, "cache": str(paths["root"])}
+        return {
+            "chroma_enabled": True,
+            "prefetched": False,
+            "cache": str(paths["root"]),
+        }
     uvx = resolve_uvx(resolved)
     env: dict[str, str] = {}
     for key in ("PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE"):
@@ -891,7 +891,9 @@ class McpStdioClient:
         while True:
             params: dict[str, Any] = {"cursor": cursor} if cursor else {}
             result = self.request("tools/list", params)
-            tools.extend(dict(t) for t in result.get("tools") or () if isinstance(t, Mapping))
+            tools.extend(
+                dict(t) for t in result.get("tools") or () if isinstance(t, Mapping)
+            )
             cursor = result.get("nextCursor")
             if not cursor:
                 return tools
@@ -1089,7 +1091,9 @@ _ADDITIVE = (
 def session_id_for(run_token: str, scenario_id: str, suffix: str) -> str:
     """Deterministic UUID-shaped Codex session id."""
 
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"memroi:{run_token}:{scenario_id}:{suffix}"))
+    return str(
+        uuid.uuid5(uuid.NAMESPACE_URL, f"memroi:{run_token}:{scenario_id}:{suffix}")
+    )
 
 
 class ClaudeMemBackend:
@@ -1307,13 +1311,28 @@ class ClaudeMemBackend:
             except Exception:
                 health = {}
             if health.get("status") == "ok" or health.get("ok") is True:
-                version = str(health.get("version") or "")
-                if version and version != self.config.version:
-                    raise SessionActionError(
-                        f"claude_mem: worker reports version {version}, "
-                        f"pinned {self.config.version}"
-                    )
-                break
+                # Fail closed on the version: /api/health's shape is not
+                # pinned by evidence (on /api/stats the version nests
+                # under worker.version), so either field may carry it —
+                # but one of them must equal the pin. Silence (neither
+                # field) and mismatch both stop the start.
+                pinned = self.config.version
+                reported: list[str] = []
+                top_level = health.get("version")
+                if isinstance(top_level, str) and top_level:
+                    reported.append(top_level)
+                worker = health.get("worker")
+                if isinstance(worker, Mapping):
+                    nested = worker.get("version")
+                    if isinstance(nested, str) and nested:
+                        reported.append(nested)
+                if pinned in reported:
+                    break
+                raise SessionActionError(
+                    f"claude_mem: worker health for {self.scenario_id} does "
+                    f"not report pinned version {pinned} "
+                    f"(reported: {reported or 'none'})"
+                )
             if self._clock() >= deadline:
                 raise SessionActionError(
                     f"claude_mem: worker for {self.scenario_id} not healthy after "
@@ -1499,7 +1518,9 @@ class ClaudeMemBackend:
                 exc,
             ) from exc
 
-    def _error(self, message: str, exc: BaseException | None = None) -> MemoryBackendError:
+    def _error(
+        self, message: str, exc: BaseException | None = None
+    ) -> MemoryBackendError:
         with self._lock:
             self._stats.error = message
         error = MemoryBackendError(message)
@@ -1595,7 +1616,9 @@ class ClaudeMemBackend:
         if not db.is_file():
             return 0
         try:
-            state = json.loads((self.data_dir / "chroma-sync-state.json").read_text("utf-8"))
+            state = json.loads(
+                (self.data_dir / "chroma-sync-state.json").read_text("utf-8")
+            )
         except (OSError, json.JSONDecodeError):
             state = {}
         state = state if isinstance(state, Mapping) else {}
@@ -1629,13 +1652,21 @@ class ClaudeMemBackend:
                 for project in projects:
                     marks = state.get(project)
                     marks = marks if isinstance(marks, Mapping) else {}
-                    watermark = 0 if marks.get("rebuildPending") else int(marks.get(kind) or 0)
+                    watermark = (
+                        0 if marks.get("rebuildPending") else int(marks.get(kind) or 0)
+                    )
                     pending = set()
                     for key in ("pending", "fragmentReconciliation"):
                         group = marks.get(key)
                         if isinstance(group, Mapping):
-                            pending.update(int(i) for i in group.get(kind) or () if isinstance(i, int))
-                    ids = [int(r[0]) for r in conn.execute(rows_sql, (project,)).fetchall()]
+                            pending.update(
+                                int(i)
+                                for i in group.get(kind) or ()
+                                if isinstance(i, int)
+                            )
+                    ids = [
+                        int(r[0]) for r in conn.execute(rows_sql, (project,)).fetchall()
+                    ]
                     behind += sum(1 for i in ids if i > watermark or i in pending)
             return behind
         except sqlite3.Error:
@@ -1702,7 +1733,10 @@ class ClaudeMemBackend:
                 for item in plan.events:
                     self._claim_event()
                     payload = dict(item.payload)
-                    if item.event in ("UserPromptSubmit", "Stop", "PostToolUse") and turn_id:
+                    if (
+                        item.event in ("UserPromptSubmit", "Stop", "PostToolUse")
+                        and turn_id
+                    ):
                         payload["turn_id"] = turn_id
                     self._call_hook(item.event, payload, session_id=self.session_id)
                     fired += 1
@@ -1750,7 +1784,9 @@ class ClaudeMemBackend:
         with self._lock:
             self._probe_index += 1
             index = self._probe_index
-        probe_session = session_id_for(self.run_token, self.scenario_id, f"probe-{index}")
+        probe_session = session_id_for(
+            self.run_token, self.scenario_id, f"probe-{index}"
+        )
         before = self._meter_snapshot()
         counts_before = self._db_counts()
         started = time.perf_counter()
@@ -1849,7 +1885,10 @@ class ClaudeMemBackend:
                         f"(offers {sorted(listed)})"
                     )
                 annotations = tool.get("annotations")
-                if not (isinstance(annotations, Mapping) and annotations.get("readOnlyHint") is True):
+                if not (
+                    isinstance(annotations, Mapping)
+                    and annotations.get("readOnlyHint") is True
+                ):
                     raise self._error(
                         f"claude_mem: MCP tool {name!r} is not marked read-only"
                     )
@@ -1857,10 +1896,14 @@ class ClaudeMemBackend:
             self._probe_tools = ClaudeMemProbeTools(self, chosen)
             return self._probe_tools
 
-    def call_mcp_tool(self, name: str, arguments: Mapping[str, Any]) -> tuple[str, bool]:
+    def call_mcp_tool(
+        self, name: str, arguments: Mapping[str, Any]
+    ) -> tuple[str, bool]:
         client = self._mcp
         if client is None:
-            raise self._error(f"claude_mem: MCP server for {self.scenario_id} is not running")
+            raise self._error(
+                f"claude_mem: MCP server for {self.scenario_id} is not running"
+            )
         try:
             result = client.call_tool(name, arguments)
         except Exception as exc:
@@ -1894,9 +1937,9 @@ class ClaudeMemBackend:
         delta: dict[str, Any] = {"scenario_id": self.scenario_id}
         for key in _ADDITIVE:
             delta[key] = int(after.get(key) or 0) - int(before.get(key) or 0)
-        delta["observer_cost_usd"] = float(after.get("observer_cost_usd") or 0.0) - float(
-            before.get("observer_cost_usd") or 0.0
-        )
+        delta["observer_cost_usd"] = float(
+            after.get("observer_cost_usd") or 0.0
+        ) - float(before.get("observer_cost_usd") or 0.0)
         delta["observations"] = int(after.get("observations") or 0)
         delta["summaries"] = int(after.get("summaries") or 0)
         delta["barrier_wait_s_max"] = after.get("barrier_wait_s_max", 0.0)
