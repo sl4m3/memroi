@@ -358,6 +358,51 @@ def test_front_keeps_explicit_reasoning_effort_and_plain_json(front_env) -> None
     assert upstream.requests[-1]["body"]["reasoning_effort"] == "high"
     assert json.loads(body)["choices"][0]["message"]["content"] == "hi"
 
+def test_server_proxy_overrides_explicit_reasoning_effort(tmp_path: Path, monkeypatch) -> None:
+    """Through the real server wiring the metering route is the final
+    arbiter: an explicit product ``reasoning_effort`` never reaches the
+    upstream, and the ledger records both the applied and original
+    values (same invariant as the other memory routes on main)."""
+    monkeypatch.setenv("MODEL_API_KEY", "upstream-secret")
+    upstream = _Upstream()
+    resolved = lb.validate_letta_config(_raw(), run_base_url=upstream.url, run_model="m")
+
+    def docker(argv, timeout):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return 0, "[]", ""
+        if argv[-2:] == ["letta", "--version"]:
+            return 0, "0.34.98 (Letta Code)\n", ""
+        return 0, '{"type":"result","agent_id":"agent-local-x"}', ""
+
+    server = ls.LettaServer(
+        resolved, workdir=tmp_path, run_token="t1", reasoning_effort="minimal",
+        docker_runner=docker, uid_gid=(1000, 1000),
+    )
+    server.start()
+    try:
+        assert server.front is not None
+        assert server.proxy is not None
+        key = server.front.register_family("fam")
+        status, _body, _ctype = _call(
+            server.front.host_base_url("fam") + "/chat/completions",
+            key,
+            {"model": "m", "messages": [], "reasoning_effort": "high"},
+        )
+        assert status == 200
+        assert upstream.requests[-1]["body"]["reasoning_effort"] == "minimal"
+        rows = [
+            json.loads(line)
+            for line in Path(server.proxy.ledger_path).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        row = [item for item in rows if item.get("kind") == "llm"][-1]
+        assert row["reasoning_effort"] == "minimal"
+        assert row["reasoning_effort_original"] == "high"
+    finally:
+        server.close()
+        upstream.close()
+
+
 
 def test_front_budget_stop_and_upstream_errors_are_not_counted(front_env) -> None:
     front, upstream = front_env

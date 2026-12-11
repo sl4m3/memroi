@@ -18,7 +18,11 @@ model front on the host, which:
 - relays ``POST /chat/completions`` to the metering route without
   ``stream``/``stream_options``, adding ``reasoning_effort`` when the
   request has none, and re-emits the JSON answer as the SSE chunks the
-  client parses (content, reasoning, tool calls, finish reason, usage);
+  client parses (content, reasoning, tool calls, finish reason, usage).
+  The metering route is the final arbiter for reasoning effort (as on
+  every memory route): it replaces whatever the request carries with
+  the run's ``memory_reasoning_effort`` in the upstream's style and
+  records the product's original value in the ledger;
 - authenticates each family with its own random key and counts its
   calls, tokens and cost with the proxy's own rules, so the arm can
   report per-family usage and reconcile it with the route ledger.
@@ -49,7 +53,7 @@ from harness.letta_backend import (
     resolve_secret,
 )
 from harness.metering_proxy import GatewayProxy, MeteringProxy
-from harness.session_action_baselines import SessionActionError
+from harness.session_action_baselines import SessionActionError, reasoning_style
 from harness.session_action_providers import BudgetExceeded
 
 DockerRunner = Callable[[Sequence[str], float], tuple[int, str, str]]
@@ -482,6 +486,13 @@ class LettaServer:
             limiter=self._limiter,
             request_timeout_s=LETTA_PROXY_REQUEST_TIMEOUT_S,
             embedded=embedded,
+            # Reasoning effort is set at the proxy level like every
+            # other memory route: the route replaces the product's
+            # value with the run's memory_reasoning_effort (in the
+            # upstream's style) and records the original in the ledger,
+            # so an explicit effort from Letta/dream cannot leak through.
+            reasoning_effort=self.reasoning_effort,
+            reasoning_style=reasoning_style(cfg.llm_base_url),
         )
         self.proxy_baseline0 = self.proxy.snapshot()
         if embedded:
