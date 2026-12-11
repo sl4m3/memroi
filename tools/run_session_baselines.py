@@ -63,6 +63,10 @@ from harness.hooks import HookDispatcher, load_hook_registry  # noqa: E402
 # inside its production factory), so offline runs without the mem0 extra
 # still load this runner fine.
 from harness.mem0_oss_backend import (  # noqa: E402
+    MEM0_PLUGIN_CHECKPOINT_EXCHANGES,
+    MEM0_PLUGIN_CHECKPOINT_MESSAGES,
+    MEM0_PLUGIN_CHECKPOINT_SOURCE_CHARS,
+    MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS,
     MEM0_PLUGIN_PROFILE_DEVIATION,
     MEM0_RENDER_DEVIATION,
     Mem0OssBackend,
@@ -347,13 +351,33 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 if resolved_mem0.plugin_profile == "codex_plugin"
                 else None
             ),
-            "ingest": {
-                "rounds_per_add": resolved_mem0.rounds_per_add,
-                "max_messages_per_add": resolved_mem0.max_messages_per_add,
-                "max_rendered_benchmark_tokens_per_add": (
-                    resolved_mem0.max_rendered_benchmark_tokens_per_add
-                ),
-            },
+            "ingest": (
+                {
+                    "checkpoint_exchanges": MEM0_PLUGIN_CHECKPOINT_EXCHANGES,
+                    "checkpoint_messages": MEM0_PLUGIN_CHECKPOINT_MESSAGES,
+                    "checkpoint_source_chars": (MEM0_PLUGIN_CHECKPOINT_SOURCE_CHARS),
+                    "max_extraction_input_tokens_estimated": (
+                        MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS
+                    ),
+                    "rounds_per_add": None,
+                    "max_messages_per_add": None,
+                    "max_rendered_benchmark_tokens_per_add": None,
+                    "legacy_fields_note": (
+                        "rounds_per_add/max_messages_per_add/"
+                        "max_rendered_benchmark_tokens_per_add are "
+                        "ignored under the codex_plugin profile; the "
+                        "plugin checkpoint cadence above governs adds"
+                    ),
+                }
+                if resolved_mem0.plugin_profile == "codex_plugin"
+                else {
+                    "rounds_per_add": resolved_mem0.rounds_per_add,
+                    "max_messages_per_add": resolved_mem0.max_messages_per_add,
+                    "max_rendered_benchmark_tokens_per_add": (
+                        resolved_mem0.max_rendered_benchmark_tokens_per_add
+                    ),
+                }
+            ),
             "scope_deviation": None,
             "timeout_s": resolved_mem0.timeout_s,
         }
@@ -3195,9 +3219,7 @@ def _make_ledgermind_core_route_proxy(
     return proxy
 
 
-def _make_mem0_route_proxy(
-    config: Mapping[str, Any], bucket: Any
-) -> MeteringProxy:
+def _make_mem0_route_proxy(config: Mapping[str, Any], bucket: Any) -> MeteringProxy:
     """Build the embedded gateway route proxy for mem0 extraction calls.
 
     mem0 gets its own route (instead of sharing the agent/judge runner
@@ -5796,9 +5818,7 @@ def run_repeated(config: Mapping[str, Any]) -> dict[str, Any]:
         "repeats": repeats,
         "repeat_report": str(report_path),
         "runs": summaries,
-        "reliability": {
-            arm: entry["judged"] for arm, entry in report["arms"].items()
-        },
+        "reliability": {arm: entry["judged"] for arm, entry in report["arms"].items()},
     }
 
 
