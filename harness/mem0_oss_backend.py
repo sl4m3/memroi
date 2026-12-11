@@ -71,12 +71,20 @@ MEM0_RENDER_DEVIATION = (
     "content, and the plugin itself distills tool events locally; "
     "add() therefore receives user/assistant dialogue only (verbatim, "
     "source order), plus semantic evidence appended to the LAST "
-    "assistant turn of each segment (standalone assistant turn when the "
-    "segment has none): changed paths (first 20 unique modified paths, "
-    "each bounded 500 chars) and -- only when the segment contains a "
-    "failed command -- all segment command lines ([status/kind] command "
+    "assistant turn of each add unit (standalone assistant turn when "
+    "the unit has none): changed paths (first 20 unique modified "
+    "paths, each bounded 500 chars) and -- only when the unit contains "
+    "a failed command -- all unit command lines ([status/kind] command "
     "-- result bounded 500 chars onto one line); whole evidence block "
-    "bounded 8000 chars. Successful tool results and file contents "
+    "bounded 8000 chars. The add unit is one harness segment in the "
+    "default profile; under the codex_plugin profile it is one "
+    "checkpoint block (the plugin's flush packet, "
+    "build_semantic_evidence granularity), so the evidence caps and "
+    "the failed-command condition apply per block, not per planner "
+    "segment -- a failed command anywhere in the block renders every "
+    "command line of the block. A single oversized planner segment "
+    "split into consecutive adds carries its evidence whole on the "
+    "last add only. Successful tool results and file contents "
     "never reach extraction by product design; read/search/other tool "
     "calls contribute no evidence; tool_input_unavailable_in_source "
     "inputs invent no path/command; orphan tool results and calls "
@@ -124,7 +132,8 @@ MEM0_PLUGIN_CUSTOM_INSTRUCTIONS = (
 MEM0_PLUGIN_CHECKPOINT_EXCHANGES = 5
 MEM0_PLUGIN_CHECKPOINT_MESSAGES = 10
 MEM0_PLUGIN_CHECKPOINT_SOURCE_CHARS = 40000
-# extraction_message_batches: one add request carries at most 24000 tokens.
+# extraction_message_batches: one add request carries at most ~24000
+# estimated tokens (harness heuristic estimator, evidence included).
 MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS = 24000
 # first_prompt_memory_output: search(top_k=5, rerank=False, latest_only=True)
 # and format_context(max_context_chars=4000) with this heading.
@@ -138,9 +147,15 @@ MEM0_PLUGIN_PROFILE_DEVIATION = (
     "Platform; mem0 OSS 2.2.1 has no custom_categories (the plugin's five "
     "coding categories are not applied), no separate project/user "
     "instruction slots (both texts share custom_instructions, labelled) "
-    "and no latest_only search filter. Checkpoint cadence, the 24000-token "
-    "add budget, top_k=5 without rerank and the 4000-char context format "
-    "follow the plugin. The plugin's idle flush (300 s) and session-end "
+    "and no latest_only search filter. Checkpoint cadence, the "
+    "estimated 24000-token add budget (harness heuristic token "
+    "estimate, evidence included), top_k=5 without rerank and the "
+    "4000-char context format follow the plugin. Evidence is built "
+    "per checkpoint block (the plugin's flush packet), not per "
+    "harness segment: the 20-path cap, the 8000-char evidence cap and "
+    "the failed-command condition are block-level, and a single "
+    "oversized segment split across adds carries its evidence whole "
+    "on the last add only. The plugin's idle flush (300 s) and session-end "
     "flush are emulated by flushing pending exchanges at each probe barrier."
 )
 _PLUGIN_PROFILES = frozenset({"codex_plugin", "none"})
@@ -812,6 +827,168 @@ def _segment_messages_with_counts(
     counts["evidence_paths"] = evidence_paths
     counts["evidence_failed_commands"] = evidence_failed_commands
     return segments, len(rounds), len(messages), counts
+
+
+def _estimated_turn_tokens(turns: Sequence[Mapping[str, str]]) -> int:
+    """Heuristic token estimate of a rendered add (evidence included)."""
+
+    return token_count("\n".join(str(turn["content"]) for turn in turns))
+
+
+def _cut_turn_text(turn: Mapping[str, str], cap: int) -> list[dict[str, str]]:
+    """Cut one oversized turn into consecutive same-role turns, each
+    within ``cap`` estimated tokens (largest fitting prefix, repeated)."""
+
+    pieces: list[dict[str, str]] = []
+    rest = str(turn["content"])
+    while token_count(rest) > cap:
+        # token_count is monotone in the prefix length (appending text
+        # never merges existing \w+ runs), so binary-search the cut.
+        lo, hi, best = 1, len(rest), 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if token_count(rest[:mid]) <= cap:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        pieces.append({"role": str(turn["role"]), "content": rest[:best]})
+        rest = rest[best:]
+    if rest:
+        pieces.append({"role": str(turn["role"]), "content": rest})
+    return pieces
+
+
+def _cut_turns_to_cap(
+    turns: Sequence[Mapping[str, str]], cap: int
+) -> list[list[dict[str, str]]]:
+    """Greedily cut dialogue turns into consecutive chunks, each within
+    ``cap`` estimated tokens; an oversized single turn is cut by text."""
+
+    expanded: list[dict[str, str]] = []
+    for turn in turns:
+        plain = {"role": str(turn["role"]), "content": str(turn["content"])}
+        if token_count(plain["content"]) <= cap:
+            expanded.append(plain)
+        else:
+            expanded.extend(_cut_turn_text(plain, cap))
+    chunks: list[list[dict[str, str]]] = []
+    current: list[dict[str, str]] = []
+    for turn in expanded:
+        candidate = current + [turn]
+        if current and _estimated_turn_tokens(candidate) > cap:
+            chunks.append(current)
+            current = [turn]
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _ensure_plugin_cap(
+    segments: Sequence[Sequence[Mapping[str, str]]],
+) -> list[list[dict[str, str]]]:
+    """Final guarantee: every add within the estimated token cap."""
+
+    cap = MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS
+    out: list[list[dict[str, str]]] = []
+    for segment in segments:
+        if _estimated_turn_tokens(segment) <= cap:
+            out.append([dict(turn) for turn in segment])
+        else:
+            out.extend(_cut_turns_to_cap(segment, cap))
+    return out
+
+
+def _render_plugin_records(
+    records: Sequence[Mapping[str, Any]],
+) -> tuple[list[list[dict[str, str]]], dict[str, int]]:
+    """Render one (sub-)block with block-level evidence, no token cap."""
+
+    source = [dict(m) for record in records for m in record["source"]]
+    segments, _rounds, _count, counts = _segment_messages_with_counts(
+        source,
+        rounds_per_add=max(1, len(split_rounds(source))),
+        max_messages_per_add=None,
+        max_rendered_tokens_per_add=None,
+    )
+    return segments, counts
+
+
+_PLUGIN_COUNT_KEYS = (
+    "tool_fed",
+    "tool_pairs",
+    "orphan_tool_results",
+    "tool_calls_without_result",
+    "evidence_paths",
+    "evidence_failed_commands",
+)
+
+
+def _plugin_single_record_segments(
+    source: Sequence[Mapping[str, Any]],
+) -> tuple[list[list[dict[str, str]]], dict[str, int]]:
+    """One oversized planner record: split by messages into consecutive
+    adds, the record's evidence carried whole on the last add only."""
+
+    units = [_Unit((dict(message),)) for message in source]
+    calls, counts = _distill_tool_calls(units)
+    evidence, n_paths, n_failed = _evidence_for_calls(calls)
+    counts = dict(counts)
+    counts["evidence_paths"] = n_paths
+    counts["evidence_failed_commands"] = n_failed
+    turns = [turn for message in source for turn in _dialogue_turns(message)]
+    chunks = (
+        _cut_turns_to_cap(turns, MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS)
+        if turns
+        else []
+    )
+    if evidence:
+        if chunks:
+            chunks[-1] = _append_evidence(chunks[-1], evidence)
+        else:
+            chunks = [_append_evidence([], evidence)]
+    return _ensure_plugin_cap(chunks), counts
+
+
+def _plugin_block_sub_segments(
+    block: Sequence[Mapping[str, Any]],
+) -> tuple[list[list[dict[str, str]]], dict[str, int]]:
+    """Render one checkpoint block into adds within the estimated cap.
+
+    The block is first rendered whole (block-level evidence included
+    in the estimate). If it exceeds the cap it is split greedily at
+    planner-record boundaries; a single record that still exceeds the
+    cap is split by messages (see ``_plugin_single_record_segments``).
+    """
+
+    cap = MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS
+    parts: list[list[Mapping[str, Any]]] = []
+    current: list[Mapping[str, Any]] = []
+    for record in block:
+        candidate = current + [record]
+        segments, _counts = _render_plugin_records(candidate)
+        over = any(_estimated_turn_tokens(segment) > cap for segment in segments)
+        if current and over:
+            parts.append(current)
+            current = [record]
+        else:
+            current = candidate
+    if current:
+        parts.append(current)
+    segments_all: list[list[dict[str, str]]] = []
+    counts_total = {key: 0 for key in _PLUGIN_COUNT_KEYS}
+    for part in parts:
+        segments, counts = _render_plugin_records(part)
+        if len(part) == 1 and any(
+            _estimated_turn_tokens(segment) > cap for segment in segments
+        ):
+            segments, counts = _plugin_single_record_segments(part[0]["source"])
+        segments_all.extend(segments)
+        for key in _PLUGIN_COUNT_KEYS:
+            counts_total[key] += int(counts.get(key) or 0)
+    return _ensure_plugin_cap(segments_all), counts_total
 
 
 # ---------------------------------------------------------------------------
@@ -1985,7 +2162,12 @@ class Mem0OssBackend:
     def _mark_record_submitted(self, entry: dict[str, Any]) -> None:
         with self._stats_lock:
             s = self._stats
-            s.planner_segments_submitted += 1
+            # One planned entry is one planner segment in the default
+            # profile; a codex_plugin checkpoint block covers one
+            # planner segment per record in its round_ids.
+            s.planner_segments_submitted += len(
+                entry.get("round_ids") or [entry["round_id"]]
+            )
             s.rounds += int(entry["rounds"])
             s.messages += int(entry["messages"])
             tool_counts = entry.get("tool_counts") or {}
@@ -2075,13 +2257,18 @@ class Mem0OssBackend:
         """Group a stage's records the way the plugin's Stop hook flushes.
 
         Port of ``select_checkpoint_events``: pending exchanges are flushed
-        as one block once 5 exchanges, 10 messages (user prompts plus
-        assistant replies) or 40000 source chars are pending, never
-        splitting an exchange. What is still pending at the end of the
-        stage is flushed at the probe barrier (the plugin's idle flush
-        after 300 s, or SessionEnd). Each block is split into add requests
-        of at most 24000 tokens (``extraction_message_batches``), cutting
-        only between whole messages.
+        as one block once 5 exchanges, 10 messages or 40000 source chars
+        are pending, never splitting an exchange. Message counting mirrors
+        upstream: per record, each non-empty user text counts once and
+        all assistant texts of the record together count once (upstream
+        glues a round's assistant texts into one transcript message).
+        What is still pending at the end of the stage is flushed at the
+        probe barrier (the plugin's idle flush after 300 s, or
+        SessionEnd). Each block becomes add requests within the
+        estimated 24000-token budget (``extraction_message_batches``,
+        evidence included): an over-budget block splits at record
+        boundaries, and a single oversized record splits by messages
+        with its evidence on the last add.
         """
 
         blocks: list[list[dict[str, Any]]] = []
@@ -2090,12 +2277,20 @@ class Mem0OssBackend:
         for record in records:
             current.append(record)
             exchanges += 1
+            user_texts = 0
+            has_assistant_text = False
             for message in record["source"]:
                 role = str(message.get("role") or "")
                 text = as_text(message.get("content"))
-                if role in {"user", "assistant"} and text.strip():
-                    messages += 1
+                if not text.strip():
+                    continue
+                if role == "user":
+                    user_texts += 1
                     chars += len(text)
+                elif role == "assistant":
+                    has_assistant_text = True
+                    chars += len(text)
+            messages += user_texts + (1 if has_assistant_text else 0)
             if (
                 exchanges >= MEM0_PLUGIN_CHECKPOINT_EXCHANGES
                 or messages >= MEM0_PLUGIN_CHECKPOINT_MESSAGES
@@ -2109,12 +2304,9 @@ class Mem0OssBackend:
         planned: list[dict[str, Any]] = []
         for block in blocks:
             source = [dict(m) for record in block for m in record["source"]]
-            sub_segments, rounds, count, tool_counts = _segment_messages_with_counts(
-                source,
-                rounds_per_add=max(1, len(split_rounds(source))),
-                max_messages_per_add=None,
-                max_rendered_tokens_per_add=MEM0_PLUGIN_MAX_EXTRACTION_INPUT_TOKENS,
-            )
+            sub_segments, tool_counts = _plugin_block_sub_segments(block)
+            rounds = len(split_rounds(source))
+            count = len(source)
             round_ids = [str(record["round_id"]) for record in block]
             planned.append(
                 {
@@ -2407,8 +2599,11 @@ class Mem0OssBackend:
         tokens = token_count(text) if text else 0
         if text and tokens > self.budget_tokens:
             text, tokens, _trunc, extra, kept = pack_complete_context(
-                entries, self.budget_tokens, min_items=0,
-                preamble=MEM0_PLUGIN_CONTEXT_HEADING, separator="\n",
+                entries,
+                self.budget_tokens,
+                min_items=0,
+                preamble=MEM0_PLUGIN_CONTEXT_HEADING,
+                separator="\n",
             )
             omitted += extra
             entries = [entries[i] for i in kept]
