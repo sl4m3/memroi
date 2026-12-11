@@ -103,6 +103,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from harness.config_env import ConfigEnvError, expand_config_env
 from harness.codex_transcript import (
     as_text,
     render_codex_rollout,
@@ -622,6 +623,10 @@ def validate_cognee_config(
 
     if not isinstance(raw, Mapping):
         raise SessionActionError("cognee config: expected a JSON object")
+    try:
+        raw = expand_config_env(raw)
+    except ConfigEnvError as exc:
+        raise SessionActionError(f"cognee config: {exc}") from exc
     _check_keys(raw, _TOP_KEYS, "top level")
     if raw.get("schema_version") != 1:
         raise SessionActionError("cognee config: schema_version must be 1")

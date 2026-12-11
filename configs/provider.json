@@ -11,7 +11,7 @@
   "timeout_s": 300,
   "max_output_tokens": 4096,
   "api_key_env": "MODEL_API_KEY",
-  "provider_token_file": "../ledgermind/ledgermind-platform/deploy/secrets/meta_token",
+  "provider_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/meta_token",
   "provider_rpm": 150,
   "provider_tpm": 3000000,
   "prompt_cache_key": true

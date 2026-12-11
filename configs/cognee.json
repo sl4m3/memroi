@@ -6,7 +6,7 @@
     "digest": "sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906"
   },
   "plugin": {
-    "root": "/home/stanislav/Проекты/cognee-codex-plugin-1.8.2",
+    "root": "${COGNEE_PLUGIN_ROOT:-~/Проекты/cognee-codex-plugin-1.8.2}",
     "package": "topoteretes/cognee-integrations#integrations/codex/plugins/cognee",
     "version": "1.8.2",
     "commit": "3c7614cf4de0048728e1a4a47ba1bfb212de3b59",
@@ -48,12 +48,12 @@
     "max_concurrent": 12
   },
   "embedding": {
-    "upstream_base_url": "http://127.0.0.1:8766/v1",
+    "upstream_base_url": "${MEMROI_INFERENCE_URL:-http://127.0.0.1:8766/v1}",
     "model": "nemotron-3-embed-1b-bf16",
     "dimensions": 2048,
     "max_input_tokens": 32768,
     "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
-    "api_key_token_file": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/deploy/secrets/inference.token"
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/inference.token"
   },
   "reranker": {
     "mode": "none_on_pin"

@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from harness.config_env import ConfigEnvError, expand_config_env
 from harness.codex_transcript import render_codex_rollout
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds
 from harness.session_action_baselines import (
@@ -416,6 +417,10 @@ def validate_ledgermind_config(
 
     if not isinstance(raw, Mapping):
         raise SessionActionError("ledgermind config: expected a JSON object")
+    try:
+        raw = expand_config_env(raw)
+    except ConfigEnvError as exc:
+        raise SessionActionError(f"ledgermind config: {exc}") from exc
     _check_keys(raw, _TOP_KEYS, "top level")
     if raw.get("schema_version") != 1:
         raise SessionActionError("ledgermind config: schema_version must be 1")

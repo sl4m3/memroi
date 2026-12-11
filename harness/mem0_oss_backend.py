@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from harness.config_env import ConfigEnvError, expand_config_env
 from harness.codex_transcript import as_text, tool_call_parts, tool_result_id
 from harness.session_action_baselines import (
     MemoryContext,
@@ -882,6 +883,10 @@ def validate_mem0_config(
 
     if not isinstance(raw, Mapping):
         raise SessionActionError("mem0 config: expected a JSON object")
+    try:
+        raw = expand_config_env(raw)
+    except ConfigEnvError as exc:
+        raise SessionActionError(f"mem0 config: {exc}") from exc
     _check_keys(raw, _TOP_KEYS, "top level")
     if raw.get("schema_version") != 1:
         raise SessionActionError("mem0 config: schema_version must be 1")

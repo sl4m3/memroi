@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from harness.config_env import expand_config_env, expand_string  # noqa: E402
 from harness import ledgermind_backend as lmb  # noqa: E402
 from harness import run_retention  # noqa: E402
 from harness import session_action_baselines as sab  # noqa: E402
@@ -69,6 +70,12 @@ def _trim_offline(config: dict) -> dict:
     config["reme_config_digest"] = ""
     config["reme"] = {}
     return config
+
+
+def _expanded_template() -> dict:
+    """Shipped ledgermind template with ``${VAR}`` placeholders expanded."""
+
+    return expand_config_env(sab.load_json(ROOT / "configs" / "ledgermind.json"))
 
 
 FAKE_HOOK_BODY = """
@@ -401,7 +408,7 @@ print(json.dumps(results))
 
 
 def test_driver_semantic_language_validates_in_real_localconfig(tmp_path):
-    template = sab.load_json(ROOT / "configs" / "ledgermind.json")
+    template = _expanded_template()
     lab_python = Path(str(template["local_python"])).expanduser()
     if not lab_python.is_file():
         pytest.skip(f"lab venv python unavailable: {lab_python}")
@@ -471,7 +478,7 @@ def test_prepare_marker_aborts_for_bridge_without_transcript(tmp_path, monkeypat
 
 
 def test_prepare_marker_passes_for_configured_hook_binary(tmp_path, monkeypatch):
-    template = sab.load_json(ROOT / "configs" / "ledgermind.json")
+    template = _expanded_template()
     hook_path = Path(str(template["hook_binary"])).expanduser()
     if not hook_path.is_file():
         pytest.skip(f"configured hook binary unavailable: {hook_path}")
@@ -1358,8 +1365,13 @@ def test_driver_resolution_env_missing_fails_loudly(monkeypatch):
 def test_server_start_fails_loudly_when_resolution_env_unset(
     tmp_path, monkeypatch, capfd
 ):
-    lab_python = Path(
-        "/home/stanislav/Проекты/ledgermind/ledgermind-platform/lab/.venv/bin/python"
+    lab_python = (
+        Path(expand_string("${LEDGERMIND_ROOT:-~/Проекты/ledgermind}"))
+        / "ledgermind-platform"
+        / "lab"
+        / ".venv"
+        / "bin"
+        / "python"
     )
     if not lab_python.is_file():
         pytest.skip("lab venv python unavailable for driver subprocess test")
@@ -1959,7 +1971,7 @@ print(json.dumps(results))
 
 
 def test_raw_round_via_real_bridge_five_forms(tmp_path):
-    template = sab.load_json(ROOT / "configs" / "ledgermind.json")
+    template = _expanded_template()
     hook_path = Path(str(template["hook_binary"])).expanduser()
     integrations_python = hook_path.parent / "python"
     if not integrations_python.is_file():
@@ -2080,7 +2092,7 @@ print(
 
 
 def test_seed_home_writes_full_valid_localconfig(tmp_path, monkeypatch):
-    template = sab.load_json(ROOT / "configs" / "ledgermind.json")
+    template = _expanded_template()
     lab_python = Path(str(template["local_python"])).expanduser()
     if not lab_python.is_file():
         pytest.skip(f"lab venv python unavailable: {lab_python}")
@@ -2169,7 +2181,7 @@ def lms_driver_spec(cfg, home: Path, core: Path) -> dict:
 
 
 def _template_hook_binary() -> Path:
-    template = sab.load_json(ROOT / "configs" / "ledgermind.json")
+    template = _expanded_template()
     return Path(str(template["hook_binary"])).expanduser()
 
 
@@ -2477,7 +2489,7 @@ print("UNEXPECTEDLY VALID")
 
 
 def test_driver_rejects_corrupted_seeded_config(tmp_path, monkeypatch):
-    template = sab.load_json(ROOT / "configs" / "ledgermind.json")
+    template = _expanded_template()
     lab_python = Path(str(template["local_python"])).expanduser()
     if not lab_python.is_file():
         pytest.skip(f"lab venv python unavailable: {lab_python}")
@@ -2537,7 +2549,7 @@ print(
 
 
 def test_shipped_template_and_scenario_seed_and_lifecycle(tmp_path, monkeypatch):
-    template = sab.load_json(ROOT / "configs" / "ledgermind.json")
+    template = _expanded_template()
     lab_python = Path(str(template["local_python"])).expanduser()
     hook_path = Path(str(template["hook_binary"])).expanduser()
     integrations_python = hook_path.parent / "python"
