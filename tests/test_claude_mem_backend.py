@@ -35,7 +35,12 @@ MINI_CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 RUN_URL = "https://api.meta.ai/v1"
 RUN_MODEL = "muse-ember-1.1"
 COST_PER_OBSERVER_CALL = 0.001
-TIMEOUTS = {"SessionStart": 20.0, "UserPromptSubmit": 20.0, "PostToolUse": 5.0, "Stop": 60.0}
+TIMEOUTS = {
+    "SessionStart": 20.0,
+    "UserPromptSubmit": 20.0,
+    "PostToolUse": 5.0,
+    "Stop": 60.0,
+}
 
 # Shape of the shipped plugin/hooks/codex-hooks.json (commands shortened
 # to their last line, which is what the parser reads).
@@ -47,27 +52,57 @@ REGISTRATION = {
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "_P=x; node \"$_P/scripts/bun-runner.js\" "
-                        "\"$_P/scripts/worker-service.cjs\" hook codex context",
+                        "command": '_P=x; node "$_P/scripts/bun-runner.js" '
+                        '"$_P/scripts/worker-service.cjs" hook codex context',
                         "timeout": 20,
                     }
                 ],
             }
         ],
         "UserPromptSubmit": [
-            {"hooks": [{"type": "command", "command": "x hook codex session-init", "timeout": 20}]}
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "x hook codex session-init",
+                        "timeout": 20,
+                    }
+                ]
+            }
         ],
         "PreToolUse": [
-            {"hooks": [{"type": "command", "command": "x hook codex file-context", "timeout": 30}]}
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "x hook codex file-context",
+                        "timeout": 30,
+                    }
+                ]
+            }
         ],
         "PostToolUse": [
             {
                 "matcher": ".*",
-                "hooks": [{"type": "command", "command": "x hook codex observation", "timeout": 5}],
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "x hook codex observation",
+                        "timeout": 5,
+                    }
+                ],
             }
         ],
         "Stop": [
-            {"hooks": [{"type": "command", "command": "x hook codex summarize", "timeout": 60}]}
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "x hook codex summarize",
+                        "timeout": 60,
+                    }
+                ]
+            }
         ],
     }
 }
@@ -165,8 +200,15 @@ class FakeMcp:
             raise RuntimeError("MCP server exited")
         self.calls.append((name, dict(arguments)))
         if name == "get_observations" and not arguments.get("ids"):
-            return {"content": [{"type": "text", "text": "ids required"}], "isError": True}
-        return {"content": [{"type": "text", "text": f"{name} result for {json.dumps(arguments)}"}]}
+            return {
+                "content": [{"type": "text", "text": "ids required"}],
+                "isError": True,
+            }
+        return {
+            "content": [
+                {"type": "text", "text": f"{name} result for {json.dumps(arguments)}"}
+            ]
+        }
 
     def close(self) -> None:
         self.closed = True
@@ -241,7 +283,9 @@ class FakeWorker:
         if command == "observation":
             if self.meter is not None:
                 self.meter.observer_call()
-            self.observations.append(f"{body['tool_name']}: {str(body['tool_response'])[:40]}")
+            self.observations.append(
+                f"{body['tool_name']}: {str(body['tool_response'])[:40]}"
+            )
             self.busy_polls = max(self.busy_polls, 1)
             return 0, json.dumps({"continue": True, "suppressOutput": True}), ""
         if command == "summarize":
@@ -256,14 +300,18 @@ class FakeWorker:
             lines += [f"#{i} {obs}" for i, obs in enumerate(self.observations, 1)]
             if self.summaries:
                 lines += ["", "Last summary: " + self.summaries[-1]]
-            return 0, json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "SessionStart",
-                        "additionalContext": "\n".join(lines),
+            return (
+                0,
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "SessionStart",
+                            "additionalContext": "\n".join(lines),
+                        }
                     }
-                }
-            ), ""
+                ),
+                "",
+            )
         raise AssertionError(command)
 
     def status(self, url: str, *, timeout: float) -> dict[str, Any]:
@@ -331,9 +379,15 @@ def _round(round_id: str, *, n: int = 1) -> dict[str, Any]:
     for i in range(n):
         cid = f"{round_id}-c{i}"
         messages.append(
-            {"role": "assistant", "content": "", "tool_calls": [_call(cid, "terminal", {"command": f"ls {i}"})]}
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_call(cid, "terminal", {"command": f"ls {i}"})],
+            }
         )
-        messages.append({"role": "tool", "tool_call_id": cid, "content": f"file{i}.txt"})
+        messages.append(
+            {"role": "tool", "tool_call_id": cid, "content": f"file{i}.txt"}
+        )
     messages.append({"role": "assistant", "content": f"done {round_id}"})
     return {"round_id": round_id, "messages": messages, "part": 1}
 
@@ -383,7 +437,9 @@ def test_plugin_root_comes_from_env() -> None:
 
 def test_redacted_dict_holds_references_never_secret_values(monkeypatch) -> None:
     monkeypatch.setenv("MODEL_API_KEY", "sk-very-secret")
-    resolved = cm.validate_claude_mem_config(_raw(), run_base_url=RUN_URL, run_model=RUN_MODEL)
+    resolved = cm.validate_claude_mem_config(
+        _raw(), run_base_url=RUN_URL, run_model=RUN_MODEL
+    )
     text = json.dumps(resolved.redacted_dict())
     assert "sk-very-secret" not in text
     assert "MODEL_API_KEY" in text
@@ -396,7 +452,10 @@ def test_redacted_dict_holds_references_never_secret_values(monkeypatch) -> None
         (lambda raw: raw["package"].update(version="17.3.4"), "pinned"),
         (lambda raw: raw["package"].update(name="other"), "claude-mem"),
         (lambda raw: raw["package"].update(tarball_sha256="abc"), "tarball_sha256"),
-        (lambda raw: raw["package"]["file_sha256"].pop("scripts/bun-runner.js"), "pin exactly"),
+        (
+            lambda raw: raw["package"]["file_sha256"].pop("scripts/bun-runner.js"),
+            "pin exactly",
+        ),
         (lambda raw: raw["settings"].update(CLAUDE_MEM_MODEL="x"), "unknown settings"),
         (lambda raw: raw["limits"].update(settle_polls=0), "settle_polls"),
         (lambda raw: raw["limits"].pop("barrier_timeout_s"), "missing"),
@@ -414,12 +473,16 @@ def test_config_rejects_bad_values(mutate, message) -> None:
     raw = _raw()
     mutate(raw)
     with pytest.raises(SessionActionError, match=message):
-        cm.validate_claude_mem_config(raw, run_base_url=RUN_URL, run_model=RUN_MODEL, env={})
+        cm.validate_claude_mem_config(
+            raw, run_base_url=RUN_URL, run_model=RUN_MODEL, env={}
+        )
 
 
 def test_config_requires_a_model_when_llm_model_is_null() -> None:
     with pytest.raises(SessionActionError, match="no model"):
-        cm.validate_claude_mem_config(_raw(), run_base_url=RUN_URL, run_model=None, env={})
+        cm.validate_claude_mem_config(
+            _raw(), run_base_url=RUN_URL, run_model=None, env={}
+        )
 
 
 # -- pinned plugin ------------------------------------------------------------
@@ -497,7 +560,13 @@ def test_plan_maps_messages_to_codex_hooks_in_order() -> None:
 def test_plan_pairs_results_across_segments_and_counts_orphans() -> None:
     pending: dict[str, Any] = {}
     first = cm.plan_hook_events(
-        [{"role": "assistant", "content": "", "tool_calls": [_call("c1", "read_file", {"path": "a"})]}],
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_call("c1", "read_file", {"path": "a"})],
+            }
+        ],
         pending,
     )
     assert first.events == [] and "c1" in pending
@@ -514,8 +583,14 @@ def test_plan_pairs_results_across_segments_and_counts_orphans() -> None:
 
 
 def test_assistant_text_alongside_tool_calls_is_not_a_turn_end() -> None:
-    msg = {"role": "assistant", "content": "let me look", "tool_calls": [_call("c", "terminal", {})]}
-    plan = cm.plan_hook_events([msg, {"role": "tool", "tool_call_id": "c", "content": "x"}], {})
+    msg = {
+        "role": "assistant",
+        "content": "let me look",
+        "tool_calls": [_call("c", "terminal", {})],
+    }
+    plan = cm.plan_hook_events(
+        [msg, {"role": "tool", "tool_call_id": "c", "content": "x"}], {}
+    )
     assert [e.event for e in plan.events] == ["PostToolUse"]
 
 
@@ -555,13 +630,18 @@ def test_ingest_replays_hooks_waits_for_worker_and_settles_cost(tmp_path) -> Non
     assert guard.reserved == 2
 
 
-def test_hook_env_points_at_route_and_never_carries_a_real_key(tmp_path, monkeypatch) -> None:
+def test_hook_env_points_at_route_and_never_carries_a_real_key(
+    tmp_path, monkeypatch
+) -> None:
     monkeypatch.setenv("MODEL_API_KEY", "sk-upstream")
     backend, worker = _backend(tmp_path)
     backend.ingest_rounds([_round("r1")])
     env = worker.envs[0]
     assert env["CLAUDE_MEM_PROVIDER"] == "openai-compatible"
-    assert env["CLAUDE_MEM_OPENAI_COMPAT_BASE_URL"] == "http://127.0.0.1:9/claude-mem-S1/v1"
+    assert (
+        env["CLAUDE_MEM_OPENAI_COMPAT_BASE_URL"]
+        == "http://127.0.0.1:9/claude-mem-S1/v1"
+    )
     assert env["CLAUDE_MEM_OPENAI_COMPAT_MODEL"] == RUN_MODEL
     assert env["CLAUDE_MEM_OPENAI_COMPAT_API_KEY"] == "route-client-key"
     assert env["CLAUDE_MEM_DATA_DIR"] == str(backend.data_dir)
@@ -572,7 +652,10 @@ def test_hook_env_points_at_route_and_never_carries_a_real_key(tmp_path, monkeyp
     assert env["UV_CACHE_DIR"] == str(cache / "uv")
     assert env["UV_PYTHON_INSTALL_DIR"] == str(cache / "python")
     link = backend.home / ".cache" / "chroma"
-    assert link.is_symlink() and link.resolve() == (cache / "home" / ".cache" / "chroma").resolve()
+    assert (
+        link.is_symlink()
+        and link.resolve() == (cache / "home" / ".cache" / "chroma").resolve()
+    )
     assert env["DO_NOT_TRACK"] == "1" and env["CLAUDE_MEM_TELEMETRY"] == "0"
     assert env["CLAUDE_MEM_CODEX_HOOK"] == "1"
     assert "sk-upstream" not in json.dumps(worker.envs)
@@ -581,11 +664,15 @@ def test_hook_env_points_at_route_and_never_carries_a_real_key(tmp_path, monkeyp
 
 def test_reasoning_effort_uses_the_product_knobs(tmp_path) -> None:
     listed, _ = _backend(tmp_path / "a", effort="low")
-    assert listed.reasoning_env() == {"CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT": "low"}
+    assert listed.reasoning_env() == {
+        "CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT": "low"
+    }
     unlisted, _ = _backend(tmp_path / "b", effort="minimal")
     env = unlisted.reasoning_env()
     assert env["CLAUDE_MEM_OPENAI_COMPAT_REASONING"] == "on"
-    assert json.loads(env["CLAUDE_MEM_OPENAI_COMPAT_EXTRA_BODY"]) == {"reasoning_effort": "minimal"}
+    assert json.loads(env["CLAUDE_MEM_OPENAI_COMPAT_EXTRA_BODY"]) == {
+        "reasoning_effort": "minimal"
+    }
     none, _ = _backend(tmp_path / "c", effort=None)
     assert none.reasoning_env() == {}
 
@@ -630,7 +717,9 @@ def test_barrier_timeout_is_memory_backend_error(tmp_path) -> None:
 
 
 def test_family_and_run_event_caps(tmp_path) -> None:
-    backend, _ = _backend(tmp_path / "a", resolved=_resolved(max_hook_events_per_family=3))
+    backend, _ = _backend(
+        tmp_path / "a", resolved=_resolved(max_hook_events_per_family=3)
+    )
     with pytest.raises(MemoryBackendError, match="per family"):
         backend.ingest_rounds([_round("r1", n=3)])
     assert backend.stats()["cap_exceeded"] is True
@@ -792,7 +881,9 @@ def _offline_claude_mem_config(tmp_path: Path, workers: dict[str, FakeWorker]) -
 def _probes(bundle_dir: Path) -> list[dict[str, Any]]:
     return [
         json.loads(line)
-        for line in (bundle_dir / "probes.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in (bundle_dir / "probes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.strip()
     ]
 
@@ -826,6 +917,27 @@ def test_runner_offline_full_run_with_fake_worker(tmp_path) -> None:
     assert block["render_deviation"] == cm.CLAUDE_MEM_RENDER_DEVIATION
     assert block["continuous"]["stages_planned"] == planned
     assert block["deviations"]
+    # The manifest contract is the one the probe agent was offered:
+    # claude-mem's own MCP tools before finish, digest matching the
+    # digest recorded on the provider calls of the run.
+    call_rows = [
+        json.loads(line)
+        for line in (bundle_dir / "calls.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    recorded_digests = {
+        row["output_contract_digest"]
+        for row in call_rows
+        if row.get("output_contract_digest")
+    }
+    mcp_names = set(config["_claude_mem_config"].mcp_tools)
+    for contract in manifest["output_contracts_by_probe"].values():
+        names = [t["function"]["name"] for t in contract["tools"]]
+        assert names[-1] == "finish"
+        assert mcp_names <= set(names)
+        assert contract["schema_digest"] in recorded_digests
 
     metrics = json.loads((bundle_dir / "metrics.json").read_text(encoding="utf-8"))
     extraction = metrics["memory_extraction"]
@@ -833,9 +945,13 @@ def test_runner_offline_full_run_with_fake_worker(tmp_path) -> None:
     assert extraction["metering_complete"] is True
     assert extraction["mcp_tools"] == list(config["_claude_mem_config"].mcp_tools)
     assert extraction["chroma_enabled"] is True
-    assert extraction["mcp_tool_calls"] == sum(len(w.mcp.calls) for w in workers.values())
+    assert extraction["mcp_tool_calls"] == sum(
+        len(w.mcp.calls) for w in workers.values()
+    )
     assert all(w.mcp.closed for w in workers.values())
-    observer_calls = sum(len(w.observations) + len(w.summaries) for w in workers.values())
+    observer_calls = sum(
+        len(w.observations) + len(w.summaries) for w in workers.values()
+    )
     assert extraction["extraction_calls"] == observer_calls > 0
     assert extraction["extraction_cost_usd"] == pytest.approx(
         observer_calls * COST_PER_OBSERVER_CALL

@@ -116,10 +116,53 @@ def test_without_memory_tools_the_probe_is_unchanged() -> None:
     assert provider.contracts[0] == sab.output_contract(catalog)
 
 
+def _manifest_for(parts, tool_definitions_by_probe=None) -> dict[str, Any]:
+    task = parts["task"]
+    return sab.build_manifest(
+        config={"arms": ["claude_mem"], "mode": "offline", "language": "en"},
+        tasks={"P1": task},
+        rubrics={"P1": parts["rubric"]},
+        prompts={"P1": sab.build_agent_system_prompt(task, language="en")},
+        catalogs={"P1": sab.action_catalog(task)},
+        source_hashes={"sessions": "s", "rubric": "r"},
+        derived=True,
+        tool_definitions_by_probe=tool_definitions_by_probe,
+    )
+
+
+def test_manifest_contract_includes_memory_tools_the_probe_saw() -> None:
+    parts = mini_parts()
+    catalog = sab.action_catalog(parts["task"])
+    definitions = StubTools().definitions
+    manifest = _manifest_for(parts, {"P1": definitions})
+    contract = manifest["output_contracts_by_probe"]["P1"]
+    # Descriptor-for-descriptor the contract the provider was handed,
+    # demand digest included (the review finding: it used to record
+    # the tool-less contract, so the digest diverged from the calls).
+    assert contract == sab.output_contract(catalog, definitions)
+    names = [t["function"]["name"] for t in contract["tools"]]
+    assert names[-2:] == ["search", "finish"]
+
+
+def test_manifest_contract_without_memory_tools_stays_legacy() -> None:
+    parts = mini_parts()
+    catalog = sab.action_catalog(parts["task"])
+    manifest = _manifest_for(parts)
+    contract = manifest["output_contracts_by_probe"]["P1"]
+    assert contract == sab.output_contract(catalog)
+    assert "search" not in [t["function"]["name"] for t in contract["tools"]]
+    # A probe that never got tools in a mixed run keeps the legacy
+    # byte-identical contract too.
+    mixed = _manifest_for(parts, {"OTHER": StubTools().definitions})
+    assert mixed["output_contracts_by_probe"]["P1"] == contract
+
+
 def test_memory_tool_calls_do_not_use_task_actions() -> None:
     tools = StubTools(max_calls=2)
     result, provider, _parts = _probe(
-        [_search("s1"), _search("s2", "window"), RECORD, FINISH], tools=tools, max_actions=2
+        [_search("s1"), _search("s2", "window"), RECORD, FINISH],
+        tools=tools,
+        max_actions=2,
     )
     trace = result["trace"]
     assert trace["termination_reason"] == "model_finish"
@@ -128,7 +171,10 @@ def test_memory_tool_calls_do_not_use_task_actions() -> None:
     assert [c["tool"] for c in trace["memory_tool_calls"]] == ["search", "search"]
     assert [c["step"] for c in trace["memory_tool_calls"]] == [1, 1]
     assert trace["memory_tool_result_tokens"] > 0
-    assert tools.calls == [("search", {"query": "deployment"}), ("search", {"query": "window"})]
+    assert tools.calls == [
+        ("search", {"query": "deployment"}),
+        ("search", {"query": "window"}),
+    ]
     # Agent calls: 2 search turns + 2 task actions, all in the call slice.
     assert len(result["calls"]) == 4
     assert [p.get("memory_tool_turn") for p in trace["agent_prompts"]] == [0, 1, 2, 0]
@@ -187,7 +233,10 @@ def test_provider_passes_arrays_only_for_tools_that_declare_them() -> None:
                 "type": "function",
                 "function": {
                     "name": "finish",
-                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                    },
                 },
             },
         ]
@@ -207,7 +256,9 @@ def test_probe_tools_offers_only_the_configured_read_only_tools(tmp_path) -> Non
     names = [d["function"]["name"] for d in tools.definitions]
     assert names == list(backend.config.mcp_tools)
     assert "save_memory" not in tools.names
-    get_obs = next(d for d in tools.definitions if d["function"]["name"] == "get_observations")
+    get_obs = next(
+        d for d in tools.definitions if d["function"]["name"] == "get_observations"
+    )
     assert "$schema" not in get_obs["function"]["parameters"]
     assert get_obs["function"]["description"] == "Step 3"
     assert tools.max_calls == backend.config.mcp_max_calls_per_probe
@@ -284,7 +335,9 @@ def test_coerce_argument(value, schema, expected) -> None:
 # -- Chroma ---------------------------------------------------------------------
 
 
-def _chroma_db(data_dir: Path, *, observations: int, summaries: int, prompts: int) -> None:
+def _chroma_db(
+    data_dir: Path, *, observations: int, summaries: int, prompts: int
+) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(data_dir / "claude-mem.db")
     conn.executescript(
@@ -317,12 +370,22 @@ def test_chroma_lag_follows_the_products_watermarks(tmp_path) -> None:
     assert backend._chroma_lag() == 11  # no state yet: everything is behind
     _sync_state(
         backend.data_dir,
-        {"observations": 5, "summaries": 2, "prompts": 3, "pending": {"summaries": [3]}},
+        {
+            "observations": 5,
+            "summaries": 2,
+            "prompts": 3,
+            "pending": {"summaries": [3]},
+        },
     )
     assert backend._chroma_lag() == 1
     _sync_state(
         backend.data_dir,
-        {"observations": 5, "summaries": 3, "prompts": 3, "fragmentReconciliation": {"summaries": [2]}},
+        {
+            "observations": 5,
+            "summaries": 3,
+            "prompts": 3,
+            "fragmentReconciliation": {"summaries": [2]},
+        },
     )
     assert backend._chroma_lag() == 1
     _sync_state(backend.data_dir, {"observations": 5, "summaries": 3, "prompts": 3})
@@ -344,7 +407,9 @@ def test_barrier_waits_for_chroma_to_index_every_row(tmp_path) -> None:
     def sleep(_s: float) -> None:
         polls["n"] += 1
         if polls["n"] == 4:
-            _sync_state(backend.data_dir, {"observations": 2, "summaries": 1, "prompts": 1})
+            _sync_state(
+                backend.data_dir, {"observations": 2, "summaries": 1, "prompts": 1}
+            )
 
     backend._sleep = sleep
     backend.ingest_rounds([_round("r1", n=0)])
@@ -353,7 +418,9 @@ def test_barrier_waits_for_chroma_to_index_every_row(tmp_path) -> None:
 
 
 def test_chroma_off_skips_the_index_barrier_and_cache(tmp_path) -> None:
-    off = dataclasses.replace(_resolved(), settings={"CLAUDE_MEM_CHROMA_ENABLED": "false"})
+    off = dataclasses.replace(
+        _resolved(), settings={"CLAUDE_MEM_CHROMA_ENABLED": "false"}
+    )
     backend, _ = _backend(tmp_path, resolved=off)
     _chroma_db(backend.data_dir, observations=2, summaries=0, prompts=0)
     assert off.chroma_enabled is False
@@ -372,16 +439,24 @@ def _plugin_with_worker(tmp_path: Path, text: str) -> Path:
 
 
 def test_prefetch_downloads_once_into_the_shared_cache(tmp_path, monkeypatch) -> None:
-    bundle = " ".join(
-        p for p in cm.CHROMA_UVX_PINS if not p.startswith("--") and "chroma-mcp" not in p
-    ) + ' "chroma-mcp" _X="0.2.6"'  # the bundle builds name + "==" + version
+    bundle = (
+        " ".join(
+            p
+            for p in cm.CHROMA_UVX_PINS
+            if not p.startswith("--") and "chroma-mcp" not in p
+        )
+        + ' "chroma-mcp" _X="0.2.6"'
+    )  # the bundle builds name + "==" + version
     root = _plugin_with_worker(tmp_path, f"spawn uvx {bundle}")
     uvx = tmp_path / "bin" / "uvx"
     uvx.parent.mkdir()
     uvx.write_text("#!/bin/sh\n")
     uvx.chmod(0o755)
     resolved = dataclasses.replace(
-        _resolved(), plugin_root=str(root), cache_dir=str(tmp_path / "cache"), uvx=str(uvx)
+        _resolved(),
+        plugin_root=str(root),
+        cache_dir=str(tmp_path / "cache"),
+        uvx=str(uvx),
     )
     seen: list[dict[str, Any]] = []
 

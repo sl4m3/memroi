@@ -1985,6 +1985,7 @@ def build_manifest(
     catalogs: Mapping[str, Sequence[Mapping[str, Any]]],
     source_hashes: Mapping[str, str],
     derived: bool,
+    tool_definitions_by_probe: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     rubric_versions = {
         int(value.get("version", 2))
@@ -2056,8 +2057,19 @@ def build_manifest(
             "fallback": False,
         },
         "catalogs_by_probe": {key: list(value) for key, value in catalogs.items()},
+        # A probe whose agent was offered the memory product's own tools
+        # (claude_mem) records the contract the provider actually saw,
+        # extra tools included; ``None`` (every other arm) keeps the
+        # legacy byte-identical contract.
         "output_contracts_by_probe": {
-            key: output_contract(value) for key, value in catalogs.items()
+            key: output_contract(
+                value,
+                list(tool_definitions_by_probe[key])
+                if tool_definitions_by_probe is not None
+                and key in tool_definitions_by_probe
+                else None,
+            )
+            for key, value in catalogs.items()
         },
         "notes": [
             "Protocol-compatible reimplementation; no LedgerMind source code is imported.",

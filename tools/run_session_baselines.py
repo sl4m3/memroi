@@ -5132,6 +5132,7 @@ def _assemble_and_write_arm_bundle(
     guard: BudgetGuard,
     generation_gate: GenerationGate | None,
     results: Mapping[int, tuple[dict[str, Any], list[dict[str, Any]], Any]],
+    tool_definitions_by_probe: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble per-job results into the arm bundle (job order).
 
@@ -5164,6 +5165,7 @@ def _assemble_and_write_arm_bundle(
         catalogs={job["probe_id"]: action_catalog(job["task"]) for job in jobs},
         source_hashes=hashes,
         derived=derived,
+        tool_definitions_by_probe=tool_definitions_by_probe,
     )
     metrics = aggregate_metrics(
         arm=arm,
@@ -7287,6 +7289,9 @@ def _run_claude_mem_family_parallel(
     families = _scenario_families(jobs, part2_full_round=False)
     run_counter: dict[str, int] = {"events": 0}
     run_lock = threading.Lock()
+    # Definitions each probe's agent was offered, for the manifest
+    # contract (the provider saw them; the digest must match).
+    tool_definitions_by_probe: dict[str, Any] = {}
     run_token = uuid.uuid4().hex[:8]
     limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
     meter_limiter = proxy_limiter if proxy_limiter is not None else limiter
@@ -7416,6 +7421,11 @@ def _run_claude_mem_family_parallel(
                         if callable(getattr(backend, "probe_tools", None))
                         else None
                     )
+                    if probe_tools is not None:
+                        with run_lock:
+                            tool_definitions_by_probe[str(job["probe_id"])] = [
+                                dict(d) for d in probe_tools.definitions
+                            ]
                 except (MemoryBackendError, ContextOverflow) as exc:
                     trace = (
                         _empty_overflow_trace(job, arm, exc)
@@ -7545,7 +7555,15 @@ def _run_claude_mem_family_parallel(
                 except Exception:
                     pass
     return _assemble_and_write_arm_bundle(
-        config, arm, jobs, hashes, derived, guard, generation_gate, results
+        config,
+        arm,
+        jobs,
+        hashes,
+        derived,
+        guard,
+        generation_gate,
+        results,
+        tool_definitions_by_probe=tool_definitions_by_probe or None,
     )
 
 
