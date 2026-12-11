@@ -2021,6 +2021,12 @@ def build_manifest(
         manifest["cognee"] = (
             dict(cognee_block) if isinstance(cognee_block, Mapping) else {}
         )
+    if config.get("letta_file_sha256"):
+        manifest["letta_file_sha256"] = str(config["letta_file_sha256"])
+        manifest["letta_config_digest"] = str(config.get("letta_config_digest") or "")
+        manifest["letta_image_digest"] = str(config.get("letta_image_digest") or "")
+        letta_block = config.get("letta")
+        manifest["letta"] = dict(letta_block) if isinstance(letta_block, Mapping) else {}
     if config.get("judge_enabled"):
         from .session_action_judge import judge_manifest_block
 

@@ -100,6 +100,13 @@ from harness.cognee_backend import (  # noqa: E402
     validate_cognee_config,
 )
 from harness.cognee_server import CogneeServer  # noqa: E402
+from harness.letta_backend import (  # noqa: E402
+    LETTA_DREAM_DEVIATION,
+    LETTA_PROBE_READ_PATH,
+    LettaBackend,
+    validate_letta_config,
+)
+from harness.letta_server import LettaServer  # noqa: E402
 from harness.reme_server import RemeShardServer  # noqa: E402
 from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
@@ -125,6 +132,7 @@ VALID_ARMS = (
     "reme",
     "hindsight",
     "cognee",
+    "letta",
 )
 LEGACY_ARMS = ("no_memory", "raw_history", "sqlite_fts5")
 
@@ -220,6 +228,12 @@ DEFAULTS: dict[str, Any] = {
     "cognee_image_digest": "",
     "cognee": {},
     "_cognee_config": None,
+    "letta_file": None,
+    "letta_file_sha256": "",
+    "letta_config_digest": "",
+    "letta_image_digest": "",
+    "letta": {},
+    "_letta_config": None,
 }
 
 
@@ -729,6 +743,50 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "detached plugin watchers (exit/idle) are terminated at backend close so no post-run improve fires after the server closes",
             ],
         }
+    # The Letta template is measured run configuration, read only from
+    # the scenario overlay (same pattern as hindsight_file). Secrets are
+    # never stored: only env names/token-file refs, resolved in memory
+    # by the server module at start.
+    config["letta_file"] = overlay.get("letta_file")
+    config["letta_file_sha256"] = ""
+    config["letta_config_digest"] = ""
+    config["letta_image_digest"] = ""
+    config["letta"] = {}
+    config.pop("_letta_config", None)
+    if config["letta_file"] is not None:
+        letta_ref = config["letta_file"]
+        if not isinstance(letta_ref, str) or not letta_ref.strip():
+            raise SessionActionError("letta_file must be a non-empty string")
+        letta_path = _resolve_sidecar_file(letta_ref, path, "letta_file")
+        resolved_letta = validate_letta_config(
+            load_json(letta_path),
+            run_base_url=str(config.get("base_url") or "") or None,
+            run_model=str(config.get("model") or "") or None,
+        )
+        config["letta_file"] = letta_ref
+        config["_letta_config"] = resolved_letta
+        config["letta_file_sha256"] = digest_file(letta_path)
+        config["letta_config_digest"] = digest_json(resolved_letta.redacted_dict())
+        config["letta_image_digest"] = resolved_letta.image_digest
+        config["letta"] = {
+            "config": resolved_letta.redacted_dict(),
+            "image": resolved_letta.image_ref,
+            "model_handle": resolved_letta.model_handle,
+            "probe_read_path": LETTA_PROBE_READ_PATH,
+            "ingest": (
+                "per probe checkpoint: one Codex rollout file of the family "
+                "history so far (shared renderer, real message times, clean "
+                "split) in a fresh read-only corpus dir, then one letta dream run"
+            ),
+            "deviations": [
+                LETTA_DREAM_DEVIATION,
+                "backend local only: agents, conversations and MemFS live in a per-family state dir; Letta Cloud is never used and telemetry is off (LETTA_CODE_TELEM=0, the product's own switch)",
+                "model front on the host: Letta Code always streams and the metering route rejects streams, so the front relays each call unstreamed and re-emits it as SSE; it adds reasoning_effort=memory_reasoning_effort, which Letta Code never sends to an openai-compatible model it discovered via /models",
+                "every checkpoint dreams a fresh agent over the cumulative history (the product's own dream creates a new agent each run); cost grows with the number of probes per family",
+                "probe gets the dreamed agent's core memory exactly as Letta Code compiles it into the system prompt (MemFS v2 root files + MEMORY.md + deferred-memory index from committed HEAD), packed whole-block into memory_injection_budget_tokens; the query is unused and child-directory memory appears only as its index (the probe agent has no tools to open it)",
+                "no --budget-usd (product default: no dream budget); the optional trajectory Python package the prompt mentions is not installed (the image does not ship it)",
+            ],
+        }
     # Semantic-judge settings are measured run configuration, read only
     # from the scenario overlay (same pattern as hooks_file/mem0_file):
     # judge_* keys in the provider file are deliberately ignored, so
@@ -970,6 +1028,19 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "hook entrypoints and inference services); offline is "
                 "allowed only with a test _cognee_server_factory or "
                 "_cognee_backend_factory seam"
+            )
+    if "letta" in config["arms"]:
+        if not config.get("_letta_config"):
+            raise SessionActionError(
+                "letta arm requires letta_file with a resolvable letta config"
+            )
+        if config["mode"] == "offline" and not (
+            config.get("_letta_server_factory") or config.get("_letta_backend_factory")
+        ):
+            raise SessionActionError(
+                "letta arm requires live mode (Letta Code container and "
+                "inference services); offline is allowed only with a test "
+                "_letta_server_factory or _letta_backend_factory seam"
             )
     if config["max_actions"] <= 0 or config["top_k"] <= 0:
         raise SessionActionError("max_actions and top_k must be positive")
@@ -2976,6 +3047,8 @@ def _aggregate_memory_stats(
         return _aggregate_hindsight_stats(config, arm_memory_stats)
     if arm == "cognee":
         return _aggregate_cognee_stats(config, arm_memory_stats)
+    if arm == "letta":
+        return _aggregate_letta_stats(config, arm_memory_stats)
     resolved_mem0 = config["_mem0_config"]
 
     def total(key: str) -> int:
@@ -3293,6 +3366,19 @@ def run_arm(
             proxy_limiter=proxy_limiter,
             gateway=gateway,
         )
+    if arm == "letta":
+        return _run_letta_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
     if arm == "cognee":
         return _run_cognee_family_parallel(
             config,
@@ -3534,6 +3620,19 @@ def _run_arm_parallel(
         )
     if arm == "hindsight":
         return _run_hindsight_family_parallel(
+            config,
+            arm,
+            jobs,
+            hashes,
+            derived,
+            guard,
+            generation_gate,
+            quota_limiter=quota_limiter,
+            proxy_limiter=proxy_limiter,
+            gateway=gateway,
+        )
+    if arm == "letta":
+        return _run_letta_family_parallel(
             config,
             arm,
             jobs,
@@ -5547,6 +5646,387 @@ def _run_hindsight_family_parallel(
     )
 
 
+# ---------------------------------------------------------------------------
+# letta arm (Letta Code + dream; harness/letta_backend.py, letta_server.py)
+# ---------------------------------------------------------------------------
+
+
+def _letta_families(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Letta family plan: clean split (dream reads the rendered history)."""
+
+    return _scenario_families(jobs, part2_full_round=False)
+
+
+def _letta_checkpoint_count(jobs: list[dict[str, Any]]) -> int:
+    return sum(len(family["entries"]) for family in _letta_families(jobs))
+
+
+def letta_work_root(config: Mapping[str, Any]) -> Path:
+    return Path(config["out_dir"]) / str(config["name"]) / "letta_work"
+
+
+def _call_factory(factory: Any, resolved: Any, kwargs: Mapping[str, Any]) -> Any:
+    try:
+        parameters = list(inspect.signature(factory).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    names = {p.name for p in parameters}
+    has_var_kw = any(p.kind == p.VAR_KEYWORD for p in parameters)
+    accepted = {
+        key: value for key, value in kwargs.items() if has_var_kw or key in names
+    }
+    positional = [
+        p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+    ]
+    if has_var_kw or "resolved_config" in names or len(positional) >= 1:
+        return factory(resolved, **accepted)
+    return factory(**accepted)
+
+
+def _make_letta_server(
+    config: Mapping[str, Any],
+    *,
+    run_token: str,
+    workdir: str | Path,
+    limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> Any:
+    resolved = config["_letta_config"]
+    kwargs: dict[str, Any] = {
+        "workdir": workdir,
+        "run_token": run_token,
+        "reasoning_effort": config.get("memory_reasoning_effort"),
+        "rates": _hindsight_rates(config),
+        "limiter": limiter,
+        "gateway": gateway,
+    }
+    factory = config.get("_letta_server_factory")
+    if factory is not None:
+        return _call_factory(factory, resolved, kwargs)
+    return LettaServer(resolved, **kwargs)
+
+
+def _make_letta_backend(
+    config: Mapping[str, Any],
+    scenario_id: str,
+    *,
+    server: Any,
+    run_token: str,
+    guard: BudgetGuard,
+    workdir: str | Path,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "scenario_id": str(scenario_id),
+        "workdir": workdir,
+        "budget_tokens": config["memory_injection_budget_tokens"],
+        "top_k": config["top_k"],
+        "server": server,
+        "run_token": run_token,
+        "guard": guard,
+        "reasoning_effort": config.get("memory_reasoning_effort"),
+    }
+    factory = config.get("_letta_backend_factory")
+    if factory is not None:
+        return _call_factory(factory, config["_letta_config"], kwargs)
+    return LettaBackend(config["_letta_config"], **kwargs)
+
+
+def _aggregate_letta_stats(
+    config: Mapping[str, Any],
+    arm_memory_stats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = config["_letta_config"]
+
+    def total(key: str) -> int:
+        return sum(int(row.get(key) or 0) for row in arm_memory_stats)
+
+    def total_cost(key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in arm_memory_stats)
+
+    family_errors = []
+    for row in arm_memory_stats:
+        parts: list[str] = []
+        if row.get("error"):
+            parts.append(str(row["error"]))
+        parts.extend(str(item) for item in row.get("fork_errors") or [])
+        if parts:
+            family_errors.append(
+                {
+                    "scenario_id": str(row.get("scenario_id") or row.get("probe_id") or ""),
+                    "error": "; ".join(parts),
+                }
+            )
+    return {
+        "captures": total("captures"),
+        "capture_missing": total("capture_missing"),
+        "segments_incomplete": total("segments_incomplete"),
+        "dream_runs": total("dream_runs"),
+        "dream_failures": total("dream_failures"),
+        "recall_calls": total("recall_calls"),
+        "search_calls": total("search_calls"),
+        "extraction_calls": total("extraction_calls"),
+        "extraction_prompt_tokens": total("extraction_prompt_tokens"),
+        "extraction_completion_tokens": total("extraction_completion_tokens"),
+        "extraction_cached_tokens": total("extraction_cached_tokens"),
+        "extraction_cost_usd": total_cost("extraction_cost_usd"),
+        "embedding_calls": 0,
+        "embedding_tokens": 0,
+        "embedding_cost_usd": 0.0,
+        "mcp_tool_calls": 0,
+        "metering_complete": all(
+            bool(row.get("metering_complete")) for row in arm_memory_stats
+        ),
+        "family_errors": family_errors,
+        "caps": {
+            "max_rounds_per_probe": resolved.limits.max_rounds_per_probe,
+            "calls_per_dream_reserve": resolved.limits.calls_per_dream_reserve,
+        },
+        "cap_exceeded_probes": [
+            str(row.get("probe_id") or row.get("scenario_id"))
+            for row in arm_memory_stats
+            if row.get("cap_exceeded")
+        ],
+        "status": "metered_proxy",
+    }
+
+
+def _run_letta_family_parallel(
+    config: Mapping[str, Any],
+    arm: str,
+    jobs: list[dict[str, Any]],
+    hashes: Mapping[str, str],
+    derived: bool,
+    guard: BudgetGuard,
+    generation_gate: GenerationGate | None = None,
+    quota_limiter: Any | None = None,
+    proxy_limiter: Any | None = None,
+    gateway: Any | None = None,
+) -> dict[str, Any]:
+    """Family-parallel letta execution (one runtime, state dir per family).
+
+    Each family dreams once per probe checkpoint over its history so far
+    and the probe reads the dreamed agent's core memory. Failure
+    semantics mirror the other family arms: a failed dream (or budget
+    stop) poisons the rest of the family, a failed core-memory read marks
+    only that probe ``memory_error``, and agent ``ProviderError`` never
+    poisons.
+    """
+
+    workers = _workers_of(config)
+    families = _letta_families(jobs)
+    run_token = uuid.uuid4().hex[:8]
+    limiter = _resolve_run_limiter(config, generation_gate, quota_limiter)
+    thread_state = threading.local()
+    created_providers: list[Any] = []
+    providers_lock = threading.Lock()
+    mock_reject = set(config["mock_reject_probe_ids"])
+
+    def thread_provider() -> Any:
+        provider = getattr(thread_state, "provider", None)
+        if provider is None:
+            provider = create_chat_provider(
+                dict(config),
+                guard=guard,
+                mock_reject_probe_ids=mock_reject,
+                quota_limiter=limiter,
+                generation_semaphore=(
+                    generation_gate.semaphore if generation_gate is not None else None
+                ),
+            )
+            thread_state.provider = provider
+            with providers_lock:
+                created_providers.append(provider)
+        return provider
+
+    hooks_registry = config.get("_hooks_registry")
+    judge_client = _make_judge_client(
+        config, guard, generation_gate, quota_limiter=limiter
+    )
+    workdir = letta_work_root(config)
+    family_backends: dict[str, Any] = {}
+    server_holder: list[Any] = []
+
+    def stage_row(
+        backend: Any, before: Mapping[str, Any], job: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        stats_delta = getattr(backend, "stats_delta", None)
+        row = dict(stats_delta(before)) if callable(stats_delta) else dict(backend.stats())
+        row["probe_id"] = str(job["probe_id"])
+        return row
+
+    def process_family(
+        family: dict[str, Any],
+    ) -> dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]]:
+        out: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+        server = server_holder[0]
+        scenario_id = str(family["scenario_id"])
+        backend = _make_letta_backend(
+            config,
+            scenario_id,
+            server=server,
+            run_token=run_token,
+            guard=guard,
+            workdir=workdir,
+        )
+        family_backends[scenario_id] = backend
+        poison_exc: BaseException | None = None
+        try:
+            for entry in family["entries"]:
+                job = entry["job"]
+                index = entry["job_index"]
+                query = retrieval_query(job["task"])
+                dispatcher = None
+                if hooks_registry is not None and hooks_registry.entries:
+                    dispatcher = HookDispatcher(
+                        hooks_registry,
+                        probe_id=str(job["probe_id"]),
+                        task_id=str(job["task"].get("id") or job["probe_id"]),
+                        arm=arm,
+                        scenario_id=scenario_id,
+                    )
+                if poison_exc is not None:
+                    if isinstance(poison_exc, ContextOverflow):
+                        trace = _empty_overflow_trace(job, arm, poison_exc)
+                    else:
+                        trace = _memory_error_trace(job, arm, poison_exc)
+                    out[index] = (_attach_hook_events(trace, dispatcher), [], None)
+                    continue
+                before = backend.stats()
+                try:
+                    backend.ingest_rounds(entry["segments"])
+                except (MemoryBackendError, ContextOverflow) as exc:
+                    trace = (
+                        _empty_overflow_trace(job, arm, exc)
+                        if isinstance(exc, ContextOverflow)
+                        else _memory_error_trace(job, arm, exc)
+                    )
+                    out[index] = (
+                        _attach_hook_events(trace, dispatcher),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    poison_exc = exc
+                    continue
+                try:
+                    memory = _hindsight_recall(backend, query, str(job["probe_id"]))
+                except MemoryBackendError as exc:
+                    out[index] = (
+                        _attach_hook_events(_memory_error_trace(job, arm, exc), dispatcher),
+                        [],
+                        stage_row(backend, before, job),
+                    )
+                    continue
+                row = stage_row(backend, before, job)
+                if dispatcher is not None:
+                    dispatcher.emit(
+                        "memory_recalled",
+                        step=None,
+                        fields={
+                            "backend": str(memory.diagnostics.get("backend") or arm),
+                            "tokens": memory.tokens,
+                            "item_count": memory.item_count,
+                            "omitted_count": memory.omitted_count,
+                            "diagnostics_digest": digest_json(memory.diagnostics),
+                            "memory_text_digest": digest_text(memory.text),
+                            "query_digest": digest_text(query),
+                        },
+                    )
+                provider = thread_provider()
+                calls_start = len(provider.records)
+                try:
+                    result = run_action_probe(
+                        task=job["task"],
+                        rubric=job["rubric"],
+                        memory=memory,
+                        provider=provider,
+                        arm=arm,
+                        language=config["language"],
+                        max_actions=config["max_actions"],
+                        hooks=dispatcher,
+                        judge_client=judge_client,
+                        forbidden_by_field=job.get("forbidden"),
+                        judge_config=judge_config_from_config(config)
+                        if judge_client is not None
+                        else None,
+                        live_capture=None,
+                    )
+                except ProviderError as exc:
+                    out[index] = (
+                        _attach_hook_events(_provider_error_trace(job, arm, exc), dispatcher),
+                        list(provider.records[calls_start:]),
+                        row,
+                    )
+                    continue
+                out[index] = (result["trace"], list(result["calls"]), row)
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
+        return out
+
+    results: dict[int, tuple[dict[str, Any], list[dict[str, Any]], Any]] = {}
+    try:
+        server = _make_letta_server(
+            config,
+            run_token=run_token,
+            workdir=workdir,
+            limiter=proxy_limiter if proxy_limiter is not None else limiter,
+            gateway=gateway,
+        )
+        server_holder.append(server)
+        server.start()
+        block = config.get("letta") if isinstance(config, dict) else None
+        if isinstance(block, dict):
+            block["server"] = {
+                "letta_version": str(getattr(server, "letta_version", "") or ""),
+                "image_digest": str(getattr(server, "image_digest", "") or ""),
+                "workdir": "letta_work",
+                "families": [str(family["scenario_id"]) for family in families],
+                "checkpoints_planned": sum(len(family["entries"]) for family in families),
+            }
+        pool_workers = max(1, min(workers, len(families) or 1))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futures = [pool.submit(process_family, family) for family in families]
+            for future in as_completed(futures):
+                results.update(future.result())
+        if isinstance(block, dict):
+            errors = {}
+            for family_id, fam_backend in family_backends.items():
+                fam_stats = fam_backend.stats()
+                parts = [str(fam_stats["error"])] if fam_stats.get("error") else []
+                parts.extend(str(item) for item in fam_stats.get("fork_errors") or [])
+                if parts:
+                    errors[family_id] = "; ".join(parts)
+            block.setdefault("server", {})["family_errors"] = errors
+        # Arm-end reconciliation: per-family front counters must sum to
+        # the /letta/ route ledger since server start.
+        reconcile = getattr(server, "reconcile", None)
+        if callable(reconcile):
+            verdict = reconcile()
+            if isinstance(block, dict):
+                block.setdefault("server", {})["reconcile"] = verdict
+            if not verdict.get("complete"):
+                for _trace, _calls, row in results.values():
+                    if isinstance(row, dict):
+                        row["metering_complete"] = False
+    finally:
+        for server in server_holder:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for provider in created_providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    return _assemble_and_write_arm_bundle(
+        config, arm, jobs, hashes, derived, guard, generation_gate, results
+    )
+
+
 def run(config: Mapping[str, Any]) -> dict[str, Any]:
     jobs, hashes, derived = build_jobs(config)
     config = dict(config)
@@ -5600,6 +6080,12 @@ def run(config: Mapping[str, Any]) -> dict[str, Any]:
             cognee_family_rows = _cognee_families(jobs)
             derived_calls += sum(
                 int(row["rounds_planned"]) for row in cognee_family_rows
+            )
+        # Letta: every probe checkpoint runs one dream whose LLM calls
+        # each reserve one guard call at the model front.
+        if "letta" in config["arms"] and config.get("_letta_config") is not None:
+            derived_calls += _letta_checkpoint_count(jobs) * int(
+                config["_letta_config"].limits.calls_per_dream_reserve
             )
         # Semantic judge: at most one per-probe batch call per job.
         if config.get("judge_enabled"):

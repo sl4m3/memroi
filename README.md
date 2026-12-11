@@ -67,7 +67,11 @@ External memory systems (live only; each has a sidecar template in
 - `hindsight` — Hindsight coding-agent plugin with its native transcript
   feeding, pinned images (`configs/hindsight.json`);
 - `cognee` — Cognee Codex plugin with PostToolUse feeding and a delayed
-  cognify barrier, pinned image (`configs/cognee.json`).
+  cognify barrier, pinned image (`configs/cognee.json`);
+- `letta` — Letta Code on its local backend: `letta dream` over the
+  history at each probe checkpoint, the probe gets the dreamed agent's
+  core memory as Letta Code compiles it, pinned image
+  (`configs/letta.json`).
 
 The built-in arms keep the benchmark runnable with no keys and no
 services. Deferred axes and the leaderboard model are sketched in
@@ -173,6 +177,7 @@ live:
 | `configs/scenarios/all-reme.json` | live | `data/memory-lifecycle-2026-11-22/` | `reme` | ReMe block of the all-size live run (`reme_file` sidecar, no `mem0_file`/`ledgermind_file`); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-hindsight.json` | live | `data/memory-lifecycle-2026-11-22/` | `hindsight` | Hindsight run on the current corpus (`hindsight_file` sidecar); `budget_cap_usd` 3.0. |
 | `configs/scenarios/all-cognee.json` | live | `data/memory-lifecycle-2026-11-22/` | `cognee` | Cognee run on the current corpus (`cognee_file` sidecar); `budget_cap_usd` 10.0. |
+| `configs/scenarios/all-letta.json` | live | `data/memory-lifecycle-2026-11-22/` | `letta` | Letta Code + dream on the current corpus (`letta_file` sidecar); `budget_cap_usd` 3.0. |
 
 The block configs (`all-baselines.json`, `all-mem0.json`,
 `all-ledgermind.json`, `all-reme.json`) split the six-arm `all.json` run
@@ -280,7 +285,7 @@ operator code — no sandbox is promised. See
 
 - `harness/session_action_baselines.py` — protocol, backends,
   simulator, scoring, metrics, bundles, verifier.
-- `harness/{mem0_oss,ledgermind,reme,hindsight,cognee}_backend.py` —
+- `harness/{mem0_oss,ledgermind,reme,hindsight,cognee,letta}_backend.py` —
   the external memory arms (plus `*_server.py` helpers for the out-of-process arms).
 - `harness/session_action_judge.py` — the semantic judge overlay.
 - `harness/session_action_providers.py` — recording mock and live

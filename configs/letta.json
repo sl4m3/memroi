@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "image": {
+    "name": "letta/letta",
+    "tag": "0.34.98",
+    "digest": "sha256:6d7c70153a70529e9a073570e1764199fc7e29c3f89e4f8363d555f866fe475f"
+  },
+  "letta_code": {
+    "package": "@letta-ai/letta-code",
+    "version": "0.34.98",
+    "tarball_sha256": "a8acc552ff731a32e9cfc0c5d57ee1487742390e3bd532bbf7ae29c996636cae",
+    "dream_prompt_file": "harness/vendor/letta_dream_prompt_0.34.98.md",
+    "dream_prompt_sha256": "191872e3811a64fadc11a8327e249c2495c11addc6a6dbab1feb8de9edfcb7f8"
+  },
+  "llm": {
+    "model": null,
+    "base_url": null,
+    "api_key_env": "MODEL_API_KEY",
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/meta_token"
+  },
+  "limits": {
+    "dream_timeout_s": 3600,
+    "calls_per_dream_reserve": 400,
+    "max_rounds_per_probe": 240,
+    "startup_timeout_s": 300
+  }
+}
