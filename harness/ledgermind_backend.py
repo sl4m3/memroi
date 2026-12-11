@@ -1025,7 +1025,9 @@ class LedgerMindBackend:
         hook_binary = self.config.resolved_hook_binary_path()
         if not hook_binary.is_file() or not os.access(hook_binary, os.X_OK):
             raise SessionActionError(
-                f"ledgermind: hook binary is missing or not executable: {hook_binary}"
+                f"ledgermind: hook binary is missing or not executable: {hook_binary} "
+                "(fetch the release bundle first: "
+                "python3 tools/fetch_ledgermind_release.py)"
             )
         self._hook_binary = hook_binary
         self._verify_hook_bridge_marker(hook_binary)
