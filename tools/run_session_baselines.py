@@ -5161,6 +5161,12 @@ def _aggregate_langmem_stats(
     def total(key: str) -> int:
         return sum(int(row.get(key) or 0) for row in arm_memory_stats)
 
+    # Complete only when every family's metering is complete (same
+    # fail-closed shape as the cognee/hindsight aggregates); a family
+    # row without the flag counts as incomplete.
+    metering_complete = bool(arm_memory_stats) and all(
+        bool(row.get("metering_complete")) for row in arm_memory_stats
+    )
     return {
         "manager_calls": total("manager_calls"),
         "retried_manager_calls": total("retried_manager_calls"),
@@ -5181,6 +5187,9 @@ def _aggregate_langmem_stats(
         "extraction_cost_usd": sum(
             float(row.get("extraction_cost_usd") or 0.0) for row in arm_memory_stats
         ),
+        "failed_generations": total("failed_generations"),
+        "unparsed_generations": total("unparsed_generations"),
+        "metering_complete": metering_complete,
         "caps": {
             "max_manager_calls_per_family": resolved.max_manager_calls_per_family,
             "max_manager_calls_per_run": resolved.max_manager_calls_per_run,

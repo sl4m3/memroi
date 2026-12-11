@@ -478,8 +478,16 @@ def _usage_int(value: Any) -> int:
         return 0
 
 
-def usage_from_chat_result(result: Any) -> tuple[int, int, int]:
-    """(prompt, completion, cached) tokens from a LangChain ``ChatResult``."""
+def _usage_from_chat_result(
+    result: Any,
+) -> tuple[tuple[int, int, int], bool]:
+    """(prompt, completion, cached) tokens plus whether usage was found.
+
+    ``parsed`` is False when neither a generation's ``usage_metadata``
+    mapping nor the result's ``llm_output`` token-usage mapping is
+    present: the generation happened but its token usage could not be
+    read, so its cost cannot be settled honestly.
+    """
 
     prompt = completion = cached = 0
     found = False
@@ -494,7 +502,7 @@ def usage_from_chat_result(result: Any) -> tuple[int, int, int]:
             if isinstance(details, Mapping):
                 cached += _usage_int(details.get("cache_read"))
     if found:
-        return prompt, completion, cached
+        return (prompt, completion, cached), True
     llm_output = getattr(result, "llm_output", None)
     token_usage = (
         llm_output.get("token_usage") if isinstance(llm_output, Mapping) else None
@@ -505,7 +513,14 @@ def usage_from_chat_result(result: Any) -> tuple[int, int, int]:
         details = token_usage.get("prompt_tokens_details")
         if isinstance(details, Mapping):
             cached = _usage_int(details.get("cached_tokens"))
-    return prompt, completion, cached
+        return (prompt, completion, cached), True
+    return (prompt, completion, cached), False
+
+
+def usage_from_chat_result(result: Any) -> tuple[int, int, int]:
+    """(prompt, completion, cached) tokens from a LangChain ``ChatResult``."""
+
+    return _usage_from_chat_result(result)[0]
 
 
 class ManagerMeter:
@@ -514,14 +529,16 @@ class ManagerMeter:
     Order per generation: semaphore -> guard.reserve() -> limiter.acquire()
     -> HTTP, then the USD cost is settled from the provider-reported
     usage. A failed generation keeps its reserved guard slot and settles
-    zero. ``settle_hook(prompt, completion, cached, cost)`` feeds the
-    backend's counters.
+    zero. ``settle_hook(prompt, completion, cached, cost, failed,
+    unparsed)`` feeds the backend's counters: ``failed`` marks a call
+    that raised (its upstream spend, if any, is unknown) and
+    ``unparsed`` a completed call whose token usage could not be read.
     """
 
     def __init__(
         self,
         gate: GenerationGate | None,
-        settle_hook: Callable[[int, int, int, float], None] | None = None,
+        settle_hook: Callable[[int, int, int, float, bool, bool], None] | None = None,
     ) -> None:
         self.gate = gate
         self.settle_hook = settle_hook
@@ -529,25 +546,36 @@ class ManagerMeter:
     def run(self, messages: Any, call: Callable[[], Any]) -> Any:
         gate = self.gate
         if gate is None:
-            result = call()
-            prompt, completion, cached = usage_from_chat_result(result)
+            try:
+                result = call()
+            except BaseException:
+                if self.settle_hook is not None:
+                    self.settle_hook(0, 0, 0, 0.0, True, False)
+                raise
+            (prompt, completion, cached), parsed = _usage_from_chat_result(result)
             if self.settle_hook is not None:
-                self.settle_hook(prompt, completion, cached, 0.0)
+                self.settle_hook(prompt, completion, cached, 0.0, False, not parsed)
             return result
         with gate.semaphore:
             gate.guard.reserve()
             prompt = completion = cached = 0
+            failed = False
+            unparsed = False
             try:
                 if gate.limiter is not None:
                     gate.limiter.acquire(estimate_prompt_tokens(_jsonable(messages)))
                 result = call()
-                prompt, completion, cached = usage_from_chat_result(result)
+                (prompt, completion, cached), parsed = _usage_from_chat_result(result)
+                unparsed = not parsed
                 return result
+            except BaseException:
+                failed = True
+                raise
             finally:
                 cost = gate.cost_usd(prompt, completion, cached)
                 gate.guard.record_cost(cost)
                 if self.settle_hook is not None:
-                    self.settle_hook(prompt, completion, cached, cost)
+                    self.settle_hook(prompt, completion, cached, cost, failed, unparsed)
 
 
 def _jsonable(messages: Any) -> Any:
@@ -746,6 +774,9 @@ class _Counters:
     llm_completion_tokens: int = 0
     llm_cached_tokens: int = 0
     llm_cost_usd: float = 0.0
+    failed_generations: int = 0
+    unparsed_generations: int = 0
+    metering_complete: bool = False
     search_calls: int = 0
     retried_search_calls: int = 0
     records_submitted: int = 0
@@ -813,7 +844,15 @@ class LangMemBackend:
             except Exception:
                 pass
 
-    def _settle(self, prompt: int, completion: int, cached: int, cost: float) -> None:
+    def _settle(
+        self,
+        prompt: int,
+        completion: int,
+        cached: int,
+        cost: float,
+        failed: bool = False,
+        unparsed: bool = False,
+    ) -> None:
         with self._stats_lock:
             s = self._stats
             s.llm_calls += 1
@@ -821,6 +860,17 @@ class LangMemBackend:
             s.llm_completion_tokens += int(completion)
             s.llm_cached_tokens += int(cached)
             s.llm_cost_usd += float(cost)
+            if failed:
+                s.failed_generations += 1
+            if unparsed:
+                s.unparsed_generations += 1
+            # Metering is complete only when every generation so far
+            # completed and its usage was parsed and settled; a failed
+            # or unparsed generation may have spent upstream money we
+            # did not book, so the settled cost is a lower bound.
+            s.metering_complete = (
+                s.failed_generations == 0 and s.unparsed_generations == 0
+            )
 
     # -- ingest ----------------------------------------------------------------
 
@@ -973,6 +1023,9 @@ class LangMemBackend:
                 "extraction_completion_tokens": s.llm_completion_tokens,
                 "extraction_cached_tokens": s.llm_cached_tokens,
                 "extraction_cost_usd": s.llm_cost_usd,
+                "failed_generations": s.failed_generations,
+                "unparsed_generations": s.unparsed_generations,
+                "metering_complete": bool(s.metering_complete),
                 "search_calls": s.search_calls,
                 "retried_search_calls": s.retried_search_calls,
                 "records_submitted": s.records_submitted,

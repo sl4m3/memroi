@@ -69,7 +69,9 @@ def valid_raw() -> dict:
 def resolved(**overrides: Any) -> lmb.ResolvedLangMemConfig:
     import dataclasses
 
-    cfg = lmb.validate_langmem_config(valid_raw(), run_base_url="https://api.example/v1")
+    cfg = lmb.validate_langmem_config(
+        valid_raw(), run_base_url="https://api.example/v1"
+    )
     return dataclasses.replace(cfg, **overrides) if overrides else cfg
 
 
@@ -399,6 +401,7 @@ def test_meter_reserves_and_settles_on_the_arm_guard():
     assert gate.guard.calls == 1
     assert settled[0][:3] == (1_000_000, 1_000_000, 0)
     assert settled[0][3] == pytest.approx(3.0)
+    assert settled[0][4:] == (False, False)
     assert gate.guard.spent_usd == pytest.approx(3.0)
 
 
@@ -421,6 +424,71 @@ def test_meter_respects_the_guard_call_cap():
     meter.run(["a"], lambda: _Result(usage={"input_tokens": 1, "output_tokens": 1}))
     with pytest.raises(BudgetExceeded):
         meter.run(["b"], lambda: _Result())
+
+
+def _backend_driving_meter(call) -> lmb.LangMemBackend:
+    """Backend whose engine runs every turn through the backend meter."""
+
+    def factory(_cfg, meter):
+        engine = FakeEngine()
+
+        def process(messages):
+            meter.run(messages, call)
+            engine.turns.append(messages)
+
+        engine.process_turn = process
+        return engine
+
+    return lmb.LangMemBackend(
+        resolved(),
+        scenario_id="S1",
+        budget_tokens=4096,
+        engine_factory=factory,
+        generation_gate=_gate(),
+        sleep=lambda _s: None,
+    )
+
+
+def test_parsed_metered_generations_complete_the_metering():
+    backend = _backend_driving_meter(
+        lambda: _Result(
+            usage={
+                "input_tokens": 120,
+                "output_tokens": 12,
+                "input_token_details": {"cache_read": 3},
+            }
+        )
+    )
+    backend.ingest_rounds([{"round_id": "r1", "messages": ROUND}])
+    stats = backend.stats()
+    assert stats["extraction_calls"] == 1
+    assert stats["extraction_prompt_tokens"] == 120
+    assert stats["failed_generations"] == 0
+    assert stats["unparsed_generations"] == 0
+    assert stats["metering_complete"] is True
+
+
+def test_failed_generation_leaves_metering_incomplete():
+    def boom():
+        raise RuntimeError("HTTP 500")
+
+    backend = _backend_driving_meter(boom)
+    with pytest.raises(MemoryBackendError, match="manager failed"):
+        backend.ingest_rounds([{"round_id": "r1", "messages": ROUND}])
+    stats = backend.stats()
+    assert stats["failed_generations"] == 1
+    assert stats["unparsed_generations"] == 0
+    assert stats["metering_complete"] is False
+
+
+def test_unparsed_generation_leaves_metering_incomplete():
+    backend = _backend_driving_meter(lambda: _Result())
+    backend.ingest_rounds([{"round_id": "r1", "messages": ROUND}])
+    stats = backend.stats()
+    assert stats["extraction_calls"] == 1
+    assert stats["failed_generations"] == 0
+    assert stats["unparsed_generations"] == 1
+    assert stats["metering_complete"] is False
 
 
 def test_production_engine_refuses_a_missing_or_wrong_install(monkeypatch):
@@ -578,7 +646,9 @@ def _read_bundle(out_dir: Path, name: str, arm: str) -> dict:
         "metrics": json.loads((bundle / "metrics.json").read_text(encoding="utf-8")),
         "probes": [
             json.loads(line)
-            for line in (bundle / "probes.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in (bundle / "probes.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
             if line.strip()
         ],
     }
@@ -593,6 +663,38 @@ def test_runner_offline_requires_the_engine_seam(tmp_path):
     config.pop("_langmem_config")
     with pytest.raises(sab.SessionActionError, match="langmem_file"):
         runner.validate_config(config)
+
+
+def test_aggregate_langmem_stats_metering_is_fail_closed():
+    config = {"_langmem_config": resolved()}
+    complete = runner._aggregate_langmem_stats(
+        config,
+        [
+            {"metering_complete": True, "failed_generations": 0},
+            {"metering_complete": True, "unparsed_generations": 0},
+        ],
+    )
+    assert complete["metering_complete"] is True
+    assert complete["status"] == "metered_generation_gate"
+
+    incomplete = runner._aggregate_langmem_stats(
+        config,
+        [
+            {"metering_complete": True},
+            {
+                "metering_complete": False,
+                "failed_generations": 2,
+                "unparsed_generations": 1,
+            },
+        ],
+    )
+    assert incomplete["metering_complete"] is False
+    assert incomplete["failed_generations"] == 2
+    assert incomplete["unparsed_generations"] == 1
+
+    # A row without the flag at all is incomplete, and so is no row.
+    assert runner._aggregate_langmem_stats(config, [{}])["metering_complete"] is False
+    assert runner._aggregate_langmem_stats(config, [])["metering_complete"] is False
 
 
 def test_runner_family_path_ingests_once_and_probes_only_read(tmp_path):
@@ -617,6 +719,11 @@ def test_runner_family_path_ingests_once_and_probes_only_read(tmp_path):
     extraction = bundle["metrics"]["memory_extraction"]
     assert extraction["manager_calls"] == expected
     assert extraction["status"] == "metered_generation_gate"
+    # The fake engine never drives the meter, so no generation was
+    # settled: metering stays incomplete instead of claiming complete.
+    assert extraction["metering_complete"] is False
+    assert extraction["failed_generations"] == 0
+    assert extraction["unparsed_generations"] == 0
     assert bundle["metrics"]["costs"]["memory_cost_status"] == "metered_generation_gate"
     manifest = bundle["manifest"]
     assert manifest["langmem_file_sha256"] == "0" * 64
