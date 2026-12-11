@@ -840,9 +840,9 @@ def test_extraction_parallel_backends_share_gate_ceiling(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Gated parallel segments: one probe's segments dispatched as a batch on a
-# single Memory instance (spike-verified concurrent add), ceiling still
-# enforced only by the GenerationGate semaphore inside the LLM wrapper.
+# Gated segments: one probe's segments are added to a single Memory
+# instance one at a time in history order (mem0 reconciles each add against
+# what is already stored); the GenerationGate still meters every extraction.
 # ---------------------------------------------------------------------------
 
 _SEGMENT_RE = re.compile(r"SEG(\d+)")
@@ -943,9 +943,7 @@ def _indexed_backend(tmp_path, gate, *, fail_indices=(), run_token="tok-segpar")
     return backend, created, delegates, tracker
 
 
-def test_gated_segment_batch_runs_in_parallel_within_gate_ceiling(
-    tmp_path, monkeypatch
-):
+def test_gated_segment_batch_is_sequential_in_history_order(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     gate = _manual_gate(slots=3)
     assert gate.concurrency == 3
@@ -954,23 +952,23 @@ def test_gated_segment_batch_runs_in_parallel_within_gate_ceiling(
     )
     stats = backend.ingest_rounds(_records(_segment_messages(9)))
     assert stats["segments"] == 9
-    # Real parallelism happened and the combined ceiling held. Note pool
-    # size and gate slots are both 3 here by construction, so this test
-    # does not distinguish which of the two bound concurrency -- it only
-    # pins that concurrent generations stayed within the configured
-    # limit of 3 (gate/semaphore enforcement itself is pinned by the
-    # §7.2 agent-semaphore and extraction-ceiling tests above).
-    assert 1 < tracker["max"] <= 3
+    # mem0 reconciles each add against the memories already stored, so
+    # adds within one scope run one at a time in history order even when
+    # the gate has spare slots; the gate still meters every extraction.
+    assert tracker["max"] == 1
     assert tracker["current"] == 0
-    # Every segment added exactly once.
-    assert created[0].added_indices() == list(range(9))
+    added = [
+        int(_SEGMENT_RE.search(text).group(1))  # type: ignore[union-attr]
+        for text in created[0].added
+    ]
+    assert added == list(range(9))
     assert stats["add_calls"] == 9
     assert stats["extraction_calls"] == 9
     assert gate.guard.calls == 9
     backend.close()
 
 
-def test_gated_segment_batch_raises_lowest_index_error_after_all_futures(
+def test_gated_segment_batch_raises_lowest_index_error_after_all_attempts(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
@@ -980,10 +978,10 @@ def test_gated_segment_batch_raises_lowest_index_error_after_all_futures(
     )
     with pytest.raises(mob.MemoryBackendError) as excinfo:
         backend.ingest_rounds(_records(_segment_messages(9)))
-    # Deterministic by segment index, not by completion order.
+    # The earliest failing segment is reported.
     assert "boom-2" in str(excinfo.value)
     assert "boom-5" not in str(excinfo.value)
-    # All futures were awaited: every segment generation was attempted.
+    # Every segment generation was still attempted.
     assert sorted(delegates[0].attempted) == list(range(9))
     assert tracker["current"] == 0
     stats = backend.stats()

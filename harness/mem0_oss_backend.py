@@ -43,7 +43,6 @@ import time
 import urllib.request
 import uuid
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -1562,8 +1561,8 @@ class Mem0OssBackend:
         self._sleep = sleep_fn or time.sleep
         self.generation_gate = generation_gate
         # Per-backend usage sink fed by the mem0 response_callback. With a
-        # generation gate, segments of one probe are added in parallel on
-        # this one backend, so the sink is thread-local: the synchronous
+        # generation gate, adds may run on a worker thread of the family
+        # pool, so the sink is thread-local: the synchronous
         # callback attributes each entry to the thread running that
         # generation (see _ExtractionUsageSink). Ungated ingest never
         # registers the callback, so this stays inert there.
@@ -1987,10 +1986,17 @@ class Mem0OssBackend:
 
         Terminality is by completion of the adds: ``memory.add`` is
         synchronous in mem0, so returning from this method is the stage
-        barrier — a following ``recall`` sees every submitted fact. The
-        gated path parallelizes extraction over the stage's sub-segments
-        (store writes remain serialized by ``_WriteLockedStoreProxy``);
-        the ungated path is sequential and stops on the first error.
+        barrier — a following ``recall`` sees every submitted fact.
+        Both paths submit the stage's sub-segments strictly in history
+        order, one ``memory.add`` at a time: mem0 reconciles each add
+        against the memories already stored (ADD/UPDATE/DELETE), so the
+        order of adds decides which value ends up current. Parallel adds
+        let a superseded value land after its replacement and made the
+        arm's result depend on thread scheduling. Parallelism stays
+        across families (``workers``), never inside one family's history.
+        The gated path meters through the generation gate and attempts
+        every sub-segment before re-raising the earliest error; the
+        ungated path stops on the first error.
         Records rendering to zero turns (no dialogue and no semantic
         evidence) count as submitted empty segments (0 adds, never
         re-submitted); a record with evidence but no dialogue still
@@ -2011,13 +2017,10 @@ class Mem0OssBackend:
                     )
                 self._mark_record_submitted(entry)
             return self.stats_delta(before)
-        # Gated path: dispatch this stage's sub-segments as one batch on
-        # ONE Memory instance / one store (same semantics as the former
-        # per-probe gated ingest): only the expensive LLM extraction
-        # stays parallel, the generation ceiling is the shared
-        # GenerationGate semaphore, and every future runs to completion
-        # before the earliest-index error is re-raised.
-        gate = self.generation_gate
+        # Gated path: this stage's sub-segments go to ONE Memory instance
+        # / one store in history order; the shared GenerationGate meters
+        # extraction, and every sub-segment is attempted before the
+        # earliest-index error is re-raised.
         flat: list[tuple[int, list[dict[str, str]], str]] = []
         flat_entry: list[int] = []
         for entry_index, entry in enumerate(planned):
@@ -2027,29 +2030,21 @@ class Mem0OssBackend:
                 flat.append((entry_index, sub, str(entry["round_id"])))
                 flat_entry.append(entry_index)
         if flat:
-            concurrency = getattr(gate, "concurrency", None) or len(flat)
-            workers = min(int(concurrency), len(flat))
             errors: dict[int, BaseException] = {}
             succeeded: set[int] = set()
-            with ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix="mem0-segments"
-            ) as pool:
-                futures = [
-                    pool.submit(
-                        self._add_segment,
+            # Strict history order (see docstring): sequential adds, the
+            # gate still meters every extraction call.
+            for index, (_entry_index, sub, round_id) in enumerate(flat):
+                try:
+                    self._add_segment(
                         sub,
                         scope,
                         parallel=True,
                         round_id=round_id,
                     )
-                    for _entry_index, sub, round_id in flat
-                ]
-                for index, future in enumerate(futures):
-                    try:
-                        future.result()
-                        succeeded.add(index)
-                    except Exception as exc:
-                        errors[index] = exc
+                    succeeded.add(index)
+                except Exception as exc:
+                    errors[index] = exc
             # Mark records whose sub-segments all completed (in stage
             # order), including on the error path: those facts are in
             # the store and must never be submitted again.

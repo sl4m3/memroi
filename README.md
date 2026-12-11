@@ -114,7 +114,19 @@ Each arm writes `manifest.json`, `metrics.json`, `probes.jsonl`, and
 `calls.jsonl` under the config's `out_dir`, labelled
 `protocol: "action_task"` and checked by the dedicated
 `verify_action_bundle` verifier in
-`harness/session_action_baselines.py`.
+`harness/session_action_baselines.py`. That verifier checks layout and
+labels only; to check that a bundle's score actually follows from its
+evidence, run the scoring audit, which replays every probe's actions
+through the simulator, re-scores them against the published rubric
+(re-applying stored judge verdicts) and recomputes `metrics.json`:
+
+```bash
+python tools/audit_bundle.py <out_dir>/<name> \
+  --data-dir data/memory-lifecycle-2026-11-22
+```
+
+It exits non-zero if any evaluation, metric or data digest does not
+re-derive, and never calls a provider.
 
 Launching is always `--config <one file>` — there are no other CLI
 arguments. Exactly six canonical scenario configs are shipped, all of
@@ -215,6 +227,8 @@ operator code — no sandbox is promised. See
 - `harness/session_action_providers.py` — recording mock and live
   Chat Completions providers, budget guard, quota limiter.
 - `tools/run_session_baselines.py` — the only runner.
+- `harness/bundle_audit.py`, `tools/audit_bundle.py` — scoring audit
+  that re-derives a bundle's evaluations and metrics.
 - `configs/provider.json` — the one model/provider preset;
   `configs/scenarios/*.json` — the six canonical run configs
   (`mini.json`, `all.json`, `all-baselines.json`, `all-mem0.json`,
