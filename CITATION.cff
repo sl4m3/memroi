@@ -19,7 +19,7 @@ abstract: >-
   limiter. Three built-in arms (`no_memory`, `raw_history`, `sqlite_fts5`)
   run offline with a recording mock for self-tests; benchmark results come
   from explicitly gated live runs, which also cover external memory
-  systems (mem0 OSS, LedgerMind, ReMe, Hindsight, Cognee).
+  systems (mem0 OSS, LedgerMind, ReMe, Hindsight, Cognee, Supermemory).
 keywords:
   - agent-memory
   - benchmark

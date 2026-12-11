@@ -53,7 +53,9 @@
     "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/Проекты/ledgermind/ledgermind-platform/deploy/secrets}/inference.token"
   },
   "reranker": {
-    "provider": "rrf"
+    "provider": "cohere",
+    "endpoint": "http://127.0.0.1:8768/rerank",
+    "model": "Qwen/Qwen3-Reranker-0.6B"
   },
   "limits": {
     "max_rounds_per_probe": 240,

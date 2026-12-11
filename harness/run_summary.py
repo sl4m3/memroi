@@ -24,9 +24,16 @@ from typing import Any
 REFERENCE_ARM = "raw_history"
 SUMMARY_VERSION = 1
 COMPLETE_COST_STATUSES = frozenset(
-    {"not_applicable", "metered_proxy", "metered_gateway_jev_telemetry"}
+    {
+        "not_applicable",
+        "metered_proxy",
+        "metered_gateway_jev_telemetry",
+        "metered_generation_gate",
+    }
 )
-METERED_COST_STATUSES = frozenset({"metered_proxy", "metered_gateway_jev_telemetry"})
+METERED_COST_STATUSES = frozenset(
+    {"metered_proxy", "metered_gateway_jev_telemetry", "metered_generation_gate"}
+)
 
 
 def _ratio(value: float | None, base: float | None) -> float | None:
