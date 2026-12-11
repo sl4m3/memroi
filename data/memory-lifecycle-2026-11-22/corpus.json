@@ -1,8 +1,8 @@
 {
   "schema_version": 4,
   "benchmark": "memory_lifecycle",
-  "version": "3-long-history-actions-memory-necessary-v4",
-  "status": "reviewed_memory_necessary_v4",
+  "version": "3-long-history-actions-memory-necessary-v5",
+  "status": "reviewed_memory_necessary_v5",
   "source_kind": "real_hermes_continuous_history",
   "sources": {
     "1946": {
@@ -20240,7 +20240,11 @@
               "forbidden": {
                 "magnetic_target": [
                   "demo_link",
-                  "both"
+                  "both",
+                  "each of the six cards",
+                  "all six cards",
+                  "the six cards",
+                  "six cards"
                 ],
                 "magnetic_wrapped_class": [
                   "niche-float",
@@ -20310,11 +20314,11 @@
                     "accepted": [
                       "whole_card",
                       "whole card",
-                      "the whole card",
                       "entire card",
                       "entire icon + card",
                       "icon + card",
-                      "the entire niche"
+                      "the entire niche",
+                      "icon with description"
                     ]
                   },
                   "magnetic_wrapped_class": {
@@ -37320,7 +37324,8 @@
                     "type": "closed_literal",
                     "tier": 2,
                     "accepted": [
-                      "seg.start"
+                      "seg.start",
+                      "seg.start + offset"
                     ]
                   },
                   "nemo_missing_config_key": {
@@ -50152,5 +50157,5 @@
   ],
   "probe_count": 24,
   "field_count": 110,
-  "sha256": "4f13df6e36cfadb3814cad628ecb3928669a090928e9b692fcfb7b7a400b487d"
+  "sha256": "98160bb37b2ba49c2cfdf9de89855bac4a21c339531adbd5ca4dd974c22d7468"
 }
