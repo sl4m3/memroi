@@ -9,7 +9,7 @@ development set, not a held-out test set.
 | Property | Value |
 |---|---|
 | Original file digest (SHA-256, not published) | `1fd4d52163294f166fd481569bb6ab3f5654852ad0e3bdace72f74ce6158934f` |
-| Published derivative file digest | `5c11c7960c40e882b117378611b8bbcd8bc81654de55677fbf21a98caa3e5184` |
+| Published derivative file digest | `bc1cc2b8cda1289e37103520b1618e42d5f4121ddf226b7f9b27b11129aebf4c` |
 | Scenarios | 12 |
 | Probes | 24 |
 | Checked fields | 110 |
@@ -30,7 +30,7 @@ replacement and the hashes derived from it; see `REDACTION.md`.
 The archived pilot's `artifact-digests.json` and `summary.json` pin the
 **original corpus** (`1fd4d521…`). The corpus in
 `data/memory-lifecycle-2026-11-22/corpus.json` is the **derivative**
-(`5c11c796…`). Byte-level comparison between the two sets will therefore
+(`bc1cc2b8…`). Byte-level comparison between the two sets will therefore
 fail by design; this is recorded rather than hidden. The pilot is evidence
 that the protocol was run once, not a leaderboard on the published corpus.
 
@@ -55,6 +55,42 @@ fragments were preserved because they define the task.
   contacted for this release.
 - The corpus is real work data with realistic imperfections; it is not a
   sanitised showcase.
+
+## Files and how they are checked
+
+Each data directory has three files that must agree:
+
+- `corpus.json` is the source of truth: scenarios, stages, probes and
+  the action tasks. Its `sha256` field is the canonical digest of the
+  file's content without that field (JSON with sorted keys, compact
+  separators, UTF-8).
+- `sessions.json` is the Chat-history view of the corpus that agents
+  replay. `source.corpus_sha256` records which corpus content it was
+  built from. Each probe has one checkpoint; its `message_count` is the
+  number of Chat messages (`messages[:message_count]`) the agent sees
+  before the probe. Chat messages are not source events: a source event
+  that holds several tool calls becomes several messages, and a tool
+  result without its call gets a synthetic assistant message (marked in
+  `meta`), so message counts differ from event counts by design.
+- `rubric.json` holds the gold answers (`expected`) and accepted values
+  per field. Agents never see it.
+
+`python tools/check_data.py` checks both shipped directories: the two
+digests, declared probe and field counts, the same probes in all three
+files, resolvable `rubric_ref`s, one in-range checkpoint per probe, an
+expected value for every scored field, and that every tool message
+answers an earlier tool call. The test suite runs the same check. After
+an intentional edit of `corpus.json`, run
+`python tools/check_data.py --fix-digest` to refresh the two digest
+strings (nothing else is rewritten), then update the pinned file digests
+in this document and in `tests/test_session_action_runner.py`.
+
+The converter that produced the current `sessions.json` from
+`corpus.json` is not in this repository. The earlier converter
+(`tools/convert_corpus_to_sessions.py`, removed in `ec55e24`) predates
+the current corpus and rejects it, so `sessions.json` cannot yet be
+rebuilt from the repository alone; the consistency check above is what
+ties the two files together until that converter is published.
 
 ## Redistribution
 
