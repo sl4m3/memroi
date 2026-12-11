@@ -47,7 +47,6 @@ HOOK_EVENTS = (
     "session_end",
 )
 TOOL_EVENTS = ("pre_tool_call", "post_tool_call")
-OBSERVE_EVENTS = tuple(event for event in HOOK_EVENTS if event != "pre_tool_call")
 
 DEFAULT_HOOK_TIMEOUT_S = 5.0
 MAX_HOOK_TIMEOUT_S = 60.0

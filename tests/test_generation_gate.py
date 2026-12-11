@@ -44,6 +44,7 @@ LIVE_FILES = (
     "all-baselines.json",
     "all-mem0.json",
     "all-ledgermind.json",
+    "all-reme.json",
 )
 LIVE_BUDGETS = {
     "mini.json": 3.0,
@@ -51,6 +52,7 @@ LIVE_BUDGETS = {
     "all-baselines.json": 3.0,
     "all-mem0.json": 3.0,
     "all-ledgermind.json": 3.0,
+    "all-reme.json": 3.0,
 }
 
 
@@ -261,7 +263,7 @@ def test_factory_none_without_field_and_fifty_slots():
     guard = BudgetGuard(max_calls=100, budget_cap_usd=1.0)
     assert make_generation_gate({}, guard) is None
     assert make_generation_gate({"generation_concurrency": None}, guard) is None
-    assert runner.DEFAULTS["generation_concurrency"] is None
+    assert "generation_concurrency" not in runner.DEFAULTS
     assert runner.DEFAULTS["workers"] == 1
 
     gate = make_generation_gate(
@@ -285,14 +287,100 @@ def test_factory_none_without_field_and_fifty_slots():
     _release(gate.semaphore, 50)
 
 
+def test_unlimited_gate_never_blocks_and_still_counts():
+    guard = BudgetGuard(max_calls=1000, budget_cap_usd=10.0)
+    # No generation_concurrency anywhere in config: unlimited mode
+    # is explicit, finite factory behavior above is unchanged.
+    gate = make_generation_gate({}, guard, unlimited=True)
+    assert gate is not None
+    assert gate.concurrency is None
+    # Deep nesting never blocks (a finite semaphore of any size would).
+    with gate.semaphore:
+        with gate.semaphore:
+            with gate.semaphore:
+                pass
+    # Many concurrent holders proceed without waiting on the semaphore.
+    errors: list[BaseException] = []
+
+    def _hold() -> None:
+        try:
+            with gate.semaphore:
+                gate.guard.reserve()
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_hold) for _ in range(50)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert all(not thread.is_alive() for thread in threads)
+    assert guard.calls == 50  # counting/reserve still works
+
+    # Direct construction with semaphore=None is the same unlimited mode.
+    direct = GenerationGate(semaphore=None, limiter=None, guard=guard)
+    assert direct.concurrency is None
+    with direct.semaphore:
+        with direct.semaphore:
+            pass
+
+
+class _CountingFakeLlm:
+    def __init__(self) -> None:
+        self.config = {}
+        self.calls = 0
+
+    def generate_response(self, messages, tools=None, tool_choice="auto", **kwargs):
+        self.calls += 1
+        return "ok"
+
+
+class _CountingFakeMemory:
+    def __init__(self) -> None:
+        self.llm = _CountingFakeLlm()
+
+    def add(self, messages, **kwargs):
+        self.llm.generate_response(messages)
+        return {"results": []}
+
+    def search(self, query, **kwargs):
+        return {"results": [{"memory": "parallel fact"}]}
+
+    def close(self) -> None:
+        pass
+
+
+def test_mem0_extraction_metered_without_generation_concurrency(tmp_path, monkeypatch):
+    # (a) No generation_concurrency anywhere: mem0 extraction still
+    # goes through the counting-only gate — stats are metered and
+    # extraction calls are counted per add (fake LLM path, no live).
+    monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
+    config = _mem0_runner_config(tmp_path, gated=False)
+    config.pop("generation_concurrency", None)
+    config["_mem0_memory_factory"] = lambda _cfg: _CountingFakeMemory()
+    runner.run(config)
+    bundle = read_bundle(tmp_path, config["name"], "mem0_oss")
+    extraction = bundle["metrics"]["memory_extraction"]
+    assert extraction["status"] == "metered_generation_gate"
+    assert extraction["extraction_calls"] > 0
+    assert extraction["extraction_calls"] == extraction["add_calls"]
+    assert "extraction_prompt_tokens" in extraction
+    assert "extraction_completion_tokens" in extraction
+    assert "extraction_cached_tokens" in extraction
+    assert "extraction_cost_usd" in extraction
+
+
 @pytest.mark.parametrize("value", [0, -1, True, "50", 2.5])
-def test_generation_concurrency_validation_rejects_bad_values(value):
+def test_legacy_generation_concurrency_ignored_by_runner_but_factory_validates(
+    value,
+):
+    # Retired scenario knob: the runner ignores the legacy field
+    # entirely (never validated, never wired into a limit); the
+    # provider factory still validates values when called directly.
     config = runner.load_config(MINI)
     config["generation_concurrency"] = value
-    with pytest.raises(sab.SessionActionError):
-        runner.validate_config(config)
-    with pytest.raises(sab.SessionActionError):
-        runner._generation_concurrency_of(config)
+    runner.validate_config(config)
     with pytest.raises(sab.SessionActionError):
         make_generation_gate(
             {"generation_concurrency": value},
@@ -300,16 +388,16 @@ def test_generation_concurrency_validation_rejects_bad_values(value):
         )
 
 
-def test_scenario_configs_carry_generation_concurrency_50_workers_4():
+def test_scenario_configs_have_workers_12_and_no_generation_concurrency():
     for name in LIVE_FILES:
         config = runner.load_config(ROOT / "configs" / "scenarios" / name)
-        assert config["generation_concurrency"] == 50, name
-        assert config["workers"] == 4, name
+        assert "generation_concurrency" not in config, name
+        assert config["workers"] == 12, name
         raw = json.loads(
             (ROOT / "configs" / "scenarios" / name).read_text(encoding="utf-8")
         )
-        assert raw["workers"] == 4
-        assert raw["generation_concurrency"] == 50
+        assert raw["workers"] == 12
+        assert "generation_concurrency" not in raw
         assert float(raw["budget_cap_usd"]) == LIVE_BUDGETS[name]
 
 
@@ -1089,7 +1177,7 @@ def test_write_locked_proxy_reads_do_not_wait_for_write_lock():
 # ---------------------------------------------------------------------------
 
 
-def test_gated_offline_mini_byte_identical_except_manifest_key(tmp_path):
+def test_legacy_generation_concurrency_ignored_offline_mini_identical(tmp_path):
     arms = ["no_memory", "raw_history", "sqlite_fts5"]
     plain_dir, gated_dir = tmp_path / "plain", tmp_path / "gated"
     plain = config_for(plain_dir, workers=1, arms=arms)
@@ -1099,15 +1187,14 @@ def test_gated_offline_mini_byte_identical_except_manifest_key(tmp_path):
     for arm in arms:
         plain_bundle = read_bundle(plain_dir, plain["name"], arm)
         gated_bundle = read_bundle(gated_dir, gated["name"], arm)
-        # Everything except manifest.json is byte-identical.
-        for name in ("metrics.json", "probes.jsonl", "calls.jsonl"):
+        # Legacy field ignored entirely: every bundle file, manifest
+        # included, stays byte-identical and carries no such key.
+        for name in ("manifest.json", "metrics.json", "probes.jsonl", "calls.jsonl"):
             assert (plain_bundle["dir"] / name).read_bytes() == (
                 gated_bundle["dir"] / name
             ).read_bytes(), f"{arm}/{name}"
-        expected_manifest = dict(plain_bundle["manifest"])
-        expected_manifest["generation_concurrency"] = 50
-        assert gated_bundle["manifest"] == expected_manifest
         assert "generation_concurrency" not in plain_bundle["manifest"]
+        assert "generation_concurrency" not in gated_bundle["manifest"]
 
 
 def test_gated_workers2_traces_match_ungated(tmp_path):
@@ -1166,15 +1253,18 @@ def _mem0_runner_config(tmp_path, *, gated: bool, workers: int = 1) -> dict:
     return config_for(tmp_path, **overrides)
 
 
-def test_max_calls_derivation_gated_adds_extraction_allowance(tmp_path, monkeypatch):
+def test_max_calls_derivation_counts_extraction_via_unlimited_gate(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     gated_dir, plain_dir = tmp_path / "gated", tmp_path / "plain"
     gated = _mem0_runner_config(gated_dir, gated=True)
     runner.run(gated)
     gated_bundle = read_bundle(gated_dir, gated["name"], "mem0_oss")
-    # 3 probes * 12 max_actions agent calls + plan-derived extraction
-    # reserve (expected_adds * K). The plain fake adds exactly the
-    # expected segments, so the reserve equals the observed add_calls.
+    # Legacy field ignored (no knob returns), but extraction metering
+    # is back via the counting-only unlimited gate: derived
+    # max_calls includes the extraction reserve (expected adds * K)
+    # and the aggregate reports metered_generation_gate.
     observed_adds = gated_bundle["metrics"]["memory_extraction"]["add_calls"]
     assert (
         gated_bundle["metrics"]["budget_guard"]["max_calls"] == 3 * 12 + observed_adds
@@ -1190,13 +1280,17 @@ def test_max_calls_derivation_gated_adds_extraction_allowance(tmp_path, monkeypa
     plain = _mem0_runner_config(plain_dir, gated=False)
     runner.run(plain)
     plain_bundle = read_bundle(plain_dir, plain["name"], "mem0_oss")
-    assert plain_bundle["metrics"]["budget_guard"]["max_calls"] == 3 * 12
+    assert (
+        plain_bundle["metrics"]["budget_guard"]["max_calls"] == 3 * 12 + observed_adds
+    )
     plain_extraction = plain_bundle["metrics"]["memory_extraction"]
-    assert plain_extraction["status"] == "calls_counted_tokens_unmetered"
-    assert "extraction_calls" not in plain_extraction
+    assert plain_extraction["status"] == "metered_generation_gate"
+    assert "extraction_calls" in plain_extraction
 
 
-def test_parallel_wiring_shares_one_gate_instance(tmp_path, monkeypatch):
+def test_parallel_wiring_without_config_gate_uses_workers_and_shared_limiter(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("TEST_LLM_KEY", "sk-test")
     original_create = runner.create_chat_provider
     provider_kwargs: list[dict] = []
@@ -1221,12 +1315,18 @@ def test_parallel_wiring_shares_one_gate_instance(tmp_path, monkeypatch):
     bundle = read_bundle(tmp_path, config["name"], "mem0_oss")
     assert sab.verify_action_bundle(bundle["dir"])["ok"] is True
 
+    # Backends share one counting-only unlimited extraction gate
+    # (metering without a concurrency cap); agent providers get no
+    # generation semaphore, and the shared quota limiter (provider
+    # RPM/TPM) is the one shared instance.
     assert backend_gates
     gate = backend_gates[0]
     assert gate is not None
+    assert gate.concurrency is None
     assert all(seen is gate for seen in backend_gates)
     assert provider_kwargs
+    limiters = {id(kwargs.get("quota_limiter")) for kwargs in provider_kwargs}
     for kwargs in provider_kwargs:
-        assert kwargs.get("generation_semaphore") is gate.semaphore
-        assert kwargs.get("quota_limiter") is gate.limiter
-    assert gate.limiter is not None
+        assert kwargs.get("generation_semaphore") is None
+        assert kwargs.get("quota_limiter") is not None
+    assert len(limiters) == 1

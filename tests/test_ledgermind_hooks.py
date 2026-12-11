@@ -241,6 +241,9 @@ def make_backend(
     raw: dict | None = None,
     workdir_name: str = "work",
     memory_space_id: str | None = None,
+    run_counter: dict | None = None,
+    run_lock: threading.Lock | None = None,
+    run_token: str | None = None,
 ):
     record_path = tmp_path / f"records-{workdir_name}.jsonl"
     monkeypatch.setenv("FAKE_LM_RECORD", str(record_path))
@@ -258,6 +261,9 @@ def make_backend(
         guard=guard,
         sleep_fn=lambda _seconds: None,
         memory_space_id=memory_space_id or f"memroi-{probe_id}",
+        run_counter=run_counter,
+        run_lock=run_lock,
+        run_token=run_token,
     )
     return backend, server, record_path
 
@@ -538,24 +544,54 @@ def test_ingest_emission_sequence_transcript_and_counters(tmp_path, monkeypatch)
         for line in transcript.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    flat_blocks: list[dict] = []
-    for line in lines:
-        flat_blocks.extend(line["message"]["content"])
-    types = [block["type"] for block in flat_blocks]
-    assert types == ["text", "text", "tool_use", "tool_result", "text"]
-    tool_use = [block for block in flat_blocks if block["type"] == "tool_use"][0]
-    tool_result = [block for block in flat_blocks if block["type"] == "tool_result"][0]
-    assert tool_use["id"] == tool_result["tool_use_id"] == "call-1"
-    assert tool_use["input"] == {"value": "2026-07-10"}
-    assert "orphan result" not in json.dumps(lines)
-    assistant_texts = [
-        block["text"]
-        for block in flat_blocks
-        if block["type"] == "text" and block["text"] != flat_blocks[0]["text"]
+    # Unified Codex rollout (shared renderer): session_meta first,
+    # then event_msg/response_item twins per item. The integrations
+    # codex parser reads the response_item twins; event twins are
+    # ignored by it entirely (same file format as the ReMe arm).
+    assert lines[0]["type"] == "session_meta"
+    payloads = [line["payload"] for line in lines if line["type"] == "response_item"]
+    assert [pl["type"] for pl in payloads] == [
+        "message",
+        "message",
+        "function_call",
+        "function_call_output",
+        "message",
     ]
-    assert assistant_texts == [
+    assert payloads[0]["role"] == "user"
+    assert payloads[0]["content"] == [
+        {
+            "type": "input_text",
+            "text": "Deploy window is 2026-07-10, please record it",
+        }
+    ]
+    tool_call = payloads[2]
+    tool_output = payloads[3]
+    assert tool_call["call_id"] == tool_output["call_id"] == "call-1"
+    assert tool_call["name"] == "record_deployment_window"
+    assert json.loads(tool_call["arguments"]) == {"value": "2026-07-10"}
+    assert tool_output["output"] == "recorded 2026-07-10"
+    assert "orphan result" not in json.dumps(lines)
+    assistant_payloads = [
+        pl for pl in payloads if pl["type"] == "message" and pl["role"] == "assistant"
+    ]
+    assert [pl["content"][0]["text"] for pl in assistant_payloads] == [
         "Checking the calendar first.",
         "Done, the window is recorded.",
+    ]
+    assert [pl.get("phase") for pl in assistant_payloads] == [
+        "commentary",
+        "final_answer",
+    ]
+    # event_msg twins mirror the same items for the ReMe hook shape.
+    event_items = [
+        line["payload"]["item"] for line in lines if line["type"] == "event_msg"
+    ]
+    assert [it["type"] for it in event_items] == [
+        "UserMessage",
+        "AgentMessage",
+        "FunctionCall",
+        "FunctionCallOutput",
+        "AgentMessage",
     ]
     backend.close()
 
@@ -1366,9 +1402,13 @@ def test_parallel_telemetry_counted_exactly_once(tmp_path, monkeypatch):
             self._append_lock = threading.Lock()
 
         def wait_space_terminal(self, space_id, submitted, **kwargs):
+            # jev leg: the only telemetry transport whose reported money
+            # is booked (muse money comes from the gateway telescope).
             line = json.dumps(
                 {
                     "event": "http",
+                    "transport": "openrouter_decisions",
+                    "model": "typesafe/jev-1.14",
                     "input_tokens": 10,
                     "output_tokens": 5,
                     "reported_cost": 0.25,
@@ -1420,6 +1460,385 @@ def test_parallel_telemetry_counted_exactly_once(tmp_path, monkeypatch):
     finally:
         for backend in backends:
             backend.close()
+
+
+# ---------------------------------------------------------------------------
+# Money-source disjointness: muse via core gateway telescope, jev via
+# telemetry reported_cost (transport=openrouter_decisions only)
+# ---------------------------------------------------------------------------
+
+
+class FakeCoreProxy:
+    """Thread-safe stand-in for the shared ledgermind-core route proxy."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counters: dict = {
+            "llm_calls": 0,
+            "llm_prompt_tokens": 0,
+            "llm_completion_tokens": 0,
+            "llm_cached_tokens": 0,
+            "llm_cost_usd": 0.0,
+            "embedding_calls": 0,
+            "embedding_tokens": 0,
+            "embedding_cost_usd": 0.0,
+            "last_activity_ts": None,
+        }
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._counters)
+
+    def bump(
+        self,
+        *,
+        llm_calls: int = 0,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cached_tokens: int = 0,
+        cost_usd: float = 0.0,
+    ) -> None:
+        with self._lock:
+            self._counters["llm_calls"] += llm_calls
+            self._counters["llm_prompt_tokens"] += prompt_tokens
+            self._counters["llm_completion_tokens"] += completion_tokens
+            self._counters["llm_cached_tokens"] += cached_tokens
+            self._counters["llm_cost_usd"] += cost_usd
+
+
+def _append_telemetry(server_home: Path, events: list[dict]) -> None:
+    with (server_home / "provider-telemetry.jsonl").open(
+        "a", encoding="utf-8"
+    ) as handle:
+        for event in events:
+            handle.write(json.dumps(event) + "\n")
+
+
+def _muse_event(prompt: int = 100, completion: int = 20) -> dict:
+    return {
+        "event": "http",
+        "transport": "openai_compatible",
+        "model": "muse-ember-1.1",
+        "input_tokens": prompt,
+        "output_tokens": completion,
+        "reported_cost": None,
+        "status": "completed",
+    }
+
+
+def _jev_event(cost: float, prompt: int = 50, completion: int = 10) -> dict:
+    return {
+        "event": "http",
+        "transport": "openrouter_decisions",
+        "model": "typesafe/jev-1.14",
+        "input_tokens": prompt,
+        "output_tokens": completion,
+        "reported_cost": cost,
+        "status": "completed",
+    }
+
+
+def _embedding_event() -> dict:
+    return {
+        "event": "http",
+        "transport": "openai_compatible",
+        "model": "nemotron-3-embed-1b-bf16",
+        "input_tokens": None,
+        "output_tokens": None,
+        "reported_cost": None,
+        "status": "completed",
+    }
+
+
+def test_telemetry_money_disjoint_by_transport(tmp_path, monkeypatch):
+    # muse (openai_compatible, reported None) + embedding (usage_unknown)
+    # + a NON-jev trap with nonzero reported_cost: only jev money books;
+    # the trap is surfaced in the ignored counters, never summed.
+    hook = write_fake_hook(tmp_path)
+
+    class MixedServer(FakeServer):
+        def wait_space_terminal(self, space_id, submitted, **kwargs):
+            trap = _muse_event(prompt=7, completion=3)
+            trap["reported_cost"] = 9.99
+            _append_telemetry(
+                self.home,
+                [_muse_event(), trap, _jev_event(0.01), _embedding_event()],
+            )
+            return {"terminal": submitted, "missing": 0}
+
+    server = MixedServer(tmp_path / "mixed-server-home")
+    guard = BudgetGuard(max_calls=100, budget_cap_usd=1000.0)
+    messages = [
+        {"role": "user", "content": "disjoint question"},
+        {"role": "assistant", "content": "disjoint answer"},
+    ]
+    backends = []
+    try:
+        for index in range(2):
+            backend, _s, _r = make_backend(
+                tmp_path,
+                monkeypatch,
+                hook,
+                probe_id=f"D{index}",
+                server=server,
+                guard=guard,
+                workdir_name=f"disj{index}",
+            )
+            backend.ingest(messages)
+            backends.append(backend)
+        rows = [backend.stats() for backend in backends]
+        assert sum(row["extraction_calls"] for row in rows) == 8
+        assert sum(row["extraction_prompt_tokens"] for row in rows) == 314
+        assert sum(row["extraction_completion_tokens"] for row in rows) == 66
+        assert sum(row["jev_calls"] for row in rows) == 2
+        assert sum(row["jev_cost_usd"] for row in rows) == pytest.approx(0.02)
+        assert sum(row["extraction_cost_usd"] for row in rows) == pytest.approx(0.02)
+        assert sum(row["telemetry_nonjev_money_events"] for row in rows) == 2
+        assert sum(
+            row["telemetry_nonjev_reported_cost_ignored_usd"] for row in rows
+        ) == pytest.approx(19.98)
+        assert guard.spent_usd == pytest.approx(0.02)
+        # No core proxy in this contour: muse unknown, never fabricated.
+        assert all(row["metering_complete"] is False for row in rows)
+        assert all(row["core_gateway_cost_usd"] == 0.0 for row in rows)
+    finally:
+        for backend in backends:
+            backend.close()
+
+
+def test_core_telescope_partitions_across_backends(tmp_path, monkeypatch):
+    # Two backends share one run_counter + one core route proxy; sibling
+    # core activity lands between the settles (overlapping windows), yet
+    # settled deltas partition the route total exactly once and the
+    # guard receives muse + jev exactly once.
+    hook = write_fake_hook(tmp_path)
+    proxy = FakeCoreProxy()
+
+    class TelescopeServer(FakeServer):
+        def wait_space_terminal(self, space_id, submitted, **kwargs):
+            proxy.bump(
+                llm_calls=3,
+                prompt_tokens=300,
+                completion_tokens=60,
+                cached_tokens=30,
+                cost_usd=0.03,
+            )
+            _append_telemetry(self.home, [_muse_event(), _jev_event(0.005)])
+            return {"terminal": submitted, "missing": 0}
+
+    server = TelescopeServer(tmp_path / "telescope-server-home")
+    server.core_proxy = proxy
+    guard = BudgetGuard(max_calls=100, budget_cap_usd=1000.0)
+    counter: dict = {"rounds": 0}
+    lock = threading.Lock()
+    messages = [
+        {"role": "user", "content": "telescope question"},
+        {"role": "assistant", "content": "telescope answer"},
+    ]
+    backends = []
+    try:
+        # Backends pin baseline0 (= zero snapshot) at construction,
+        # before any core activity — the runner pins it pre-start.
+        first, _s, _r = make_backend(
+            tmp_path,
+            monkeypatch,
+            hook,
+            probe_id="T1",
+            server=server,
+            guard=guard,
+            workdir_name="tel1",
+            run_counter=counter,
+            run_lock=lock,
+            run_token="teltok",
+        )
+        second, _s, _r = make_backend(
+            tmp_path,
+            monkeypatch,
+            hook,
+            probe_id="T2",
+            server=server,
+            guard=guard,
+            workdir_name="tel2",
+            run_counter=counter,
+            run_lock=lock,
+            run_token="teltok",
+        )
+        backends = [first, second]
+        first.ingest(messages)
+        # Sibling-family core activity between the two settles.
+        proxy.bump(
+            llm_calls=2,
+            prompt_tokens=200,
+            completion_tokens=40,
+            cached_tokens=10,
+            cost_usd=0.02,
+        )
+        second.ingest(messages)
+
+        rows = [backend.stats() for backend in backends]
+        final = proxy.snapshot()
+        baseline0 = counter["ledgermind_core_proxy_baseline0"]
+        assert sum(row["core_gateway_calls"] for row in rows) == (
+            final["llm_calls"] - baseline0["llm_calls"]
+        )
+        assert sum(row["core_gateway_prompt_tokens"] for row in rows) == (
+            final["llm_prompt_tokens"] - baseline0["llm_prompt_tokens"]
+        )
+        assert sum(row["core_gateway_cost_usd"] for row in rows) == pytest.approx(
+            final["llm_cost_usd"] - baseline0["llm_cost_usd"]
+        )
+        assert rows[0]["core_gateway_cost_usd"] == pytest.approx(0.03)
+        assert rows[1]["core_gateway_cost_usd"] == pytest.approx(0.05)
+        assert sum(row["jev_cost_usd"] for row in rows) == pytest.approx(0.01)
+        assert sum(row["extraction_cost_usd"] for row in rows) == pytest.approx(0.09)
+        assert guard.spent_usd == pytest.approx(0.09)
+        assert all(row["metering_complete"] is True for row in rows)
+        assert runner._ledgermind_telescope_reconciles(proxy, counter) is True
+    finally:
+        for backend in backends:
+            backend.close()
+
+
+def test_core_telescope_metered_zero_is_loud(tmp_path, monkeypatch):
+    hook = write_fake_hook(tmp_path)
+    proxy = FakeCoreProxy()
+    server = FakeServer(tmp_path / "zero-server-home")
+    server.core_proxy = proxy
+    backend, _s, _r = make_backend(
+        tmp_path,
+        monkeypatch,
+        hook,
+        server=server,
+        guard=BudgetGuard(max_calls=100, budget_cap_usd=1000.0),
+    )
+    try:
+        with pytest.raises(MemoryBackendError, match="metered zero"):
+            backend.ingest(
+                [
+                    {"role": "user", "content": "zero question"},
+                    {"role": "assistant", "content": "zero answer"},
+                ]
+            )
+    finally:
+        backend.close()
+
+
+def test_close_drains_jev_tail(tmp_path, monkeypatch):
+    hook = write_fake_hook(tmp_path)
+
+    class TailServer(FakeServer):
+        def wait_space_terminal(self, space_id, submitted, **kwargs):
+            _append_telemetry(self.home, [_jev_event(0.01)])
+            return {"terminal": submitted, "missing": 0}
+
+    server = TailServer(tmp_path / "tail-server-home")
+    guard = BudgetGuard(max_calls=100, budget_cap_usd=1000.0)
+    backend, _s, _r = make_backend(
+        tmp_path,
+        monkeypatch,
+        hook,
+        server=server,
+        guard=guard,
+    )
+    try:
+        backend.ingest(
+            [
+                {"role": "user", "content": "tail question"},
+                {"role": "assistant", "content": "tail answer"},
+            ]
+        )
+        before = backend.stats()
+        assert before["jev_calls"] == 1
+        assert before["jev_cost_usd"] == pytest.approx(0.01)
+        # jev + muse events land AFTER the last probe read.
+        _append_telemetry(server.home, [_jev_event(0.02), _muse_event()])
+        backend.close()
+        after = backend.stats()
+        assert after["jev_calls"] == 2
+        assert after["jev_cost_usd"] == pytest.approx(0.03)
+        assert after["extraction_cost_usd"] == pytest.approx(0.03)
+        assert after["extraction_prompt_tokens"] == (
+            before["extraction_prompt_tokens"] + 50 + 100
+        )
+        assert guard.spent_usd == pytest.approx(0.03)
+    finally:
+        backend.close()
+
+
+def test_runner_aggregate_muse_plus_jev_converges(tmp_path, monkeypatch):
+    # Full offline runner contour: fake hook + fake server carrying a
+    # shared core proxy. Aggregate extraction must be muse settled +
+    # jev telemetry, and costs must split guard spent exactly.
+    hook = write_fake_hook(tmp_path)
+    monkeypatch.setenv("FAKE_LM_RECORD", str(tmp_path / "agg-records.jsonl"))
+    monkeypatch.setenv("FAKE_LM_MODE", "normal")
+    monkeypatch.setenv("FAKE_LM_CONTEXT", CANNED_CONTEXT)
+    proxy = FakeCoreProxy()
+
+    class AggServer(FakeServer):
+        def __init__(self, home: Path) -> None:
+            super().__init__(home)
+            self.proxy = proxy
+
+        def wait_space_terminal(self, space_id, submitted, **kwargs):
+            proxy.bump(
+                llm_calls=2,
+                prompt_tokens=200,
+                completion_tokens=40,
+                cached_tokens=10,
+                cost_usd=0.01,
+            )
+            _append_telemetry(self.home, [_muse_event(), _jev_event(0.002)])
+            return {"terminal": submitted, "missing": 0}
+
+    config = _trim_offline(runner.load_config(MINI_CONFIG))
+    config["out_dir"] = str(tmp_path)
+    config["arms"] = ["ledgermind"]
+    config["_ledgermind_config"] = resolved_config(str(hook))
+    config["_ledgermind_server_factory"] = (
+        lambda resolved_cfg, *, space_ids, workdir, run_token: AggServer(
+            tmp_path / "agg-server-home"
+        )
+    )
+    config["ledgermind_file_sha256"] = "sha256:" + "0" * 64
+    config["ledgermind_config_digest"] = "sha256:" + "1" * 64
+    config["ledgermind"] = {
+        "render_deviation": lmb.LEDGERMIND_RENDER_DEVIATION,
+        "ingest_format": lmb.LEDGERMIND_INGEST_FORMAT,
+        "hook_binary_sha256": "",
+        "core_binary_sha256": "",
+        "core_source": "fake",
+        "profile": "memory_write_v5",
+        "context_limit": 8,
+        "generation_concurrency": 50,
+        "secret_refs": {"generation": "generation-api"},
+    }
+    runner.validate_config(config)
+    runner.run(config)
+    bundle_dir = tmp_path / config["name"] / "ledgermind"
+    assert sab.verify_action_bundle(bundle_dir)["ok"] is True
+    metrics = json.loads((bundle_dir / "metrics.json").read_text(encoding="utf-8"))
+    extraction = metrics["memory_extraction"]
+    # The mini family has 3 probes but one stage submits zero new
+    # segments (no wait/settle for it): 2 settles x (muse 0.01 core +
+    # jev 0.002 telemetry); its row is vacuously metering-complete.
+    assert extraction["core_gateway_cost_usd"] == pytest.approx(0.02)
+    assert extraction["core_gateway_calls"] == 4
+    assert extraction["jev_calls"] == 2
+    assert extraction["jev_cost_usd"] == pytest.approx(0.004)
+    assert extraction["extraction_cost_usd"] == pytest.approx(0.024)
+    assert extraction["metering_complete"] is True
+    assert extraction["status"] == "metered_gateway_jev_telemetry"
+    costs = metrics["costs"]
+    assert costs["memory_cost_status"] == "metered_gateway_jev_telemetry"
+    assert costs["memory_cost_usd"] == pytest.approx(0.024)
+    assert costs["cost_usd"] == pytest.approx(metrics["budget_guard"]["spent_usd"])
+    assert costs["agent_and_judge_cost_usd"] == pytest.approx(
+        costs["cost_usd"] - costs["memory_cost_usd"]
+    )
+    assert costs["memory_cost_usd"] + costs["agent_and_judge_cost_usd"] == (
+        pytest.approx(costs["cost_usd"])
+    )
 
 
 def test_startup_timeout_reclaims_started_local(tmp_path, monkeypatch):
@@ -1509,12 +1928,13 @@ from ledgermind_protocol.models import RawRoundRequest
 
 results = {}
 for path in sorted(transcripts_dir.glob("*.jsonl")):
-    if hasattr(_bridge, "_round_from_transcript"):
-        events = _bridge._round_from_transcript(str(path), "sess-seed", "")
-    else:
-        events = _bridge.round_from_native_transcript(
-            "claude-code", str(path), "sess-seed", ""
-        )
+    from ledgermind_integrations.adapters.lifecycle.transcripts import (
+        round_from_native_transcript,
+    )
+
+    # Live memroi lifecycle config targets codex; the bridge seals via
+    # round_from_native_transcript(config.target, ...) — mirror that.
+    events = round_from_native_transcript("codex", str(path), "sess-seed", "")
     finals = sum(1 for event in events if event.get("final"))
     entry = {"finals": finals, "ok": False}
     try:

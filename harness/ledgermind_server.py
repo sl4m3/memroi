@@ -255,6 +255,13 @@ class LedgerMindLocalServer:
         self.core_sha256: str = ""
         self._started = False
         self._dirty = False
+        # Shared ledgermind-core gateway route proxy + pre-arm baseline0,
+        # attached by the runner before start() (one MeteringProxy serves
+        # every shard's Core generation; the driver capability probes
+        # already spend through it, so baseline0 must predate start()).
+        # The backend telescopes snapshot deltas against these.
+        self.proxy: Any = None
+        self.proxy_baseline0: dict[str, Any] = {}
         self._atexit_registered = False
         self._prev_signal_handlers: dict[int, Any] = {}
 

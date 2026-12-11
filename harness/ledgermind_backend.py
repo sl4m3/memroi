@@ -12,10 +12,18 @@ calls to LedgerMind are made by this adapter; delivery to the local
 Local+Core server happens inside the bridge/drain.
 
 Accounting: each submitted round reserves one ``BudgetGuard`` call.
-Extraction tokens/cost are read post-hoc from the Local provider telemetry
-file when present; otherwise the arm honestly reports
-``rounds_counted_tokens_unmetered``. Extraction runs inside LedgerMind Core
-beyond memroi's GenerationGate (see ``LEDGERMIND_RENDER_DEVIATION``).
+Money sources are disjoint by transport: muse generation inside Core is
+settled telescopically from the shared ``ledgermind-core`` gateway route
+ledger (snapshot deltas under the run lock, Hindsight pattern), while jev
+resolution-decision calls bypass the gateway by pinned product design and
+are booked only from Local provider-telemetry ``reported_cost`` on
+``transport=openrouter_decisions`` events. Telemetry money on any other
+transport is never booked (the gateway ledger is the muse source; a
+nonzero value there would double-count) — it is counted in an explicit
+ignored-money counter instead. Tokens still sum over all http telemetry
+events. ``close()`` drains the telemetry tail after the last probe read.
+Extraction runs inside LedgerMind Core beyond memroi's GenerationGate
+(see ``LEDGERMIND_RENDER_DEVIATION``).
 """
 
 from __future__ import annotations
@@ -34,6 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from harness.codex_transcript import render_codex_rollout
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds
 from harness.session_action_baselines import (
     MemoryContext,
@@ -53,14 +62,42 @@ LEDGERMIND_RENDER_DEVIATION = (
     "messages; rounds without any assistant text get a bridge-synthesized "
     "final close; live phase: one UserPromptSubmit (recall) + Pre/PostToolUse "
     "per executed step + Stop; extraction runs inside LedgerMind Core beyond "
-    "memroi GenerationGate (rounds counted, tokens/cost from provider "
-    "telemetry when available, else unmetered)"
+    "memroi GenerationGate (rounds counted via BudgetGuard reserve; muse "
+    "generation money settled telescopically from the shared "
+    "ledgermind-core gateway route ledger — snapshot deltas booked under "
+    "the run lock at each probe settle, arm-end reconciliation against "
+    "the pre-arm baseline0; jev resolution-decision egress is pinned in "
+    "the product and bypasses the gateway/RPM bucket by design, booked "
+    "only from provider-telemetry reported_cost on "
+    "transport=openrouter_decisions events, with a final telemetry drain "
+    "in close(); telemetry money on other transports is never booked)"
 )
 
 LEDGERMIND_INGEST_FORMAT = (
     "codex-hook: UserPromptSubmit+Stop(transcript_path) seeding; "
     "live UserPromptSubmit recall; Pre/PostToolUse live capture"
 )
+
+# Money-source disjointness: the ONLY telemetry transport whose reported
+# money is booked is the jev resolution-decision leg. Muse generation
+# telemetry (transport=openai_compatible) reports usage_unknown cost and
+# is booked exclusively from the ledgermind-core gateway ledger settle.
+_JEV_TRANSPORT = "openrouter_decisions"
+
+# Telescoping settle (Hindsight post-fix pattern): one run-wide core
+# gateway baseline lives in the shared run_counter; each settle snapshots
+# under the run lock, books now-baseline, and advances baseline=now, so
+# overlapping shard windows partition the route total exactly once.
+# Snapshot key -> run_counter settled-total key. LLM keys only: the
+# embedding leg is a local endpoint outside the core route, and the
+# route proxy's embedding counters never move for this arm.
+_TELESCOPE_SETTLED_KEYS: dict[str, str] = {
+    "llm_calls": "ledgermind_settled_core_llm_calls",
+    "llm_prompt_tokens": "ledgermind_settled_core_llm_prompt_tokens",
+    "llm_completion_tokens": "ledgermind_settled_core_llm_completion_tokens",
+    "llm_cached_tokens": "ledgermind_settled_core_llm_cached_tokens",
+    "llm_cost_usd": "ledgermind_settled_core_llm_cost_usd",
+}
 
 _PLACEHOLDER_RE = re.compile(r"<[^>]+>")
 # Mirrors ledgermind_local.config._LANGUAGE_TAG (LocalConfig requires a
@@ -287,11 +324,6 @@ class ResolvedLedgerMindConfig:
 
     def resolved_local_python_path(self) -> Path:
         return Path(self.local_python).expanduser()
-
-    def resolved_core_binary_path(self) -> Path | None:
-        if not self.core_binary:
-            return None
-        return Path(self.core_binary).expanduser()
 
     def redacted_dict(self) -> dict[str, Any]:
         """Digest input: secret references only, never values."""
@@ -586,124 +618,38 @@ def _as_text(value: Any) -> str:
     return ""
 
 
-def _tool_call_parts(message: Mapping[str, Any]) -> list[tuple[str, str, Any]]:
-    calls: list[tuple[str, str, Any]] = []
-    raw_calls = message.get("tool_calls")
-    if not isinstance(raw_calls, Sequence) or isinstance(raw_calls, (str, bytes)):
-        return calls
-    for call in raw_calls:
-        if not isinstance(call, Mapping):
-            continue
-        call_id = str(call.get("id") or "")
-        function = call.get("function")
-        if isinstance(function, Mapping):
-            name = str(function.get("name") or "tool")
-            arguments: Any = function.get("arguments", {})
-        else:
-            name = str(call.get("name") or "tool")
-            arguments = call.get("arguments", call.get("input", {}))
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments) if arguments.strip() else {}
-            except json.JSONDecodeError:
-                arguments = arguments
-        calls.append((call_id, name, arguments))
-    return calls
-
-
-def _tool_result_id(message: Mapping[str, Any]) -> str:
-    for key in ("tool_call_id", "toolCallId", "tool_use_id", "toolUseId", "id"):
-        value = message.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
-
-
 def build_round_transcript(
     round_messages: Sequence[Mapping[str, Any]],
+    *,
+    turn_id: str = "",
+    session_id: str = "",
+    base_ts: float = 0.0,
 ) -> tuple[list[dict[str, Any]], int, str, bool]:
-    """Synthesize Claude-style JSONL records for one benchmark round.
+    """Render one round via the ONE shared Codex rollout renderer.
 
-    Returns (records, orphan_tool_results, last_assistant_text,
-    has_assistant_text). Tool results whose id does not match a tool_use
-    emitted earlier in the same round are dropped here and counted.
+    ``harness/codex_transcript.render_codex_rollout`` is the single
+    format implementation for both arms (session_meta +
+    event_msg/response_item twins); this wrapper only adapts its
+    result to the historical ``(records, orphans, last_text,
+    has_text)`` shape. Segment semantics are unchanged (final =
+    last non-empty assistant text verbatim, orphan tool results
+    dropped and counted, all tool events preserved) — only the
+    file format moved from Claude-style records to Codex rollout,
+    which the integrations bridge parses at ``target="codex"``.
     """
 
-    records: list[dict[str, Any]] = []
-    tool_use_ids: set[str] = set()
-    orphans = 0
-    last_assistant_text = ""
-    has_assistant_text = False
-    for message in round_messages:
-        role = str(message.get("role") or "")
-        if role == "user":
-            text = _as_text(message.get("content"))
-            if text.strip():
-                records.append(
-                    {
-                        "type": "user",
-                        "message": {
-                            "role": "user",
-                            "content": [{"type": "text", "text": text}],
-                        },
-                    }
-                )
-        elif role == "assistant":
-            text = _as_text(message.get("content"))
-            if text.strip():
-                records.append(
-                    {
-                        "type": "assistant",
-                        "message": {
-                            "role": "assistant",
-                            "content": [{"type": "text", "text": text}],
-                        },
-                    }
-                )
-                last_assistant_text = text
-                has_assistant_text = True
-            for call_id, name, arguments in _tool_call_parts(message):
-                if not call_id:
-                    continue
-                tool_use_ids.add(call_id)
-                records.append(
-                    {
-                        "type": "assistant",
-                        "message": {
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "tool_use",
-                                    "id": call_id,
-                                    "name": name,
-                                    "input": arguments,
-                                }
-                            ],
-                        },
-                    }
-                )
-        elif role == "tool":
-            result_id = _tool_result_id(message)
-            if result_id and result_id in tool_use_ids:
-                records.append(
-                    {
-                        "type": "user",
-                        "message": {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "tool_result",
-                                    "tool_use_id": result_id,
-                                    "content": _as_text(message.get("content")),
-                                }
-                            ],
-                        },
-                    }
-                )
-            else:
-                orphans += 1
-        # system and unknown roles are skipped.
-    return records, orphans, last_assistant_text, has_assistant_text
+    rendered = render_codex_rollout(
+        round_messages,
+        turn_id=str(turn_id),
+        session_id=str(session_id),
+        base_ts=float(base_ts),
+    )
+    return (
+        rendered.records,
+        rendered.orphan_tool_results,
+        rendered.final_text,
+        bool(rendered.assistant_texts),
+    )
 
 
 def _first_user_text(round_messages: Sequence[Mapping[str, Any]]) -> str:
@@ -872,7 +818,21 @@ class _Counters:
     extraction_calls: int = 0
     extraction_prompt_tokens: int = 0
     extraction_completion_tokens: int = 0
+    # extraction_cost_usd = jev telemetry money + muse gateway settled
+    # money booked by THIS backend (full memory-formation cost).
     extraction_cost_usd: float = 0.0
+    jev_calls: int = 0
+    jev_cost_usd: float = 0.0
+    core_gateway_calls: int = 0
+    core_gateway_prompt_tokens: int = 0
+    core_gateway_completion_tokens: int = 0
+    core_gateway_cached_tokens: int = 0
+    core_gateway_cost_usd: float = 0.0
+    # Non-jev telemetry money is never booked (double-count guard); the
+    # ignored amount is surfaced instead of dropped silently.
+    telemetry_nonjev_money_events: int = 0
+    telemetry_nonjev_reported_cost_ignored_usd: float = 0.0
+    metering_complete: bool = False
     telemetry_complete: bool = False
     cap_exceeded: bool = False
 
@@ -903,7 +863,7 @@ class LedgerMindBackend:
         server: Any,
         hook_runner: HookRunner | None = None,
         run_token: str | None = None,
-        run_counter: dict[str, int] | None = None,
+        run_counter: dict[str, Any] | None = None,
         run_lock: threading.Lock | None = None,
         guard: BudgetGuard | None = None,
         sleep_fn: Callable[[float], None] | None = None,
@@ -952,8 +912,19 @@ class LedgerMindBackend:
         )
         self._prior_rounds_submitted = int(prior_rounds_submitted)
         self.run_token = run_token or uuid.uuid4().hex[:8]
-        self._run_counter = run_counter if run_counter is not None else {"rounds": 0}
+        self._run_counter: dict[str, Any] = (
+            run_counter if run_counter is not None else {"rounds": 0}
+        )
         self._run_lock = run_lock if run_lock is not None else threading.Lock()
+        # Telescoping-settle baseline: the runner pre-pins baseline0 in
+        # the shared counter before the first shard server starts (the
+        # driver capability probes already spend through the core route,
+        # so they must be inside the settled total). Direct/fake use
+        # pins the current snapshot at construction instead (Hindsight
+        # pattern); no snapshot source leaves the baseline unset and
+        # the settle path stays a no-op (offline contours).
+        with self._run_lock:
+            self._ensure_telescope_baseline_locked()
         self.guard = guard
         self._sleep = sleep_fn or time.sleep
         self._clock = clock or time.monotonic
@@ -973,10 +944,6 @@ class LedgerMindBackend:
         # Guaranteed non-None by __init__ (loud error instead of the
         # old per-probe ``memroi-{probe_id}`` legacy default).
         return str(self._memory_space_override)
-
-    @property
-    def prior_rounds_submitted(self) -> int:
-        return self._prior_rounds_submitted
 
     @property
     def _probe_dir(self) -> Path:
@@ -999,13 +966,6 @@ class LedgerMindBackend:
 
     def _fork_turn_id(self) -> str:
         return f"{self.probe_id}-fork"
-
-    def _session_id(self, kind: str) -> str:
-        if kind == "seed":
-            return self._seed_session_id()
-        if kind in ("fork", "live"):
-            return self._fork_session_id()
-        return f"{self.probe_id}-{self.run_token}-{kind}"
 
     # -- prepare ------------------------------------------------------------
 
@@ -1464,7 +1424,9 @@ class LedgerMindBackend:
                 self._stats.skipped_no_user += 1
                 continue
             transcript_records, orphans, last_text, has_text = build_round_transcript(
-                round_messages
+                round_messages,
+                turn_id=turn_id,
+                session_id=seed_session,
             )
             self._stats.skipped_orphan_tool_results += orphans
             if not has_text:
@@ -1516,7 +1478,14 @@ class LedgerMindBackend:
         if self._stats.rounds_submitted > 0:
             self._drain_until_empty()
             self._wait_terminal()
+            self._settle_core_gateway(submitted_rounds=self._stats.rounds_submitted)
             self._read_telemetry(telemetry_path)
+        elif self._core_snapshot_source_present():
+            # This facade submitted no rounds (empty stage): nothing to
+            # book and the telescope partition is unaffected (sibling
+            # settles book the deltas), so metering is vacuously
+            # complete for this row when a core source exists.
+            self._stats.metering_complete = True
         return self.stats()
 
     def _drain_until_empty(self) -> None:
@@ -1620,12 +1589,188 @@ class LedgerMindBackend:
                 f"delivered={self._stats.rounds_delivered}"
             )
 
+    # -- core gateway telescope settle ---------------------------------
+
+    def _core_proxy(self) -> Any:
+        """Shared ledgermind-core route proxy attached to the shard server.
+
+        The runner attaches the one gateway route proxy (same object on
+        every shard server) before shard start; fakes may expose it as
+        ``proxy`` (Hindsight naming) instead of ``core_proxy``.
+        """
+
+        for name in ("core_proxy", "proxy"):
+            proxy = getattr(self.server, name, None)
+            if proxy is not None:
+                return proxy
+        return None
+
+    def _core_snapshot_source_present(self) -> bool:
+        if self._core_proxy() is not None:
+            return True
+        for name in ("core_proxy_snapshot", "proxy_snapshot"):
+            if callable(getattr(self.server, name, None)):
+                return True
+        return False
+
+    def _core_snapshot(self) -> dict[str, Any]:
+        for name in ("core_proxy_snapshot", "proxy_snapshot"):
+            fn = getattr(self.server, name, None)
+            if callable(fn):
+                try:
+                    result = fn()
+                except Exception:
+                    return {}
+                return dict(result) if isinstance(result, Mapping) else {}
+        proxy = self._core_proxy()
+        snapshot = getattr(proxy, "snapshot", None)
+        if not callable(snapshot):
+            return {}
+        try:
+            result = snapshot()
+        except Exception:
+            return {}
+        return dict(result) if isinstance(result, Mapping) else {}
+
+    def _ensure_telescope_baseline_locked(self) -> dict[str, Any]:
+        """Pin the run-wide settle baseline (caller holds the run lock).
+
+        Returns the stored baseline mapping, or ``{}`` when no usable
+        snapshot exists yet. A runner-pinned ``baseline0`` (taken before
+        the first shard start, so driver probe calls are inside the
+        settled total) always wins; otherwise the server's declared
+        ``proxy_baseline0`` (mapping or callable), else the current
+        snapshot, seeds both ``baseline0`` and the moving baseline.
+        """
+
+        existing0 = self._run_counter.get("ledgermind_core_proxy_baseline0")
+        if isinstance(existing0, Mapping) and existing0:
+            existing = self._run_counter.get("ledgermind_core_proxy_baseline")
+            if not (isinstance(existing, Mapping) and existing):
+                self._run_counter["ledgermind_core_proxy_baseline"] = dict(existing0)
+                return dict(existing0)
+            return dict(existing)
+        existing = self._run_counter.get("ledgermind_core_proxy_baseline")
+        if isinstance(existing, Mapping) and existing:
+            return dict(existing)
+        baseline0 = getattr(self.server, "proxy_baseline0", None)
+        if callable(baseline0):
+            baseline0 = baseline0()
+        if not (isinstance(baseline0, Mapping) and baseline0):
+            baseline0 = self._core_snapshot()
+        if not (isinstance(baseline0, Mapping) and baseline0):
+            return {}
+        stored = dict(baseline0)
+        self._run_counter["ledgermind_core_proxy_baseline0"] = dict(stored)
+        self._run_counter["ledgermind_core_proxy_baseline"] = stored
+        return stored
+
+    def _settle_core_gateway(self, *, submitted_rounds: int) -> None:
+        """Telescoping settle of the muse core-gateway ledger delta.
+
+        Under the run lock: snapshot the shared core route proxy now,
+        book ``now - baseline`` into this backend's stats, the run-wide
+        settled totals, and the guard, then advance ``baseline = now``.
+        Overlapping shard windows therefore partition the route total
+        exactly once. No snapshot source at all (offline contours whose
+        fake servers never touch a real core) makes the settle a no-op
+        with ``metering_complete`` left False — muse money is unknown
+        there, never fabricated. A present-but-broken source (empty
+        snapshot, missing counters, backwards counters) fails loud.
+        Metered-zero is judged run-wide: fail only when rounds were
+        submitted and the run's settled core calls are still zero.
+        """
+
+        if not self._core_snapshot_source_present():
+            return
+        with self._run_lock:
+            baseline = self._ensure_telescope_baseline_locked()
+            now = self._core_snapshot()
+            if not baseline or not now:
+                self._fail(
+                    f"ledgermind: core gateway snapshot unavailable at settle "
+                    f"for probe {self.probe_id} "
+                    f"(baseline={'set' if baseline else 'empty'}, "
+                    f"now={'set' if now else 'empty'}); refusing delta from zero"
+                )
+            missing_keys = [
+                key
+                for key in _TELESCOPE_SETTLED_KEYS
+                if key not in now or key not in baseline
+            ]
+            if missing_keys:
+                self._fail(
+                    f"ledgermind: core gateway snapshot missing counters "
+                    f"{missing_keys} at settle for probe {self.probe_id}; "
+                    f"refusing partial delta"
+                )
+
+            def _delta(key: str) -> float:
+                try:
+                    return float(now.get(key) or 0.0) - float(baseline.get(key) or 0.0)
+                except (TypeError, ValueError):
+                    self._fail(
+                        f"ledgermind: non-numeric core gateway counter {key!r} "
+                        f"at settle for probe {self.probe_id}"
+                    )
+                    return 0.0  # unreachable; _fail raises
+
+            negative = [key for key in _TELESCOPE_SETTLED_KEYS if _delta(key) < 0]
+            if negative:
+                self._fail(
+                    f"ledgermind: core gateway counters moved backwards "
+                    f"{negative} at settle for probe {self.probe_id} "
+                    f"(counter reset breaks the telescoping baseline); "
+                    f"refusing settle"
+                )
+            deltas: dict[str, float] = {
+                key: _delta(key) for key in _TELESCOPE_SETTLED_KEYS
+            }
+            self._run_counter["ledgermind_core_proxy_baseline"] = dict(now)
+            for key, settled_key in _TELESCOPE_SETTLED_KEYS.items():
+                if key == "llm_cost_usd":
+                    total_cost = float(self._run_counter.get(settled_key, 0.0) or 0.0)
+                    self._run_counter[settled_key] = total_cost + deltas[key]
+                else:
+                    total_int = int(self._run_counter.get(settled_key, 0) or 0)
+                    self._run_counter[settled_key] = total_int + int(deltas[key])
+            global_core_calls = int(
+                self._run_counter.get("ledgermind_settled_core_llm_calls", 0) or 0
+            )
+            core_cost = float(deltas["llm_cost_usd"])
+            self._stats.core_gateway_calls += int(deltas["llm_calls"])
+            self._stats.core_gateway_prompt_tokens += int(deltas["llm_prompt_tokens"])
+            self._stats.core_gateway_completion_tokens += int(
+                deltas["llm_completion_tokens"]
+            )
+            self._stats.core_gateway_cached_tokens += int(deltas["llm_cached_tokens"])
+            self._stats.core_gateway_cost_usd += core_cost
+            self._stats.extraction_cost_usd += core_cost
+            if core_cost > 0 and self.guard is not None:
+                self.guard.record_cost(core_cost)
+        if submitted_rounds > 0 and global_core_calls == 0:
+            self._fail(
+                f"ledgermind: metered zero for probe {self.probe_id} "
+                f"(submitted_rounds={submitted_rounds}, "
+                f"settled_core_calls_run_wide=0); "
+                f"refusing silent unmetered memory"
+            )
+        self._stats.metering_complete = submitted_rounds == 0 or global_core_calls > 0
+
     def _read_telemetry(self, telemetry_path: Path) -> None:
         # Shared cursor: each event is drained by exactly one probe, so
         # parallel totals never double-count. ``telemetry_complete`` here
         # only means this probe's window was read to EOF without rotation;
-        # the arm aggregate still reports unmetered because live-phase
-        # extraction postdates the last probe read (see runner aggregate).
+        # whole-run completeness is proven by the runner (telescope
+        # reconciliation + this drain repeated in close()).
+        #
+        # Money disjointness by transport: only jev events
+        # (transport=openrouter_decisions) book money from telemetry.
+        # Muse generation is booked exclusively by the gateway telescope
+        # settle, so a nonzero reported_cost on any other transport is
+        # NOT summed (it would double-count the ledger) — it lands in
+        # the explicit ignored-money counters instead. Tokens still sum
+        # over every http event, as before.
         raw, window_complete = _telemetry_cursor_for(telemetry_path).read_tail(
             telemetry_path
         )
@@ -1635,7 +1780,10 @@ class LedgerMindBackend:
         calls = 0
         prompt_tokens = 0
         completion_tokens = 0
-        cost = 0.0
+        jev_calls = 0
+        jev_cost = 0.0
+        ignored_events = 0
+        ignored_cost = 0.0
         for line in raw.splitlines():
             stripped = line.strip()
             if not stripped:
@@ -1653,18 +1801,31 @@ class LedgerMindBackend:
             completion_tokens += int(
                 event.get("output_tokens") or event.get("completion_tokens") or 0
             )
+            money = 0.0
             reported = event.get("reported_cost")
             if isinstance(reported, (int, float)) and not isinstance(reported, bool):
-                cost += float(reported)
-            elif isinstance(event.get("cost"), (int, float)):
-                cost += float(event["cost"])  # type: ignore[arg-type]
+                money = float(reported)
+            elif isinstance(event.get("cost"), (int, float)) and not isinstance(
+                event.get("cost"), bool
+            ):
+                money = float(event["cost"])  # type: ignore[arg-type]
+            if str(event.get("transport") or "") == _JEV_TRANSPORT:
+                jev_calls += 1
+                jev_cost += money
+            elif money > 0:
+                ignored_events += 1
+                ignored_cost += money
         self._stats.extraction_calls += calls
         self._stats.extraction_prompt_tokens += prompt_tokens
         self._stats.extraction_completion_tokens += completion_tokens
-        self._stats.extraction_cost_usd += cost
+        self._stats.jev_calls += jev_calls
+        self._stats.jev_cost_usd += jev_cost
+        self._stats.extraction_cost_usd += jev_cost
+        self._stats.telemetry_nonjev_money_events += ignored_events
+        self._stats.telemetry_nonjev_reported_cost_ignored_usd += ignored_cost
         self._stats.telemetry_complete = bool(window_complete)
-        if self.guard is not None and cost > 0:
-            self.guard.record_cost(cost)
+        if self.guard is not None and jev_cost > 0:
+            self.guard.record_cost(jev_cost)
 
     # -- recall -------------------------------------------------------------
 
@@ -1796,6 +1957,18 @@ class LedgerMindBackend:
             "extraction_prompt_tokens": s.extraction_prompt_tokens,
             "extraction_completion_tokens": s.extraction_completion_tokens,
             "extraction_cost_usd": s.extraction_cost_usd,
+            "jev_calls": s.jev_calls,
+            "jev_cost_usd": s.jev_cost_usd,
+            "core_gateway_calls": s.core_gateway_calls,
+            "core_gateway_prompt_tokens": s.core_gateway_prompt_tokens,
+            "core_gateway_completion_tokens": s.core_gateway_completion_tokens,
+            "core_gateway_cached_tokens": s.core_gateway_cached_tokens,
+            "core_gateway_cost_usd": s.core_gateway_cost_usd,
+            "telemetry_nonjev_money_events": s.telemetry_nonjev_money_events,
+            "telemetry_nonjev_reported_cost_ignored_usd": (
+                s.telemetry_nonjev_reported_cost_ignored_usd
+            ),
+            "metering_complete": s.metering_complete,
             "telemetry_complete": s.telemetry_complete,
             "cap_exceeded": s.cap_exceeded,
             "error": (
@@ -1809,6 +1982,18 @@ class LedgerMindBackend:
         if self._closed:
             return
         self._closed = True
+        # Final telemetry drain: http events written after the last
+        # per-probe read (jev tail, late embeddings) are read to EOF
+        # through the same shared exact-once cursor, so tail jev money
+        # lands in this backend's totals (and the guard) instead of
+        # being stranded past the last probe. Best-effort: a missing
+        # telemetry file leaves prior flags untouched.
+        try:
+            telemetry_path = Path(self.server.home) / "provider-telemetry.jsonl"
+            if telemetry_path.is_file():
+                self._read_telemetry(telemetry_path)
+        except Exception:
+            pass
         keep = KEEP_STORE_DEFAULT == "always" or (
             KEEP_STORE_DEFAULT == "on_error" and self._error is not None
         )
