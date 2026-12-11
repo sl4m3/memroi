@@ -16,6 +16,7 @@ from harness.session_action_providers import (  # noqa: E402
     BudgetGuard,
     ProviderQuotaLimiter,
     estimate_prompt_tokens,
+    make_provider_quota_limiter,
 )
 
 
@@ -63,6 +64,56 @@ def test_oversized_estimate_is_capped_at_bucket_capacity() -> None:
     limiter = make_limiter(clock, tpm=10)
     limiter.acquire(999)
     assert clock.sleeps == []
+
+
+def test_burst_cap_limits_initial_fill_and_refill_cap() -> None:
+    clock = FakeClock()
+    limiter = make_limiter(clock, rpm=60, burst_cap=2)
+    assert limiter.burst_cap == 2
+    limiter.acquire(1)
+    limiter.acquire(1)
+    assert clock.sleeps == []
+    # Third call waits for 1 token at 60/min refill (1/s), not a full
+    # rpm-sized bucket.
+    limiter.acquire(1)
+    assert clock.sleeps == [pytest.approx(1.0)]
+    # Long idle refills only up to burst_cap, never up to rpm.
+    clock.sleep(1000)
+    limiter.acquire(1)
+    limiter.acquire(1)
+    assert clock.sleeps == [pytest.approx(1.0), pytest.approx(1000.0)]
+    limiter.acquire(1)
+    assert clock.sleeps[-1] == pytest.approx(1.0)
+
+
+def test_burst_cap_is_clamped_to_rpm() -> None:
+    clock = FakeClock()
+    limiter = make_limiter(clock, rpm=10, burst_cap=999)
+    for _ in range(10):
+        limiter.acquire(1)
+    assert clock.sleeps == []
+    limiter.acquire(1)
+    assert clock.sleeps == [pytest.approx(6.0)]
+
+
+def test_burst_cap_invalid_rejected() -> None:
+    with pytest.raises(Exception):
+        ProviderQuotaLimiter(rpm=60, burst_cap=0)
+    with pytest.raises(Exception):
+        ProviderQuotaLimiter(rpm=60, burst_cap=-3)
+
+
+def test_make_provider_quota_limiter_burst_cap_passthrough() -> None:
+    default = make_provider_quota_limiter({"provider_rpm": 150, "provider_tpm": 1000})
+    assert default is not None
+    assert default.burst_cap is None
+    capped = make_provider_quota_limiter(
+        {"provider_rpm": 150, "provider_tpm": 1000}, burst_cap=15
+    )
+    assert capped is not None
+    assert capped.burst_cap == 15
+    assert capped._rpm_cap == 15.0
+    assert capped._rpm_tokens == 15.0
 
 
 def test_disabled_limiter_never_blocks() -> None:

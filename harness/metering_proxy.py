@@ -24,6 +24,27 @@ Request/response bodies and keys are never written to the ledger;
 only counters, token counts, cost, status and latency are recorded.
 USD for LLM calls uses the provider rate table (same formula as
 ``harness/session_action_providers.py``); embedding USD is always 0.
+
+The same hop also serves as the benchmark's network egress balancer:
+when a shared ``limiter`` (one run-wide RPM/TPM token bucket) is
+passed, every LLM attempt through ANY proxy instance of the run —
+ReMe shard proxies, the runner-client proxy (agent/judge/mem0), the
+LedgerMind core proxy — acquires from that one bucket before
+forwarding, retries included (each retry is a new HTTP request).
+Host-process clients use :attr:`MeteringProxy.host_base_url`
+(127.0.0.1); container clients use :attr:`MeteringProxy.base_url`
+(host.docker.internal). The embedding leg is optional: with no
+embedding upstream configured the proxy answers 404 there (local
+embedding endpoints are never routed through the provider proxy).
+
+``GatewayProxy`` is the single physical door: ONE listener for the
+whole run dispatching by path prefix (``/reme-s<i>/``, ``/runner/``,
+``/ledgermind-core/``) to embedded per-route ``MeteringProxy``
+instances with the prefix stripped. Per-route proxies keep their own
+ledger files, counters and ``snapshot()`` semantics (ReMe backend
+settle reads per-shard snapshots exactly as before); ledger rows
+gain a ``route`` tag. Unknown prefixes get 404, never a blind
+forward. A proxy in embedded mode never binds its own listener.
 """
 
 from __future__ import annotations
@@ -35,7 +56,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -47,6 +68,20 @@ def _estimate_tokens(text: str) -> int:
     """Deterministic text-token estimate (repo quota pattern)."""
 
     return len(_TOKEN_RE.findall(text))
+
+
+def _estimate_request_tokens(request_body: Mapping[str, Any]) -> int:
+    """Prompt-token estimate for one LLM request body (quota cost).
+
+    Same cheap regex estimator as
+    ``harness.session_action_providers.estimate_prompt_tokens`` (kept
+    local so this import-light module does not pull the provider stack
+    into every shard proxy): serialize the whole request body (messages,
+    tools, parameters) and count word/punctuation tokens.
+    """
+
+    text = json.dumps(request_body, ensure_ascii=False, separators=(",", ":"))
+    return _estimate_tokens(text)
 
 
 def _usage_int(usage: Mapping[str, Any], *names: str) -> int:
@@ -92,19 +127,30 @@ class MeteringProxy:
         client_api_key: str | None = None,
         request_timeout_s: float = 900.0,
         clock: Callable[[], float] = time.time,
+        limiter: Any | None = None,
+        accept_upstream_key_as_client: bool = False,
+        additional_client_api_keys: Iterable[str] | None = None,
+        embedded: bool = False,
+        normalize_embedding_encoding_format: bool = False,
+        normalize_tool_choice: bool = False,
     ) -> None:
         if not upstream_llm_base_url.strip():
             raise ValueError("metering proxy: upstream LLM base_url is required")
-        if not upstream_embedding_base_url.strip():
-            raise ValueError("metering proxy: upstream embedding base_url is required")
         if not llm_api_key:
             raise ValueError("metering proxy: LLM api key is required")
-        if not embedding_api_key:
-            raise ValueError("metering proxy: embedding api key is required")
+        # The embedding leg is optional: host-side egress proxies for
+        # LLM-only clients (runner agent/judge/mem0, LedgerMind core
+        # generation) pass an empty embedding upstream and the proxy
+        # answers 404 on /embeddings instead of forwarding. ReMe shard
+        # proxies always pass a real local embedding upstream.
         self._upstream_llm = upstream_llm_base_url.rstrip("/")
-        self._upstream_embedding = upstream_embedding_base_url.rstrip("/")
+        self._upstream_embedding = (
+            upstream_embedding_base_url.rstrip("/")
+            if upstream_embedding_base_url
+            else None
+        )
         self._llm_api_key = llm_api_key
-        self._embedding_api_key = embedding_api_key
+        self._embedding_api_key = embedding_api_key or ""
         self._rates = {
             "input": float(rates.get("input", 0.0)),
             "cached_input": float(rates.get("cached_input", rates.get("input", 0.0))),
@@ -114,6 +160,48 @@ class MeteringProxy:
         self._client_api_key = client_api_key or secrets.token_urlsafe(32)
         self._request_timeout_s = float(request_timeout_s)
         self._clock = clock
+        # Optional shared provider quota limiter (one token bucket per
+        # run, shared by every shard proxy in this process; see
+        # ``harness.session_action_providers.ProviderQuotaLimiter``).
+        # ``None`` keeps the pre-limiter behavior (smoke/tests). Duck-
+        # typed on ``acquire(estimated_tokens)`` to stay import-light.
+        self._limiter = limiter
+        # Accepted client credentials. Default: the per-start dummy
+        # only. Host-side egress proxies (runner/core clients send
+        # their real provider key, resolved by their own secret
+        # machinery) additionally accept the upstream key itself
+        # and/or caller-supplied extra keys (e.g. the mem0 LLM key
+        # when it differs from the runner key). Forwarding always
+        # stamps the upstream key; keys are never ledgered.
+        client_keys = {self._client_api_key}
+        if accept_upstream_key_as_client:
+            client_keys.add(llm_api_key)
+        for extra in additional_client_api_keys or ():
+            if extra:
+                client_keys.add(str(extra))
+        self._client_keys = frozenset(client_keys)
+        # Embedded mode (behind GatewayProxy): this instance owns no
+        # listener; the gateway sets _route_name/_gateway_*_base_url
+        # and this proxy's port at registration. start() refuses.
+        self._embedded = bool(embedded)
+        # Opt-in encoding_format normalization (base64 -> float) on the
+        # embedding leg only. Only the hindsight route enables it (its
+        # server's OpenAI embeddings client sends the SDK-default
+        # "base64" that the local Nemotron upstream rejects); runner /
+        # ledgermind / reme routes keep byte-for-byte bodies.
+        self._normalize_embedding_encoding_format = bool(
+            normalize_embedding_encoding_format
+        )
+        # Opt-in tool_choice normalization ("required"/"none"/named
+        # dict -> "auto") on the LLM leg only. Only the hindsight route
+        # enables it (its server's reflect agent sends
+        # tool_choice="required" with tools, which the Meta upstream
+        # rejects: only "auto" is supported for tool_choice); runner /
+        # ledgermind / reme routes keep byte-for-byte bodies.
+        self._normalize_tool_choice = bool(normalize_tool_choice)
+        self._route_name: str | None = None
+        self._gateway_container_base_url: str | None = None
+        self._gateway_host_base_url: str | None = None
         self._lock = threading.Lock()
         self._counters: dict[str, Any] = {
             "llm_calls": 0,
@@ -138,12 +226,41 @@ class MeteringProxy:
         return self._client_api_key
 
     @property
+    def limiter(self) -> Any | None:
+        return self._limiter
+
+    @property
+    def embedded(self) -> bool:
+        return self._embedded
+
+    @property
+    def route_name(self) -> str | None:
+        return self._route_name
+
+    @property
     def base_url(self) -> str:
+        if self._gateway_container_base_url is not None:
+            return self._gateway_container_base_url
         if self.port is None:
             raise RuntimeError("metering proxy is not started")
         return f"http://host.docker.internal:{self.port}/v1"
 
+    @property
+    def host_base_url(self) -> str:
+        """Loopback URL for host-process clients (runner/mem0/core)."""
+
+        if self._gateway_host_base_url is not None:
+            return self._gateway_host_base_url
+        if self.port is None:
+            raise RuntimeError("metering proxy is not started")
+        return f"http://127.0.0.1:{self.port}/v1"
+
     def start(self) -> None:
+        if self._embedded:
+            raise RuntimeError(
+                "embedded metering proxy has no own listener; "
+                "register it with GatewayProxy"
+            )
         if self._server is not None:
             return
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +332,8 @@ class MeteringProxy:
             if row.get("rejected_auth"):
                 self._counters["rejected_auth_calls"] += 1
             self._counters["last_activity_ts"] = float(row.get("ts") or self._clock())
+        if self._route_name is not None:
+            row.setdefault("route", self._route_name)
         try:
             with self.ledger_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -250,7 +369,8 @@ class MeteringProxy:
             request_body = {}
 
         auth = handler.headers.get("Authorization") or ""
-        if auth != f"Bearer {self._client_api_key}":
+        presented_key = auth[len("Bearer ") :] if auth.startswith("Bearer ") else ""
+        if presented_key not in self._client_keys:
             row = {
                 "ts": self._clock(),
                 "kind": kind,
@@ -290,6 +410,80 @@ class MeteringProxy:
                 b'use stream=false"}}',
             )
             return
+
+        if kind == "embedding" and self._upstream_embedding is None:
+            # LLM-only egress proxy: local embedding endpoints are
+            # never routed through the provider proxy.
+            self._send_json(handler, 404, b'{"error":{"message":"not found"}}')
+            return
+
+        # Measured compatibility gap (hindsight phase-0 G4, 2026-12-10):
+        # the Hindsight server's OpenAI embeddings client sends
+        # ``encoding_format="base64"`` (openai SDK default), but the local
+        # Nemotron embedding upstream validates ``encoding_format`` as the
+        # literal ``"float"`` and answers 422 — every retain/recall then
+        # fails server-side after retries. Normalize base64 -> float on
+        # the embedding leg only (LLM bodies stay byte-for-byte), and flag
+        # the rewrite in the ledger row so the deviation is auditable.
+        # Scoped by ``normalize_embedding_encoding_format``: only the
+        # hindsight route opts in; every other route forwards bodies
+        # unchanged.
+        encoding_format_rewritten = False
+        if (
+            self._normalize_embedding_encoding_format
+            and kind == "embedding"
+            and request_body.get("encoding_format") == "base64"
+        ):
+            request_body = {**request_body, "encoding_format": "float"}
+            raw = json.dumps(
+                request_body, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            encoding_format_rewritten = True
+
+        # Measured compatibility gap (hindsight reflect smoke,
+        # 2026-12-11): the Hindsight server's reflect agent sends its
+        # first LLM call with tools and ``tool_choice="required"``,
+        # but the Meta upstream (api.meta.ai/v1, muse-ember-1.1)
+        # answers 400: only ``"auto"`` is supported for ``tool_choice``
+        # (``"none"``, ``"required"`` and named function choices are
+        # not). The server retries, the plugin's 15s reflect timeout
+        # expires, and the probe silently degrades to the recall
+        # fallback. Normalize any non-"auto" choice -> "auto" on the
+        # LLM leg only (extension of the scoped encoding_format
+        # normalization above), flagging the rewrite in the ledger row
+        # (``tool_choice_rewritten`` / ``tool_choice_original``) so the
+        # deviation stays auditable. Scoped by
+        # ``normalize_tool_choice``: only the hindsight route opts in;
+        # every other route forwards bodies unchanged.
+        tool_choice_rewritten = False
+        tool_choice_original: str | None = None
+        if (
+            self._normalize_tool_choice
+            and kind == "llm"
+            and "tool_choice" in request_body
+            and request_body.get("tool_choice") != "auto"
+        ):
+            original_tool_choice = request_body.get("tool_choice")
+            if isinstance(original_tool_choice, str):
+                tool_choice_original = original_tool_choice[:512]
+            else:
+                tool_choice_original = json.dumps(
+                    original_tool_choice, ensure_ascii=False, separators=(",", ":")
+                )[:512]
+            request_body = {**request_body, "tool_choice": "auto"}
+            raw = json.dumps(
+                request_body, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            tool_choice_rewritten = True
+
+        if kind == "llm" and self._limiter is not None:
+            # Shared provider quota gate: every LLM HTTP attempt —
+            # including service-side retries, which arrive as new
+            # requests — acquires from the one run-wide token bucket
+            # before forwarding. Embedding traffic (local Nemotron) is
+            # deliberately not limited. Blocks (sleeping outside the
+            # bucket lock) until RPM/TPM tokens are available.
+            self._limiter.acquire(_estimate_request_tokens(request_body))
 
         if kind == "llm":
             upstream_url = f"{self._upstream_llm}/chat/completions"
@@ -344,7 +538,11 @@ class MeteringProxy:
                 "max_tokens" in request_body or "max_completion_tokens" in request_body
             ),
             "stream": request_body.get("stream"),
+            "tool_choice_rewritten": tool_choice_rewritten,
+            "tool_choice_original": tool_choice_original,
         }
+        if encoding_format_rewritten:
+            row["encoding_format_rewritten"] = True
         try:
             parsed = json.loads(response_body) if response_body else {}
         except (ValueError, UnicodeDecodeError):
@@ -408,3 +606,129 @@ class MeteringProxy:
         handler.end_headers()
         if response_body:
             handler.wfile.write(response_body)
+
+
+class GatewayProxy:
+    """One physical listener fronting every provider-egress route.
+
+    Routes are path prefixes (``/reme-s<i>/``, ``/runner/``,
+    ``/ledgermind-core/``) mapped to embedded ``MeteringProxy``
+    instances. The prefix is stripped before the route proxy handles
+    the request, so each route's upstream sees the clean provider
+    path (``/v1/chat/completions``). Unknown prefixes get a 404 and
+    are never forwarded. All routes share the one run-wide token
+    bucket object they were constructed with; per-route ledgers and
+    snapshots stay separate (route-tagged rows).
+    """
+
+    def __init__(self, routes: Mapping[str, MeteringProxy] | None = None) -> None:
+        self._routes: dict[str, MeteringProxy] = {}
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int | None = None
+        for name, proxy in dict(routes or {}).items():
+            self.register_route(name, proxy)
+
+    @property
+    def routes(self) -> dict[str, MeteringProxy]:
+        with self._lock:
+            return dict(self._routes)
+
+    def _attach(self, name: str, proxy: MeteringProxy) -> None:
+        assert self.port is not None
+        proxy.port = self.port
+        proxy._gateway_container_base_url = (
+            f"http://host.docker.internal:{self.port}/{name}/v1"
+        )
+        proxy._gateway_host_base_url = f"http://127.0.0.1:{self.port}/{name}/v1"
+
+    def register_route(self, name: str, proxy: MeteringProxy) -> None:
+        if not name or "/" in name:
+            raise ValueError(f"gateway route name must be one path segment: {name!r}")
+        if proxy._server is not None:
+            raise ValueError(
+                "gateway route proxy already owns a listener; "
+                "construct it embedded=True instead"
+            )
+        proxy._embedded = True
+        proxy._route_name = name
+        proxy.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self._routes[name] = proxy
+        if self.port is not None:
+            self._attach(name, proxy)
+
+    def container_route_url(self, name: str) -> str:
+        if self.port is None:
+            raise RuntimeError("gateway proxy is not started")
+        return f"http://host.docker.internal:{self.port}/{name}/v1"
+
+    def host_route_url(self, name: str) -> str:
+        if self.port is None:
+            raise RuntimeError("gateway proxy is not started")
+        return f"http://127.0.0.1:{self.port}/{name}/v1"
+
+    def _dispatch(self, handler: BaseHTTPRequestHandler) -> None:
+        raw = handler.path or ""
+        path_part, sep, query = raw.partition("?")
+        parts = path_part.strip("/").split("/", 1)
+        route: MeteringProxy | None = None
+        rest = ""
+        if len(parts) == 2:
+            with self._lock:
+                route = self._routes.get(parts[0])
+            rest = parts[1]
+        if route is None:
+            body = b'{"error":{"message":"not found"}}'
+            handler.send_response(404)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+            return
+        handler.path = "/" + rest + (sep + query if sep else "")
+        route._handle(handler)
+
+    def start(self) -> None:
+        if self._server is not None:
+            return
+        gateway = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                gateway._dispatch(self)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        # 0.0.0.0: containers reach the gateway via host.docker.internal.
+        self._server = ThreadingHTTPServer(("0.0.0.0", 0), _Handler)
+        self._server.daemon_threads = True
+        self.port = int(self._server.server_address[1])
+        with self._lock:
+            routes = dict(self._routes)
+        for name, proxy in routes.items():
+            self._attach(name, proxy)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            name="provider-egress-gateway",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is None:
+            return
+        server, self._server = self._server, None
+        self.port = None
+        server.shutdown()
+        server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+            self._thread = None
