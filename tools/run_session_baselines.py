@@ -54,6 +54,7 @@ from harness.session_action_baselines import (  # noqa: E402
     verify_action_bundle,
     write_bundle,
 )
+from harness.config_env import ConfigEnvError, expand_config_env  # noqa: E402
 from harness.hooks import HookDispatcher, load_hook_registry  # noqa: E402
 
 # The adapter module is import-light (mem0ai itself is imported lazily only
@@ -243,6 +244,15 @@ def _resolve_provider_file(ref: str, config_path: str | Path) -> Path:
     return _resolve_sidecar_file(ref, config_path, "provider_file")
 
 
+def _load_config_file(path: str | Path) -> dict[str, Any]:
+    """Load a scenario or provider file, expanding ``${VAR}`` placeholders."""
+
+    try:
+        return expand_config_env(load_json(path))
+    except ConfigEnvError as exc:
+        raise SessionActionError(f"{path}: {exc}") from exc
+
+
 def load_config(path: str | Path) -> dict[str, Any]:
     """Load a run config, merging its optional ``provider_file`` underneath.
 
@@ -251,14 +261,14 @@ def load_config(path: str | Path) -> dict[str, Any]:
     file, quota); the scenario config holds data, arms, mode, and budgets.
     """
 
-    overlay = load_json(path)
+    overlay = _load_config_file(path)
     config = dict(DEFAULTS)
     provider_ref = overlay.get("provider_file")
     if provider_ref is not None:
         if not isinstance(provider_ref, str) or not provider_ref.strip():
             raise SessionActionError("provider_file must be a non-empty string")
         provider_path = _resolve_provider_file(provider_ref, path)
-        config.update(load_json(provider_path))
+        config.update(_load_config_file(provider_path))
         config["provider_file_sha256"] = digest_file(provider_path)
     config.update(overlay)
     canonicalize_token_file_key(config)

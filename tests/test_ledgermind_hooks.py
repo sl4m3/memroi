@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from harness.config_env import expand_string  # noqa: E402
 from harness import ledgermind_backend as lmb  # noqa: E402
 from harness import run_retention  # noqa: E402
 from harness import session_action_baselines as sab  # noqa: E402
@@ -1359,8 +1360,8 @@ def test_server_start_fails_loudly_when_resolution_env_unset(
     tmp_path, monkeypatch, capfd
 ):
     lab_python = Path(
-        "/home/stanislav/Проекты/ledgermind/ledgermind-platform/lab/.venv/bin/python"
-    )
+        expand_string("${LEDGERMIND_ROOT:-~/ledgermind}")
+    ) / "ledgermind-platform" / "lab" / ".venv" / "bin" / "python"
     if not lab_python.is_file():
         pytest.skip("lab venv python unavailable for driver subprocess test")
     from harness import ledgermind_server as lms

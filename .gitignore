@@ -17,6 +17,7 @@ out/
 # Local secrets and configuration
 .env
 .env.*
+!.env.example
 redaction-rules.local.json
 *.pem
 *.key

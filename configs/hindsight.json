@@ -12,7 +12,7 @@
     "vector_extension": "pgvectorscale"
   },
   "plugin": {
-    "root": "/home/stanislav/Проекты/hindsight-coding-agents-0.9.1",
+    "root": "${HINDSIGHT_PLUGIN_ROOT:-~/memroi-deps/hindsight-coding-agents-0.9.1}",
     "package": "@vectorize-io/hindsight-coding-agents",
     "version": "0.9.1",
     "tarball_sha256": "690bb5c89af352be13c9590ed4cf030b41b92fa9e3843c8dd55cd25dad2657b6",
@@ -45,12 +45,12 @@
     "max_concurrent": 12
   },
   "embedding": {
-    "upstream_base_url": "http://127.0.0.1:8766/v1",
+    "upstream_base_url": "${MEMROI_INFERENCE_URL:-http://127.0.0.1:8766/v1}",
     "model": "nemotron-3-embed-1b-bf16",
     "dimensions": 2048,
     "max_input_tokens": 32768,
     "api_key_env": "LEDGERMIND_INFERENCE_TOKEN",
-    "api_key_token_file": "/home/stanislav/Проекты/ledgermind/ledgermind-platform/deploy/secrets/inference.token"
+    "api_key_token_file": "${MEMROI_SECRETS_DIR:-~/.config/memroi/secrets}/inference.token"
   },
   "reranker": {
     "provider": "rrf"

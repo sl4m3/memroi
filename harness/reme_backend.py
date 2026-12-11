@@ -52,6 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from harness.config_env import ConfigEnvError, expand_config_env
 from harness.codex_transcript import render_codex_rollout, session_meta_record
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds
 from harness.run_retention import KEEP_STORE_DEFAULT
@@ -399,6 +400,10 @@ def validate_reme_config(
     del run_route, run_reasoning_effort, run_language
     if not isinstance(raw, Mapping):
         raise SessionActionError("reme config: expected a JSON object")
+    try:
+        raw = expand_config_env(raw)
+    except ConfigEnvError as exc:
+        raise SessionActionError(f"reme config: {exc}") from exc
     _check_keys(raw, _TOP_KEYS, "top level")
     if raw.get("schema_version") != 1:
         raise SessionActionError("reme config: schema_version must be 1")

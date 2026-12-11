@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "offline-mini",
+  "out_dir": "out",
+  "corpus": "examples/mini-15-rounds/corpus.json",
+  "sessions": "examples/mini-15-rounds/sessions.json",
+  "rubric": "examples/mini-15-rounds/rubric.json",
+  "mode": "offline",
+  "provider": "recording_mock",
+  "allow_live": false,
+  "arms": ["no_memory", "raw_history", "sqlite_fts5"],
+  "workers": 1,
+  "budget_cap_usd": 0.0
+}

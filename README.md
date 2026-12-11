@@ -101,6 +101,10 @@ everything below runs from the source tree.
 # recording-mock contour on the mini fixture and the real corpus.
 pytest tests/ -q
 
+# Offline end-to-end run of the three built-in arms on the mini fixture
+# (recording mock, no keys); bundles land in ./out/offline-mini/.
+python tools/run_session_baselines.py --config configs/offline-mini.json
+
 # Live runs: every shipped scenario config is live; launching one
 # requires the keys and gates described in "Live runs" below.
 python tools/run_session_baselines.py \
@@ -164,6 +168,20 @@ the run work directories after every run, success or error alike —
 one global retention policy for all arms (the `KEEP_STORE_DEFAULT`
 constant in `harness/run_retention.py`, never overridden per arm on
 the shipped path); the bundle is a summary, not the sole evidence.
+
+### Machine-specific settings
+
+The shipped configs hold no machine paths or secrets. Where a value
+depends on the machine (plugin checkouts, the directory of token files,
+the local embeddings and reranker endpoints), the config writes a
+placeholder such as `${MEMROI_SECRETS_DIR:-~/.config/memroi/secrets}`:
+the environment variable wins when set, otherwise the default after
+`:-` is used (`${NAME}` without a default is a load error naming the
+variable). `.env.example` lists every variable with its default; copy
+it to `.env` (git-ignored), edit it, and load it with
+`set -a; . ./.env; set +a` before a live run. Token values themselves
+belong in those token files or in the key variables named in the
+configs, never in a tracked file.
 
 ## Hooks
 
