@@ -89,7 +89,11 @@ def _offline_in_memory(config: dict) -> dict:
 
 
 # Golden sha256 of every bundle file from the pre-hooks baseline snapshot
-# (stage 0, HEAD c1f97e7): legacy runs must stay byte-identical.
+# (stage 0, HEAD c1f97e7): legacy runs must stay byte-identical. The
+# raw_history/sqlite_fts5 payload hashes were refreshed for PR #3's real
+# source timestamps (mini ISO timestamps now parse and render as
+# ``time`` / ``[time]:``; scores unchanged) -- manifest and no_memory
+# hashes are untouched.
 LEGACY_GOLDEN = {
     "no_memory": {
         "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
@@ -99,15 +103,15 @@ LEGACY_GOLDEN = {
     },
     "raw_history": {
         "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
-        "metrics.json": "9c62462487c826a73925707160861db3cd7d5b72505bee06ae4548c1bccfce91",
-        "probes.jsonl": "a4135fe34e533f386a3e6c5aded379db7ce139f92714df8bae46a1ecb0f48372",
-        "calls.jsonl": "25047f7a9bcb2a21987a32ce101b6125e3c3dcefebdd83669056a8fa8e0438a8",
+        "metrics.json": "1eb0cfe7a9adf84ee51f82d9f97ac99b85c582690e4d8420fe03af123acbb3ac",
+        "probes.jsonl": "de467fe926ed2d29b39094e3786dd5d9ab37dbd441ff2412716618d6a92fbc5b",
+        "calls.jsonl": "0fab375e31611d8bf156bce18dc4aa0409cf642fe92314ca0bfad0187dab897d",
     },
     "sqlite_fts5": {
         "manifest.json": "3f491932fc9e65816ce048364e9a3be391397ade92c9096e44d5a8d562e5b865",
-        "metrics.json": "a8aa035b61f1330d2699e977ec73c439f05b23c5393a1836c7722d53d6e08c88",
-        "probes.jsonl": "1a85cab75538d8d4cf67c58c4c61e8737f067367fa495e0b5b35e1e9687f05dd",
-        "calls.jsonl": "ab9832cb34ecedc6c7361613a2995dbe64aa43bc0385c52bed16b573b067f028",
+        "metrics.json": "05e076a9de39f6bea43c77efbb05b7b2744851d38ef16a2b6066be45b23fe949",
+        "probes.jsonl": "d14c9b98b5d4d20f6b5a8d381a2ff9ae092f8d10b539b5c00aff52b4dfcb4efa",
+        "calls.jsonl": "c04122f2971752ec0901b7ee024a4f2a388efa3014b34bfa3ae516803e0b4197",
     },
 }
 

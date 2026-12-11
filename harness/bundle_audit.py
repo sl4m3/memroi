@@ -31,10 +31,11 @@ hand (or produced by a buggy runner) is rejected:
    re-applied with the stored verdicts (``apply_semantic_judge`` is
    deterministic given its verdicts), so the judge can only have upgraded
    fields it was actually allowed to see; each replayed field's
-   ``literal_status`` and the judge fields/errors/calls shape are
-   compared against the stored block, and ``metrics.judge`` aggregates
-   (calls, fields_adjudicated, upgraded, errors) are recomputed from the
-   replayed blocks;
+   ``literal_status``, the ``literal`` snapshot and the judge
+   fields/errors/calls shape are compared against the stored block, and
+   ``metrics.judge`` aggregates (calls, fields_adjudicated, upgraded,
+   errors, literal/judged probe and field totals, cost) are recomputed
+   from the replayed blocks;
 5. ``metrics.json`` totals (probe total against the manifest, passes,
    correct fields, per-probe statuses) are recomputed from the re-scored
    probes, and agent/reasoning tokens are recomputed from
@@ -339,6 +340,12 @@ def _rescore_probe(
                         f"{stored_info.get('literal_status')!r} does not replay "
                         f"(expected {info.get('literal_status')!r})"
                     )
+            if stored.get("literal") != evaluation.get("literal"):
+                errors.append(
+                    f"{probe_id}: judge literal snapshot "
+                    f"{stored.get('literal')!r} does not replay "
+                    f"(expected {evaluation.get('literal')!r})"
+                )
             stored_errors = judge_block.get("errors")
             stored_errors = stored_errors if isinstance(stored_errors, Mapping) else {}
             replay_errors = replay_judge.get("errors")
@@ -536,6 +543,13 @@ def rescore_action_bundle(
             ),
             8,
         )
+        # Same judged-only aggregates ``aggregate_metrics`` writes: the
+        # replayed ``literal`` snapshots / successes of the judged probes
+        # (PR #3 judge disclosure), recomputed here from the replay --
+        # never trusted from the stored traces.
+        judged_items = [
+            item for item in rescored.values() if isinstance(item.get("judge"), Mapping)
+        ]
         expected_judge = {
             "calls": sum(int(block.get("calls") or 0) for block in replay_judge_blocks),
             "fields_adjudicated": sum(
@@ -544,6 +558,17 @@ def rescore_action_bundle(
             "upgraded": upgraded,
             "errors": sum(
                 len(block.get("errors") or {}) for block in replay_judge_blocks
+            ),
+            "literal_probes_passed": sum(
+                bool((item.get("literal") or {}).get("success"))
+                for item in judged_items
+            ),
+            "judged_probes_passed": sum(
+                bool(item.get("success")) for item in judged_items
+            ),
+            "literal_fields_correct": sum(
+                int((item.get("literal") or {}).get("correct_field_count") or 0)
+                for item in judged_items
             ),
             "cost_usd": stored_judge_cost,
         }
