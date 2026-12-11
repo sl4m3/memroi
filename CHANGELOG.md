@@ -15,12 +15,16 @@
   server's built-in local model. No cloud service is used. New
   `harness/supermemory_server.py`, `configs/supermemory.json` and
   `configs/scenarios/all-supermemory.json`.
-- **New arm `langmem` (LangChain LangMem 0.0.30):** the shipped
-  background memory manager (`create_memory_store_manager`, all defaults)
-  processes each finished turn (user, assistant, tool calls and tool
-  results in OpenAI chat format) into a LangGraph `InMemoryStore` with an
-  embedding index on the shared embedder; probes read `store.search`
-  (default limit 10) inside the 4096-token budget. Manager generations
+- **New arm `langmem` (LangChain LangMem 0.0.30):** the background
+  memory manager (`create_memory_store_manager`, background-quickstart
+  wiring: fixed `("memories",)` namespace instead of the factory's
+  per-user template, every other factory argument at its shipped
+  default) processes each finished turn (user, assistant, tool calls
+  and tool results in OpenAI chat format) into a LangGraph
+  `InMemoryStore` with an embedding index on the shared embedder;
+  probes read `store.search` at the shipped default limit 10 (the
+  scenario `top_k=8` is not applied by this arm) inside the 4096-token
+  budget. Manager generations
   use the run model, temperature and `memory_reasoning_effort`, and are
   metered on the arm guard. Install with `pip install '.[langmem]'`; run
   `configs/scenarios/all-langmem.json`.

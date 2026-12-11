@@ -592,11 +592,26 @@ def test_real_langmem_manager_stores_and_search_reads_back():
     assert stats["extraction_cost_usd"] == pytest.approx((120 + 2 * 12) / 1e6)
 
 
+def test_manager_defaults_record_effective_values_honestly():
+    # Offline guard: these declarations must stay true even where the
+    # langmem extra is not installed (the inspect-based test below is
+    # skipped there).
+    assert lmb.LANGMEM_MANAGER_DEFAULTS["namespace"] == ["memories"]
+    assert lmb.LANGMEM_MANAGER_DEFAULTS["enable_updates"] is True
+    assert lmb.LANGMEM_MANAGER_DEFAULTS["default_factory"] is None
+    assert lmb.LANGMEM_MANAGER_DEFAULTS["default"] is None
+    assert "{langgraph_user_id}" in lmb.LANGMEM_RENDER_DEVIATION
+    assert "top_k=8 is not applied" in lmb.LANGMEM_RENDER_DEVIATION
+    assert "create_memory_manager's shipped default (True)" in (
+        lmb.LANGMEM_RENDER_DEVIATION
+    )
+
+
 def test_real_langmem_shipped_manager_defaults_match_the_manifest():
     pytest.importorskip("langmem")
     import inspect
 
-    from langmem import create_memory_store_manager
+    from langmem import create_memory_manager, create_memory_store_manager
 
     params = inspect.signature(create_memory_store_manager).parameters
     for key in ("enable_inserts", "enable_deletes", "query_limit", "phases"):
@@ -604,6 +619,25 @@ def test_real_langmem_shipped_manager_defaults_match_the_manifest():
         expected = lmb.LANGMEM_MANAGER_DEFAULTS[key]
         assert (default or []) == expected if key == "phases" else default == expected
     assert params["query_model"].default is None
+    assert params["default"].default is None
+    assert lmb.LANGMEM_MANAGER_DEFAULTS["default"] is None
+    assert params["default_factory"].default is None
+    assert lmb.LANGMEM_MANAGER_DEFAULTS["default_factory"] is None
+    # The factory's namespace default is the per-user template; this
+    # arm passes the background quickstart's fixed ("memories",).
+    assert params["namespace"].default == ("memories", "{langgraph_user_id}")
+    assert lmb.LANGMEM_NAMESPACE == ("memories",)
+    assert lmb.LANGMEM_MANAGER_DEFAULTS["namespace"] == ["memories"]
+    # enable_updates is not a factory parameter: the effective value is
+    # create_memory_manager's shipped default, which the store manager
+    # does not pass or override.
+    assert "enable_updates" not in params
+    manager_params = inspect.signature(create_memory_manager).parameters
+    assert manager_params["enable_updates"].default is True
+    assert lmb.LANGMEM_MANAGER_DEFAULTS["enable_updates"] is True
+    # The deviation text must keep these distinctions honest.
+    assert "{langgraph_user_id}" in lmb.LANGMEM_RENDER_DEVIATION
+    assert "top_k=8 is not applied" in lmb.LANGMEM_RENDER_DEVIATION
 
 
 # ---------------------------------------------------------------------------

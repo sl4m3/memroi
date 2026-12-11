@@ -83,10 +83,13 @@ External memory systems (live only; each has a sidecar template in
   (`pip install '.[graphiti]'`, `configs/graphiti.json`,
   [docs/GRAPHITI.md](docs/GRAPHITI.md)).
 - `langmem` — LangChain LangMem in-process (`pip install '.[langmem]'`,
-  pinned `langmem==0.0.30`): the shipped background memory manager
-  (`create_memory_store_manager`, default settings) reads each finished
-  turn into an indexed `InMemoryStore`, and the probe injects the
-  `store.search` hits inside the 4096-token budget (`configs/langmem.json`).
+  pinned `langmem==0.0.30`): the background memory manager
+  (`create_memory_store_manager`, background-quickstart wiring: fixed
+  `("memories",)` namespace, every other factory argument at its shipped
+  default) reads each finished turn into an indexed `InMemoryStore`, and
+  the probe injects the `store.search` hits (shipped default limit 10;
+  the scenario `top_k=8` is not applied) inside the 4096-token budget
+  (`configs/langmem.json`).
 
 The built-in arms keep the benchmark runnable with no keys and no
 services. Deferred axes and the leaderboard model are sketched in

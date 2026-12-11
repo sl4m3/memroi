@@ -15,7 +15,11 @@ quickstart (``docs/background_quickstart.md``, read 2026-12-11):
   (``schemas`` = the built-in ``Memory`` string schema, the built-in
   ``_MEMORY_INSTRUCTIONS``, ``enable_inserts=True``,
   ``enable_deletes=False``, ``query_limit=5``, no ``query_model``, no
-  ``phases``, no ``default``);
+  ``phases``, no ``default``, no ``default_factory``). The fixed
+  ``("memories",)`` namespace is the background quickstart's pattern,
+  not the factory default (``("memories", "{langgraph_user_id}")``);
+  ``enable_updates`` is not a factory parameter at all (see
+  ``LANGMEM_MANAGER_DEFAULTS``);
 * the store is LangGraph's ``InMemoryStore`` with an embedding index
   (``{"dims": ..., "embed": ...}``, default ``fields=["$"]``), as in the
   quickstart; the embedder is the benchmark's shared embedding endpoint;
@@ -36,6 +40,8 @@ quickstart (``docs/background_quickstart.md``, read 2026-12-11):
   store's default ``limit=10`` -- the retrieval the LangMem docs put in
   the agent's prompt function -- and injects each hit's memory text in
   rank order, whole records only, inside the shared 4096-token budget.
+  The scenario ``top_k=8`` is not applied by this arm: the probe limit
+  stays at the shipped ``store.search`` default of 10.
 
 LangMem takes no event-time input: memory items carry the store's write
 time, which is never shown to the extraction model or the agent here.
@@ -77,19 +83,27 @@ LANGMEM_PIN = "0.0.30"
 # function default, but the background quickstart passes ``("memories",)``
 # and every family here owns its own store anyway.
 LANGMEM_NAMESPACE: tuple[str, ...] = ("memories",)
-# ``BaseStore.search`` default ``limit`` (langgraph.store.base).
+# ``BaseStore.search`` default ``limit`` (langgraph.store.base); the
+# scenario ``top_k=8`` is not applied by this arm.
 LANGMEM_SEARCH_LIMIT = 10
 # Shipped ``create_memory_store_manager`` defaults, recorded in the
-# manifest so a reader can see nothing was tuned.
+# manifest so a reader can see nothing was tuned. ``enable_updates``
+# is recorded as the effective value only: it is NOT a factory
+# parameter (``MemoryStoreManager`` never passes it), so the shipped
+# ``create_memory_manager`` default (True) governs. ``namespace`` here
+# is the quickstart pattern this arm passes explicitly, not the
+# factory default.
 LANGMEM_MANAGER_DEFAULTS: dict[str, Any] = {
     "schemas": "Memory (built-in)",
     "instructions": "_MEMORY_INSTRUCTIONS (built-in)",
     "enable_inserts": True,
+    "enable_updates": True,
     "enable_deletes": False,
     "query_model": None,
     "query_limit": 5,
     "phases": [],
     "default": None,
+    "default_factory": None,
     "namespace": list(LANGMEM_NAMESPACE),
 }
 # trustcall (LangMem's extractor) validates every tool call and may
@@ -103,15 +117,23 @@ LANGMEM_RENDER_DEVIATION = (
     "per finished turn (planner record: whole round or boundary "
     "fragment) with that turn's messages in OpenAI chat format -- user, "
     "assistant text, assistant tool_calls and tool results verbatim in "
-    "source order; system messages are not passed. Shipped manager "
-    "defaults (Memory schema, built-in instructions, inserts on, deletes "
-    "off, query_limit 5, no query_model, no phases); InMemoryStore with "
-    "an embedding index on the shared embedder. No separate reflection "
-    "pass exists in the product; ReflectionExecutor debouncing collapses "
-    "to per-turn processing in a replay. Probe reads store.search(limit "
-    "10) and injects memory texts in rank order inside the shared "
-    "budget. Session timestamps are not passed: LangMem has no "
-    "event-time input."
+    "source order; system messages are not passed. The namespace "
+    '("memories",) is the background quickstart\'s pattern, not the '
+    'factory default ("memories", "{langgraph_user_id}"); each '
+    "family owns its own store, so no per-user templating applies. "
+    "Shipped manager defaults (Memory schema, built-in instructions, "
+    "inserts on, deletes off, query_limit 5, no query_model, no "
+    "phases, no default, no default_factory). enable_updates is not a "
+    "create_memory_store_manager parameter and MemoryStoreManager does "
+    "not pass one, so create_memory_manager's shipped default (True) "
+    "is the effective value. InMemoryStore with an embedding index on "
+    "the shared embedder. No separate reflection pass exists in the "
+    "product; ReflectionExecutor debouncing collapses to per-turn "
+    "processing in a replay. Probe reads store.search at the shipped "
+    "BaseStore.search default limit 10 (the scenario top_k=8 is not "
+    "applied by this arm) and injects memory texts in rank order "
+    "inside the shared budget. Session timestamps are not passed: "
+    "LangMem has no event-time input."
 )
 
 _TRANSIENT_MARKERS = (
