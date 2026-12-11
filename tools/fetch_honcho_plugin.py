@@ -61,7 +61,11 @@ def extract_package(data: bytes, dest: Path) -> None:
             if not (member.isfile() or member.isdir()):
                 continue
             parts = Path(member.name).parts
-            if not parts or parts[0] != "package" or ".." in parts:
+            if ".." in parts or member.name.startswith("/"):
+                # A traversal member is a hostile tarball, not a file to
+                # skip quietly: refuse the whole extraction.
+                raise SystemExit(f"unsafe path in tarball: {member.name}")
+            if not parts or parts[0] != "package":
                 continue
             target = dest.joinpath(*parts[1:]) if len(parts) > 1 else dest
             if not target.resolve().is_relative_to(dest.resolve()):
