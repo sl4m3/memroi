@@ -531,15 +531,16 @@ def apply_semantic_judge(
         except Exception as exc:  # judge must never break the agent run
             label = _judge_error_label(exc)
             judge_block["errors"] = {field: label for field in adjudicable}
-            usage = getattr(judge_client, "last_usage", None)
+            # Book only what the failed call itself spent (attached to the
+            # error by the client/provider), never the client's previous
+            # call: ``last_usage`` belongs to whichever probe finished last.
+            usage = getattr(exc, "usage", None)
             if isinstance(usage, Mapping):
                 judge_block["usage"] = {
                     "prompt_tokens": int(usage.get("prompt_tokens") or 0),
                     "completion_tokens": int(usage.get("completion_tokens") or 0),
                 }
-            judge_block["cost_usd"] = float(
-                getattr(judge_client, "last_cost_usd", 0.0) or 0.0
-            )
+            judge_block["cost_usd"] = float(getattr(exc, "cost_usd", 0.0) or 0.0)
 
     result["field_statuses"] = statuses
     version = rubric.get("version")
@@ -575,6 +576,16 @@ def apply_semantic_judge(
     result["scoring_scope"] = SEMANTIC_SCORING_SCOPE
     result["judge"] = judge_block
     return result
+
+
+def _usage_counts(usage: Any) -> dict[str, int]:
+    source = usage if isinstance(usage, Mapping) else {}
+    return {
+        "prompt_tokens": int(source.get("prompt_tokens") or 0),
+        "completion_tokens": int(source.get("completion_tokens") or 0),
+        "cached_tokens": int(source.get("cached_tokens") or 0),
+        "reasoning_tokens": int(source.get("reasoning_tokens") or 0),
+    }
 
 
 class LiveSemanticJudge:
@@ -625,13 +636,29 @@ class LiveSemanticJudge:
                 max_tokens=self.max_output_tokens,
             )
         except Exception as exc:
+            # A failed call books only what it itself spent: the usage and
+            # cost the provider attached (an answered but unparseable
+            # reply), else nothing. ``last_usage``/``last_cost_usd`` are
+            # reset so no caller can read the previous probe's numbers.
+            failed_usage = _usage_counts(getattr(exc, "usage", None))
+            failed_cost = float(getattr(exc, "cost_usd", 0.0) or 0.0)
+            try:
+                exc.usage = dict(failed_usage)  # type: ignore[attr-defined]
+                exc.cost_usd = failed_cost  # type: ignore[attr-defined]
+            except AttributeError:  # pragma: no cover - slotted exceptions
+                pass
             with self._lock:
+                self.last_usage = dict(failed_usage)
+                self.last_cost_usd = failed_cost
+                self.total_cost_usd += failed_cost
                 self.records.append(
                     {
                         "probe_id": str(probe_id),
                         "status": "failed",
                         "error": str(exc)[:500],
                         "fields": field_names,
+                        "usage": dict(failed_usage),
+                        "cost_usd": failed_cost,
                     }
                 )
             raise

@@ -1117,19 +1117,37 @@ class OpenAICompatibleChatProvider:
             effort=effort,
             model=model,
         )
-        if self.quota_limiter is not None:
-            self.quota_limiter.acquire(estimate_prompt_tokens(messages))
-        try:
-            body = self._post(payload)
-        except urllib.error.HTTPError as exc:
-            details = exc.read().decode("utf-8", errors="replace")
-            if is_context_length_error(details) or is_context_length_error(exc):
-                raise ProviderContextLengthError(details) from exc
-            raise ProviderError(f"provider HTTP {exc.code}: {details[:400]}") from exc
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-            if is_context_length_error(exc):
-                raise ProviderContextLengthError(str(exc)) from exc
-            raise ProviderError(f"provider call failed: {exc}") from exc
+        # Same transient-HTTP policy as agent calls (``_act_inner``): a
+        # 429/502/503/504 is retried up to ``_MAX_TRANSIENT_RETRIES``
+        # times inside the one reserved call slot, honouring Retry-After.
+        # Without it a single provider 429 turned every adjudicable field
+        # of a probe into ``provider_error`` and the literal fallback
+        # scored them incorrect.
+        transient_retries = 0
+        while True:
+            if self.quota_limiter is not None:
+                self.quota_limiter.acquire(estimate_prompt_tokens(messages))
+            try:
+                body = self._post(payload)
+            except urllib.error.HTTPError as exc:
+                details = exc.read().decode("utf-8", errors="replace")
+                if is_context_length_error(details) or is_context_length_error(exc):
+                    raise ProviderContextLengthError(details) from exc
+                if (
+                    exc.code in _TRANSIENT_HTTP_CODES
+                    and transient_retries < _MAX_TRANSIENT_RETRIES
+                ):
+                    self.sleep_fn(_retry_after_seconds(exc.headers, transient_retries))
+                    transient_retries += 1
+                    continue
+                raise ProviderError(
+                    f"provider HTTP {exc.code}: {details[:400]}"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                if is_context_length_error(exc):
+                    raise ProviderContextLengthError(str(exc)) from exc
+                raise ProviderError(f"provider call failed: {exc}") from exc
+            break
         try:
             choice = body["choices"][0]
             message = choice.get("message")
@@ -1147,7 +1165,15 @@ class OpenAICompatibleChatProvider:
             + int(usage.get("completion_tokens") or 0) * self.output_rate
         ) / 1_000_000
         self.guard.record_cost(cost)
-        parsed = parse_json_object_response(content)
+        try:
+            parsed = parse_json_object_response(content)
+        except ValueError as exc:
+            # The call was answered and paid for; carry its own usage and
+            # cost on the error so the judge books this call, not the
+            # previous one.
+            exc.usage = dict(usage)  # type: ignore[attr-defined]
+            exc.cost_usd = cost  # type: ignore[attr-defined]
+            raise
         return parsed, usage, cost
 
     def close(self) -> None:

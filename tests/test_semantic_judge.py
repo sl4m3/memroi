@@ -1264,3 +1264,127 @@ def test_rescore_cli_semantic_requires_budget_and_model(tmp_path):
     )
     assert result.returncode != 0
     assert not (tmp_path / "rescored" / "rescore.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Transient provider errors retry; failed calls book only their own cost
+# ---------------------------------------------------------------------------
+
+
+def _judge_provider(monkeypatch, guard, sleeps):
+    monkeypatch.setenv("TEST_JUDGE_KEY", "secret-for-test")
+    return OpenAICompatibleChatProvider(
+        base_url="https://example.invalid/v1",
+        model="muse-ember-1.1",
+        api_key_env="TEST_JUDGE_KEY",
+        guard=guard,
+        input_rate=1.0,
+        output_rate=1.0,
+        reasoning_effort="low",
+        sleep_fn=sleeps.append,
+    )
+
+
+def _http_error(code: int, retry_after: str | None = None):
+    import email.message
+    import io
+    import urllib.error
+
+    headers = email.message.Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(
+        "https://example.invalid/v1/chat/completions",
+        code,
+        "busy",
+        headers,
+        io.BytesIO(b'{"error":"rate limited"}'),
+    )
+
+
+def test_complete_json_retries_429_then_succeeds(monkeypatch):
+    guard = BudgetGuard(max_calls=3, budget_cap_usd=1.0)
+    sleeps: list[float] = []
+    provider = _judge_provider(monkeypatch, guard, sleeps)
+    replies = [
+        _http_error(429, retry_after="2"),
+        {
+            "choices": [{"message": {"content": '{"verdicts": []}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+        },
+    ]
+
+    def fake_post(payload):
+        item = replies.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    provider._post = fake_post  # type: ignore[method-assign]
+    parsed, usage, cost = provider.complete_json([{"role": "user", "content": "x"}])
+    assert parsed == {"verdicts": []}
+    assert sleeps == [2.0]
+    # One logical judge call: one guard slot, one settled cost.
+    assert guard.calls == 1
+    assert cost == pytest.approx(11 / 1_000_000)
+
+
+def test_complete_json_gives_up_after_transient_retries(monkeypatch):
+    guard = BudgetGuard(max_calls=3, budget_cap_usd=1.0)
+    sleeps: list[float] = []
+    provider = _judge_provider(monkeypatch, guard, sleeps)
+
+    def always_429(payload):
+        raise _http_error(429)
+
+    provider._post = always_429  # type: ignore[method-assign]
+    with pytest.raises(ProviderError):
+        provider.complete_json([{"role": "user", "content": "x"}])
+    assert len(sleeps) == 2
+    assert guard.calls == 1
+    assert guard.spent_usd == 0.0
+
+
+def test_complete_json_non_transient_http_error_not_retried(monkeypatch):
+    guard = BudgetGuard(max_calls=3, budget_cap_usd=1.0)
+    sleeps: list[float] = []
+    provider = _judge_provider(monkeypatch, guard, sleeps)
+
+    def bad_request(payload):
+        raise _http_error(400)
+
+    provider._post = bad_request  # type: ignore[method-assign]
+    with pytest.raises(ProviderError):
+        provider.complete_json([{"role": "user", "content": "x"}])
+    assert sleeps == []
+
+
+def test_failed_judge_call_books_no_stale_usage_or_cost():
+    # A failed call must not book the previous probe's usage/cost.
+    rubric = rubric_v3({"test_status": closed(["completed"])})
+    fake = FakeJudge(ProviderError("429"))
+    fake.last_usage = {"prompt_tokens": 999, "completion_tokens": 99}
+    fake.last_cost_usd = 0.5
+    _, result = apply_judge(fake, rubric, {"test_status": "COMPLETE"})
+    assert result["judge"]["errors"] == {"test_status": "provider_error"}
+    assert result["judge"]["cost_usd"] == 0.0
+    assert result["judge"]["usage"] == {"prompt_tokens": 0, "completion_tokens": 0}
+
+
+def test_live_judge_unparseable_reply_books_its_own_cost(monkeypatch):
+    guard = BudgetGuard(max_calls=3, budget_cap_usd=1.0)
+    provider = _judge_provider(monkeypatch, guard, [])
+    provider._post = lambda payload: {  # type: ignore[method-assign]
+        "choices": [{"message": {"content": "not json"}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+    }
+    client = judge.LiveSemanticJudge(provider, max_output_tokens=64)
+    client.last_usage = {"prompt_tokens": 999, "completion_tokens": 99}
+    client.last_cost_usd = 0.5
+    rubric = rubric_v3({"test_status": closed(["completed"])})
+    _, result = apply_judge(client, rubric, {"test_status": "COMPLETE"})
+    assert result["judge"]["errors"] == {"test_status": "unparseable_verdict"}
+    assert result["judge"]["cost_usd"] == pytest.approx(11 / 1_000_000)
+    assert result["judge"]["usage"] == {"prompt_tokens": 10, "completion_tokens": 1}
+    assert client.records[-1]["status"] == "failed"
+    assert client.records[-1]["cost_usd"] == pytest.approx(11 / 1_000_000)

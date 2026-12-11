@@ -1295,3 +1295,43 @@ def test_wire_has_no_task_metadata_in_any_arm(tmp_path: Path) -> None:
                 if arm != "raw_history" or "memory_injection" not in content:
                     assert "exit_code" not in content
                     assert "evidence_kind" not in content
+
+
+def test_aggregate_metrics_splits_mem0_extraction_out_of_agent_cost() -> None:
+    # mem0 extraction settles on the arm guard through the GenerationGate,
+    # so it must not stay inside cost_agent_usd (the ROI figure).
+    trace = {
+        "probe_id": "P1",
+        "evaluation": {
+            "success": True,
+            "correct_field_count": 1,
+            "field_statuses": {"f": "correct"},
+            "manual_review_fields": [],
+            "incorrect_fields": [],
+            "forbidden_current_fields": [],
+            "judge": {"calls": 1, "fields": {}, "errors": {}, "cost_usd": 0.1},
+        },
+        "action_count": 1,
+        "invalid_action_count": 0,
+        "repeat_count": 0,
+        "termination_reason": "model_finish",
+        "steps": [{"payload_sha256": "x"}],
+        "memory_injection_tokens": 0,
+        "memory_injected_item_count": 0,
+        "memory_injection_omitted_count": 0,
+        "context_overflow_count": 0,
+    }
+    metrics = sab.aggregate_metrics(
+        arm="mem0_oss",
+        traces=[trace],
+        mode="live",
+        calls=[],
+        cost_usd=1.0,
+        memory_stats={"extraction_cost_usd": 0.5},
+    )
+    costs = metrics["costs"]
+    assert costs["memory_cost_usd"] == 0.5
+    assert costs["memory_cost_status"] == "metered_generation_gate"
+    assert costs["cost_agent_usd"] == 0.4
+    assert costs["cost_judge_usd"] == 0.1
+    assert costs["cost_scope"] == "agent_and_judge_and_metered_memory"

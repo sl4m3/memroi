@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Judge retries transient provider errors; mem0 cost split; mem0 at its
+  shipped `max_tokens`:** the semantic judge's `complete_json` now retries
+  HTTP 429/502/503/504 like agent calls (two retries, `Retry-After`
+  honoured, one guard slot). Before, one 429 turned every judged field of a
+  probe into `provider_error` and the literal fallback scored it incorrect
+  (mem0 I3-P1 `child_state_mode` in the mem0+Hindsight check run). A failed
+  judge call now books only its own usage and cost, not the previous
+  call's. mem0 extraction cost moves out of `cost_agent_usd` into
+  `memory_cost_usd` (`metered_generation_gate`), as for LangMem; before,
+  the ROI figure counted mem0's extraction as agent spend. The mem0 arm
+  now runs at mem0ai 2.2.1's own `llm.max_tokens=2000` instead of 16384;
+  extraction replies cut at that cap are mem0's own behaviour and are
+  counted in `memory_extraction.extraction_length_truncated`.
+
 - **No benchmark injection cap for memory arms:** the shared 4096-token
   injection budget no longer applies to memory systems. Each one injects
   what it delivers under its own developer limits, and a memory without

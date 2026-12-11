@@ -4198,6 +4198,9 @@ def _aggregate_memory_stats(
         )
         aggregated["extraction_cached_tokens"] = total("extraction_cached_tokens")
         aggregated["extraction_cost_usd"] = total_cost("extraction_cost_usd")
+        aggregated["extraction_length_truncated"] = total(
+            "extraction_length_truncated"
+        )
         aggregated["status"] = "metered_generation_gate"
     return aggregated
 
