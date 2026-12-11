@@ -125,21 +125,56 @@ def test_iso_string_timestamps_keep_renderer_monotonic() -> None:
 def test_raw_history_shows_time_and_fts5_shows_but_does_not_index_it() -> None:
     messages = [
         {"role": "user", "content": "deploy the pipeline", "timestamp": 1782176775.4},
-        {"role": "assistant", "content": "pipeline deployed", "timestamp": 1782176800.0},
+        {
+            "role": "assistant",
+            "content": "pipeline deployed",
+            "timestamp": 1782176800.0,
+        },
     ]
     raw = sab.RawHistoryBackend(messages, context_budget_tokens=10_000).recall("x")
     payload = json.loads(raw.text)["raw_history"]
-    assert payload[0]["time"] == "2026-06-23T01:06:15Z"
+    # Fractional source times keep their microseconds (1782176775.4).
+    assert payload[0]["time"] == "2026-06-23T01:06:15.400000Z"
+    assert payload[1]["time"] == "2026-06-23T01:06:40Z"
     assert "timestamp" not in payload[0]
 
     backend = sab.FTS5Backend(messages, top_k=8, budget=4096)
     try:
         hit = backend.recall("pipeline")
-        assert "[2026-06-23T01:06:15Z]" in hit.text
+        assert "[#0 2026-06-23T01:06:15.400000Z]" in hit.text
         # Date tokens are not searchable: the time column is UNINDEXED.
         assert backend.recall("2026").item_count == 0
     finally:
         backend.close()
+
+
+def test_iso_utc_keeps_microsecond_differences_within_one_second() -> None:
+    early = sab.iso_utc(1700000000.123456)
+    late = sab.iso_utc(1700000000.654321)
+    assert early != late
+    assert early.endswith(".123456Z")
+    assert late.endswith(".654321Z")
+    assert early < late
+    # Integral source times render exactly as before (no fraction).
+    assert "." not in sab.iso_utc(1700000000.0)
+    assert sab.iso_utc(1700000000) == sab.iso_utc(1700000000.0)
+
+    scenario = {"meta": [{"source_key": "1"}, {"source_key": "2"}]}
+    sources = {
+        "1": {"timestamp": 1700000000.123456},
+        "2": {"timestamp": 1700000000.654321},
+    }
+    messages = sab.attach_source_timestamps(
+        [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}],
+        scenario,
+        sources,
+    )
+    assert messages[0]["timestamp"] == 1700000000.123456
+    assert messages[1]["timestamp"] == 1700000000.654321
+    projected = [sab.project_event(m)["time"] for m in messages]
+    assert projected[0].endswith(".123456Z")
+    assert projected[1].endswith(".654321Z")
+    assert projected == sorted(projected)
 
 
 def test_renderer_stamps_rows_at_real_message_times_monotonically() -> None:

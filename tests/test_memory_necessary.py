@@ -77,8 +77,11 @@ def _rubric_violations(corpus: dict, rubric: dict) -> list[str]:
                     f"{pid}.{field}: non-v3 field type {rule.get('type')!r}"
                 )
             accepted = rule.get("accepted") or []
-            if not accepted or len(accepted) > 4:
-                violations.append(f"{pid}.{field}: accepted count outside 1..4")
+            # Cap raised 4 -> 7 for the approved activation_trigger (5
+            # values on R1-P2/R3-P1/R3-P2) and magnetic_target (7 on
+            # I2-P2) expansions; the bound stays finite and enforced.
+            if not accepted or len(accepted) > 7:
+                violations.append(f"{pid}.{field}: accepted count outside 1..7")
             if any(
                 " ".join(str(item).split()).casefold() == "unknown" for item in accepted
             ):

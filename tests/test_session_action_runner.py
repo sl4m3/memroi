@@ -30,9 +30,9 @@ from tools import run_session_baselines as runner  # noqa: E402
 CONFIG = ROOT / "configs" / "scenarios" / "mini.json"
 BUNDLE_FILES = ("manifest.json", "metrics.json", "probes.jsonl", "calls.jsonl")
 FROZEN_HASHES = {
-    "data/memory-lifecycle-2026-11-22/corpus.json": "92252708ab0ae7b11d6878d5a5f64589a920370e6d58997c80ea6f26e2b01e68",
-    "data/memory-lifecycle-2026-11-22/sessions.json": "ff7a4bd6906b8cfb6fbe6c02db505185cf145b85d4b7eb2d2f3c109a4a4b04e0",
-    "data/memory-lifecycle-2026-11-22/rubric.json": "d200b4e95425104ccc4ec01ec6a4f0ea11d9f06055eb4a13f90a1d088c1f3fbe",
+    "data/memory-lifecycle-2026-11-22/corpus.json": "414d91372036239051299ccbb37ccc6394627ff1c401f991428a0dfa85436d35",
+    "data/memory-lifecycle-2026-11-22/sessions.json": "893710ce632bb31100092b125accfba9bc2e939692566ed86b0d4935c9b22a2b",
+    "data/memory-lifecycle-2026-11-22/rubric.json": "c4cd8540c9202b4111965e802dcef5b115c9c4d5b7fd1a91bf7857f73c5120c3",
     "examples/mini-15-rounds/corpus.json": "f1bf08f5ff856595008b52a2b474ea994b856f43d09b6bb6bfbd8ad4c3f961b3",
     "examples/mini-15-rounds/sessions.json": "640be7b395f1d1662e96fbc4d2ee125e4e943853ab37cc520ca386a607553248",
     "examples/mini-15-rounds/rubric.json": "f61160c27a529a9e510e217cf32442111738dbf1b940e7120b621db82868311d",
@@ -138,8 +138,9 @@ def test_real_corpus_raw_history_fits_model_context_window(tmp_path: Path) -> No
             job["events"], context_budget_tokens=sab.DEFAULT_CONTEXT_BUDGET_TOKENS
         ).recall("query")
         peak = max(peak, memory.tokens)
-    # Includes each message's real recorded time ("time" field).
-    assert peak == 217_137
+    # Includes each message's real recorded time ("time" field), with
+    # microsecond fractions preserved (was 217_137 at second precision).
+    assert peak == 218_071
     assert peak < sab.DEFAULT_CONTEXT_BUDGET_TOKENS
 
 
@@ -520,6 +521,75 @@ def test_prompt_cache_key_is_stable_per_task_within_a_run(monkeypatch) -> None:
     assert keys[0] == keys[1]  # same probe: same backend, prefix stays cached
     assert keys[2] != keys[0]  # different probe: different prefix, own key
     assert provider.records[-1]["prompt_cache_key"] == keys[2]
+
+
+def test_prompt_cache_run_id_shared_within_run_and_fresh_across_runs(
+    monkeypatch,
+) -> None:
+    from harness.session_action_providers import OpenAICompatibleChatProvider
+
+    monkeypatch.setenv("MEMROI_CACHE_RUN_ID_TEST", "dummy-key")
+    captured: list[dict] = []
+
+    def fake_urlopen(request: object, timeout: object = None) -> _FakeResponse:
+        captured.append(json.loads(request.data.decode("utf-8")))  # type: ignore[attr-defined]
+        return _FakeResponse(_fake_success_body())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    task, contract = _mini_task_and_contract()
+    messages = [
+        {
+            "role": "user",
+            "content": sab.compact_json(
+                sab.first_user_payload(task, sab.NoMemoryBackend().recall(""), 12)
+            ),
+        }
+    ]
+
+    def make(run_id: str) -> OpenAICompatibleChatProvider:
+        return OpenAICompatibleChatProvider(
+            base_url="https://api.meta.ai/v1",
+            model="muse-ember-1.1",
+            api_key_env="MEMROI_CACHE_RUN_ID_TEST",
+            guard=BudgetGuard(max_calls=2, budget_cap_usd=1.0),
+            reasoning_effort="low",
+            prompt_cache_key=True,
+            prompt_cache_run_id=run_id,
+        )
+
+    # Two provider instances of one runner run (e.g. two arms) share the
+    # run id: identical prompt/task keeps one key.
+    first = make("run-alpha")
+    second = make("run-alpha")
+    first.act(messages, task_id="P1", step=1, output_contract=contract)
+    second.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert captured[-2]["prompt_cache_key"] == captured[-1]["prompt_cache_key"]
+    assert captured[-1]["prompt_cache_key"].startswith("memroi-run-alpha-")
+
+    # A new runner run (new id) starts cold: different key, same prompt.
+    third = make("run-beta")
+    third.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert captured[-1]["prompt_cache_key"] != captured[-2]["prompt_cache_key"]
+    assert captured[-1]["prompt_cache_key"].startswith("memroi-run-beta-")
+
+    # The factory threads the id from the resolved runner config.
+    live = {
+        "mode": "live",
+        "provider": "openai_compatible",
+        "allow_live": True,
+        "model": "test-model",
+        "budget_cap_usd": 1.0,
+        "max_calls": 10,
+        "api_key_env": "MEMROI_CACHE_RUN_ID_TEST",
+        "reasoning_effort": "low",
+        "prompt_cache_key": True,
+        "prompt_cache_run_id": "run-factory",
+    }
+    via_factory = create_chat_provider(
+        live, guard=BudgetGuard(max_calls=1, budget_cap_usd=1.0)
+    )
+    via_factory.act(messages, task_id="P1", step=1, output_contract=contract)
+    assert captured[-1]["prompt_cache_key"].startswith("memroi-run-factory-")
 
 
 def test_live_provider_prices_cached_input_tokens_separately(monkeypatch) -> None:
@@ -1088,8 +1158,62 @@ def test_aggregate_metrics_sums_tokens_and_cost_from_calls() -> None:
         "max": 15,
     }
     assert metrics["costs"]["cost_usd"] == 0.00123457
+    assert metrics["costs"]["cost_agent_usd"] == 0.00123457
+    assert metrics["costs"]["cost_judge_usd"] == 0.0
+    assert metrics["costs"]["cost_scope"] == "agent_only"
     assert metrics["budget_guard"] == {"calls": 2}
     assert metrics["provider_calls"] == 2
+
+
+def test_aggregate_metrics_splits_agent_judge_and_metered_memory() -> None:
+    trace = {
+        "probe_id": "P1",
+        "evaluation": {
+            "success": True,
+            "correct_field_count": 1,
+            "field_statuses": {"f": "correct"},
+            "manual_review_fields": [],
+            "incorrect_fields": [],
+            "forbidden_current_fields": [],
+            "judge": {"calls": 1, "fields": {}, "errors": {}, "cost_usd": 0.4},
+        },
+        "action_count": 1,
+        "invalid_action_count": 0,
+        "repeat_count": 0,
+        "termination_reason": "model_finish",
+        "steps": [{"payload_sha256": "x"}],
+        "memory_injection_tokens": 0,
+        "memory_injected_item_count": 0,
+        "memory_injection_omitted_count": 0,
+        "context_overflow_count": 0,
+    }
+    plain = sab.aggregate_metrics(
+        arm="no_memory", traces=[trace], mode="live", calls=[], cost_usd=1.0
+    )
+    assert plain["costs"]["cost_usd"] == 1.0
+    assert plain["costs"]["cost_agent_usd"] == 0.6
+    assert plain["costs"]["cost_judge_usd"] == 0.4
+    assert plain["costs"]["cost_scope"] == "agent_and_judge"
+
+    metered = sab.aggregate_metrics(
+        arm="reme",
+        traces=[trace],
+        mode="live",
+        calls=[],
+        cost_usd=1.0,
+        memory_stats={"extraction_cost_usd": 0.25},
+    )
+    assert metered["costs"]["memory_cost_usd"] == 0.25
+    assert metered["costs"]["agent_and_judge_cost_usd"] == 0.75
+    assert metered["costs"]["cost_agent_usd"] == 0.35
+    assert metered["costs"]["cost_judge_usd"] == 0.4
+    assert metered["costs"]["cost_scope"] == "agent_and_judge_and_metered_memory"
+    total_parts = (
+        metered["costs"]["cost_agent_usd"]
+        + metered["costs"]["cost_judge_usd"]
+        + metered["costs"]["memory_cost_usd"]
+    )
+    assert total_parts == pytest.approx(metered["costs"]["cost_usd"])
 
 
 def test_provider_error_is_isolated_to_one_probe(tmp_path: Path, monkeypatch) -> None:

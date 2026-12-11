@@ -67,6 +67,44 @@ def test_summary_compares_cost_and_accuracy_with_raw_history(tmp_path):
     assert "0.20*" in table and "lower bound" in table
 
 
+def test_roi_counts_agent_cost_only(tmp_path):
+    judged = _metrics("raw_history", 2, 4, 2.0)
+    judged["costs"] = {
+        "cost_usd": 2.0,
+        "cost_agent_usd": 1.0,
+        "cost_judge_usd": 1.0,
+        "memory_cost_status": "not_applicable",
+    }
+    arm = _metrics("sqlite_fts5", 1, 2, 0.9)
+    arm["costs"] = {
+        "cost_usd": 0.9,
+        "cost_agent_usd": 0.3,
+        "cost_judge_usd": 0.6,
+        "memory_cost_status": "not_applicable",
+    }
+    summary = summarize_run(_write(tmp_path / "run", judged, arm))
+    rows = {row["arm"]: row for row in summary["arms"]}
+    # $/probe and $/field use the agent share only (1.0 / 0.3), never
+    # the guard total that also settles the judge.
+    assert rows["raw_history"]["cost_per_passed_probe_usd"] == 0.5
+    assert rows["raw_history"]["cost_per_correct_field_usd"] == 0.25
+    assert rows["sqlite_fts5"]["cost_per_passed_probe_usd"] == 0.3
+    assert rows["sqlite_fts5"]["cost_per_correct_field_usd"] == 0.15
+    assert rows["sqlite_fts5"]["cost_agent_usd"] == 0.3
+    assert rows["sqlite_fts5"]["cost_judge_usd"] == 0.6
+    assert rows["sqlite_fts5"]["vs_raw_history"]["cost_ratio"] == 0.3
+
+
+def test_roi_legacy_metrics_without_agent_split(tmp_path):
+    # Pre-split bundles: agent share falls back to total minus judge.
+    legacy = _metrics("no_memory", 1, 2, 1.0, judge={"cost_usd": 0.25})
+    row = summarize_run(_write(tmp_path / "run", legacy))["arms"][0]
+    assert row["cost_agent_usd"] == 0.75
+    assert row["cost_judge_usd"] == 0.25
+    assert row["cost_per_passed_probe_usd"] == 0.75
+    assert row["cost_per_correct_field_usd"] == 0.375
+
+
 def test_zero_passes_has_no_cost_per_answer(tmp_path):
     run_dir = _write(tmp_path / "run", _metrics("no_memory", 0, 0, 1.0))
     row = summarize_run(run_dir)["arms"][0]

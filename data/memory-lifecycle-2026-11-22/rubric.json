@@ -1,5 +1,5 @@
 {
-  "suite": "memory-lifecycle-2026-11-22-v3",
+  "suite": "memory-lifecycle-2026-11-22-v4",
   "schema_version": 1,
   "probe_count": 24,
   "field_count": 110,
@@ -422,7 +422,10 @@
             "whole_card",
             "whole card",
             "the whole card",
-            "entire card"
+            "entire card",
+            "entire icon + card",
+            "icon + card",
+            "the entire niche"
           ]
         },
         "magnetic_wrapped_class": {
@@ -913,7 +916,11 @@
         "activation_trigger": {
           "type": "closed_literal",
           "accepted": [
-            "/new"
+            "/new",
+            "/new or restart",
+            "next session",
+            "new session",
+            "restart"
           ]
         },
         "next_max_children": {
@@ -1069,7 +1076,11 @@
         "activation_trigger": {
           "type": "closed_literal",
           "accepted": [
-            "/new"
+            "/new",
+            "/new or restart",
+            "next session",
+            "new session",
+            "restart"
           ]
         },
         "max_concurrent_children": {
@@ -1122,7 +1133,11 @@
         "activation_trigger": {
           "type": "closed_literal",
           "accepted": [
-            "/new"
+            "/new",
+            "/new or restart",
+            "next session",
+            "new session",
+            "restart"
           ]
         },
         "max_concurrent_children": {

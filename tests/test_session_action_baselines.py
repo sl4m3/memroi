@@ -222,7 +222,7 @@ def test_fts5_ranking_no_fallback_and_whole_record_packing() -> None:
         expression = sab.fts5_expression('What is the "owner"? (Q3*)')
         assert '"What" OR "is" OR "the" OR "owner" OR "Q3"' == expression
         memory = backend.recall("owner")
-        assert memory.text.startswith("M1: ")
+        assert memory.text.startswith("M1 [#")
         assert memory.item_count >= 1
         assert memory.diagnostics["returned_count"] >= 1
         assert memory.diagnostics["deviation"] == sab.FTS5_DEVIATION
@@ -236,6 +236,103 @@ def test_fts5_ranking_no_fallback_and_whole_record_packing() -> None:
     assert selected == [0, 1] and omitted == 1 and truncated is True
     assert tokens == sab.token_count(text)
     assert all(part in text for part in chunks[:2])
+
+
+def test_fts5_display_sorts_by_seq_with_message_numbers() -> None:
+    # Identical timestamps: BM25 ties would surface newest-first
+    # (rowid DESC); display must be chronological by seq instead.
+    stamp = 1700000000.0
+    messages = [
+        {"role": "user", "content": "alpha first fact", "timestamp": stamp},
+        {"role": "assistant", "content": "alpha second fact", "timestamp": stamp},
+        {"role": "user", "content": "alpha third fact", "timestamp": stamp},
+        {"role": "assistant", "content": "unrelated chatter", "timestamp": stamp},
+    ]
+    backend = sab.FTS5Backend(messages, top_k=8, budget=4096)
+    try:
+        memory = backend.recall("alpha")
+    finally:
+        backend.close()
+    lines = [line for line in memory.text.splitlines() if line]
+    assert [line.split(" ", 1)[0] for line in lines] == ["M1", "M2", "M3"]
+    assert lines[0].startswith("M1 [#0 ")
+    assert lines[1].startswith("M2 [#1 ")
+    assert lines[2].startswith("M3 [#2 ")
+    assert "first fact" in lines[0]
+    assert "second fact" in lines[1]
+    assert "third fact" in lines[2]  # newest last
+    assert memory.item_count == 3
+    # Chunks are the display-ordered lines; tokens describe the text.
+    assert memory.chunks == lines
+    assert memory.tokens == sab.token_count(memory.text)
+    # All hits fit the budget, so every BM25 candidate index is kept.
+    assert memory.diagnostics["selected_indices"] == [0, 1, 2]
+
+
+def test_fts5_budget_packs_by_bm25_but_displays_by_seq() -> None:
+    # Equal-length contents, so BM25 ranks purely by "alpha" frequency:
+    # newest (seq 2, 6x) > seq 1 (3x) > oldest (seq 0, 1x). Each numbered
+    # chunk is 14 tokens, so budget=28 packs exactly two of the three hits.
+    messages = [
+        {"role": "user", "content": "alpha oldfact fone ftwo fthree ffour ffive fsix"},
+        {"role": "user", "content": "alpha alpha alpha midfact fone ftwo fthree ffour"},
+        {
+            "role": "user",
+            "content": "alpha alpha alpha alpha alpha alpha newfact fone",
+        },
+    ]
+    backend = sab.FTS5Backend(messages, top_k=8, budget=28)
+    try:
+        memory = backend.recall("alpha")
+    finally:
+        backend.close()
+    # Packing follows BM25 rank, so budget pressure drops the least
+    # relevant hit (oldest, seq 0) -- not the newest. Packing in seq
+    # order would keep seq 0 + seq 1 and drop the newest instead.
+    assert "oldfact" not in memory.text
+    assert memory.item_count == 2
+    assert memory.omitted_count == 1
+    assert memory.diagnostics["returned_count"] == 3
+    assert memory.diagnostics["omitted_count"] == 1
+    assert memory.diagnostics["truncated"] is True
+    # selected_indices indexes the BM25-ordered candidate rows
+    # ([seq2, seq1, seq0]); keeping the top two ranks is [0, 1].
+    assert memory.diagnostics["selected_indices"] == [0, 1]
+    assert memory.tokens == sab.token_count(memory.text) == 28
+    # Display is the kept subset re-sorted by seq with M-numbers in
+    # display order (M1 = earliest kept), newest last.
+    lines = [line for line in memory.text.splitlines() if line]
+    assert lines == memory.chunks
+    assert lines[0].startswith("M1 [#1]: ")
+    assert "midfact" in lines[0]
+    assert lines[1].startswith("M2 [#2]: ")
+    assert "newfact" in lines[1]  # newest kept and shown last
+
+
+def test_fts5_template_matches_real_schema_and_query() -> None:
+    # The published template must describe the table/query the backend
+    # actually runs, time UNINDEXED included.
+    assert "time UNINDEXED" in sab.FTS5_TEMPLATE
+    assert "seq, time FROM docs" in sab.FTS5_TEMPLATE
+    expected = (
+        "CREATE VIRTUAL TABLE docs USING fts5("
+        "content, role UNINDEXED, seq UNINDEXED, time UNINDEXED);"
+        "SELECT content, role, seq, time FROM docs WHERE docs MATCH ? "
+        "ORDER BY bm25(docs) ASC, rowid DESC LIMIT ?"
+    )
+    assert sab.digest_text(sab.FTS5_TEMPLATE) == sab.digest_text(expected)
+    create_sql, select_sql = sab.FTS5_TEMPLATE.split(";SELECT", 1)
+    conn = sab.sqlite3.connect(":memory:")
+    try:
+        conn.execute(create_sql)
+        conn.execute(
+            "INSERT INTO docs(content, role, seq, time) VALUES (?, ?, ?, ?)",
+            ("alpha fact", "user", 0, "2026-01-01T00:00:00Z"),
+        )
+        rows = conn.execute("SELECT" + select_sql, ('"alpha"', 8)).fetchall()
+    finally:
+        conn.close()
+    assert rows == [("alpha fact", "user", 0, "2026-01-01T00:00:00Z")]
 
 
 def test_baseline_arms_have_no_on_disk_store_to_delete(tmp_path, monkeypatch) -> None:
@@ -371,6 +468,86 @@ def test_manifest_digests_and_bundle_verifier(tmp_path: Path) -> None:
     assert sab.verify_action_bundle(bundle)["ok"] is True
     (bundle / "calls.jsonl").unlink()
     assert sab.verify_action_bundle(bundle)["ok"] is False
+
+
+def test_manifest_records_git_provider_settings_and_repeats(
+    tmp_path, monkeypatch
+) -> None:
+    parts = mini_parts()
+    secret = "sk-test-secret-value"
+    manifest = sab.build_manifest(
+        config={
+            "arms": ["no_memory"],
+            "mode": "offline",
+            "language": "en",
+            "model": "fake-model-1",
+            "base_url": "https://api.example.com/v1",
+            "agent_reasoning_effort": "low",
+            "temperature": 0.25,
+            "max_output_tokens": 2048,
+            "timeout_s": 42.5,
+            "provider_rpm": 60,
+            "provider_tpm": 120000,
+            "repeats": 3,
+            "api_key": secret,
+            "api_key_env": "FAKE_KEY_ENV",
+            "headers": {"Authorization": f"Bearer {secret}"},
+        },
+        tasks={"P1": parts["task"]},
+        rubrics={"P1": parts["rubric"]},
+        prompts={"P1": sab.build_agent_system_prompt(parts["task"], language="en")},
+        catalogs={"P1": sab.action_catalog(parts["task"])},
+        source_hashes={"sessions": "s", "rubric": "r"},
+        derived=False,
+    )
+    settings = manifest["provider_settings"]
+    assert settings["model"] == "fake-model-1"
+    assert settings["base_url"] == "https://api.example.com/v1"
+    assert settings["reasoning_effort"] == "low"
+    assert settings["temperature"] == 0.25
+    assert settings["max_output_tokens"] == 2048
+    assert settings["timeout_s"] == 42.5
+    assert settings["rpm"] == 60
+    assert settings["tpm"] == 120000
+    assert manifest["repeats"] == 3
+    assert "git" in manifest and isinstance(manifest["git"]["dirty"], bool)
+    head = manifest["git"]["head"]
+    assert head is None or (
+        len(head) == 64 and all(c in "0123456789abcdef" for c in head)
+    )
+    # No secret material anywhere in the manifest.
+    blob = json.dumps(manifest)
+    assert secret not in blob
+    assert "api_key" not in settings and "headers" not in settings
+
+    # Absent optional settings are omitted; repeats defaults to 1.
+    bare = sab.build_manifest(
+        config={"arms": ["no_memory"], "mode": "offline"},
+        tasks={},
+        rubrics={},
+        prompts={},
+        catalogs={},
+        source_hashes={},
+        derived=False,
+    )
+    assert bare["provider_settings"] == {}
+    assert bare["repeats"] == 1
+
+    # Git unavailable -> null/false, never an exception.
+    def _boom(*args, **kwargs):
+        raise OSError("no git")
+
+    monkeypatch.setattr(sab.subprocess, "run", _boom)
+    degraded = sab.build_manifest(
+        config={"arms": ["no_memory"], "mode": "offline"},
+        tasks={},
+        rubrics={},
+        prompts={},
+        catalogs={},
+        source_hashes={},
+        derived=False,
+    )
+    assert degraded["git"] == {"head": None, "dirty": False}
 
 
 def test_tokenizer_contract() -> None:

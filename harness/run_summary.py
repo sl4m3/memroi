@@ -8,10 +8,15 @@ any memory system has to beat on cost without losing accuracy.
 Every number is read from the arms' ``metrics.json``; nothing is
 re-estimated. ``cost_usd`` is what the budget guard settled for the arm
 (agent and judge calls, plus memory-system calls where the memory cost
-is metered). ``cost_complete`` is false when the arm's own metrics say
-memory calls were not priced (mem0's extraction calls today), so a
-cheaper-looking arm is never silently compared on partial cost. Local
-infrastructure (embedding and reranker servers) is not priced in any arm.
+is metered). ROI figures (cost per passed probe / per correct field
+and the vs-raw-history cost ratio) are computed from the agent share
+only (``costs.cost_agent_usd``; legacy bundles without it fall back to
+total minus judge and metered memory), so judging an arm never makes
+the arm itself look more expensive. ``cost_complete`` is false when
+the arm's own metrics say memory calls were not priced (mem0's
+extraction calls today), so a cheaper-looking arm is never silently
+compared on partial cost. Local infrastructure (embedding and
+reranker servers) is not priced in any arm.
 """
 
 from __future__ import annotations
@@ -54,6 +59,21 @@ def arm_row(metrics: Mapping[str, Any]) -> dict[str, Any]:
     fields_correct = int(metrics.get("fields_correct") or 0)
     costs = metrics.get("costs") or {}
     cost = float(costs.get("cost_usd") or 0.0)
+    judge_block = (
+        metrics.get("judge") if isinstance(metrics.get("judge"), Mapping) else {}
+    )
+    judge_cost = float(
+        costs.get("cost_judge_usd")
+        if costs.get("cost_judge_usd") is not None
+        else (judge_block.get("cost_usd") or 0.0)
+    )
+    if costs.get("cost_agent_usd") is not None:
+        agent_cost = float(costs["cost_agent_usd"])
+    elif costs.get("agent_and_judge_cost_usd") is not None:
+        agent_cost = float(costs["agent_and_judge_cost_usd"]) - judge_cost
+    else:
+        agent_cost = cost - judge_cost - float(costs.get("memory_cost_usd") or 0.0)
+    agent_cost = round(max(0.0, agent_cost), 8)
     status = str(costs.get("memory_cost_status") or "")
     memory_extraction = metrics.get("memory_extraction") or {}
     if status in METERED_COST_STATUSES and not memory_extraction.get(
@@ -64,16 +84,23 @@ def arm_row(metrics: Mapping[str, Any]) -> dict[str, Any]:
         "arm": metrics.get("arm"),
         "probes_total": probes_total,
         "probes_passed": probes_passed,
-        "probe_accuracy": round(probes_passed / probes_total, 4) if probes_total else None,
+        "probe_accuracy": round(probes_passed / probes_total, 4)
+        if probes_total
+        else None,
         "fields_total": fields_total,
         "fields_correct": fields_correct,
-        "field_accuracy": round(fields_correct / fields_total, 4) if fields_total else None,
+        "field_accuracy": round(fields_correct / fields_total, 4)
+        if fields_total
+        else None,
         "cost_usd": round(cost, 8),
+        "cost_agent_usd": agent_cost,
+        "cost_judge_usd": round(judge_cost, 8),
         "memory_cost_usd": costs.get("memory_cost_usd"),
         "memory_cost_status": status,
         "cost_complete": status in COMPLETE_COST_STATUSES,
-        "cost_per_passed_probe_usd": _per(cost, probes_passed),
-        "cost_per_correct_field_usd": _per(cost, fields_correct),
+        # ROI: agent spend only — judge (and metered memory) excluded.
+        "cost_per_passed_probe_usd": _per(agent_cost, probes_passed),
+        "cost_per_correct_field_usd": _per(agent_cost, fields_correct),
         "memory_injection_tokens": metrics.get("memory_injection_tokens"),
         "agent_tokens": (metrics.get("tokens") or {}).get("agent"),
         "provider_calls": metrics.get("provider_calls"),
@@ -103,7 +130,7 @@ def summarize_run(run_dir: str | Path) -> dict[str, Any]:
                 else round(row["field_accuracy"] - reference["field_accuracy"], 4)
             ),
             "probes_passed_delta": row["probes_passed"] - reference["probes_passed"],
-            "cost_ratio": _ratio(row["cost_usd"], reference["cost_usd"]),
+            "cost_ratio": _ratio(row["cost_agent_usd"], reference["cost_agent_usd"]),
             "comparable": bool(row["cost_complete"] and reference["cost_complete"]),
         }
     return {
@@ -139,5 +166,7 @@ def render_table(summary: Mapping[str, Any]) -> str:
             f"{ratio:>10}"
         )
     if any(not row["cost_complete"] for row in summary["arms"]):
-        lines.append("* memory cost not fully priced for this arm; cost is a lower bound")
+        lines.append(
+            "* memory cost not fully priced for this arm; cost is a lower bound"
+        )
     return "\n".join(lines)
