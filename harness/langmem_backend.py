@@ -39,7 +39,7 @@ quickstart (``docs/background_quickstart.md``, read 2026-12-11):
 * the probe reads with ``store.search(("memories",), query=...)`` at the
   store's default ``limit=10`` -- the retrieval the LangMem docs put in
   the agent's prompt function -- and injects each hit's memory text in
-  rank order, whole records only, inside the shared 4096-token budget.
+  rank order, whole records only, with no benchmark injection cap.
   The scenario ``top_k=8`` is not applied by this arm: the probe limit
   stays at the shipped ``store.search`` default of 10.
 
@@ -132,7 +132,7 @@ LANGMEM_RENDER_DEVIATION = (
     "processing in a replay. Probe reads store.search at the shipped "
     "BaseStore.search default limit 10 (the scenario top_k=8 is not "
     "applied by this arm) and injects memory texts in rank order "
-    "inside the shared budget. Session timestamps are not passed: "
+    "with no benchmark injection cap. Session timestamps are not passed: "
     "LangMem has no event-time input."
 )
 
@@ -829,7 +829,7 @@ class LangMemBackend:
         config: ResolvedLangMemConfig,
         *,
         scenario_id: str,
-        budget_tokens: int,
+        budget_tokens: int | None,
         engine_factory: EngineFactory | None = None,
         run_counter: dict[str, int] | None = None,
         run_lock: threading.Lock | None = None,
@@ -838,7 +838,7 @@ class LangMemBackend:
     ) -> None:
         self.config = config
         self.scenario_id = str(scenario_id)
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self._engine_factory = engine_factory or production_engine
         self._run_counter = run_counter if run_counter is not None else {}
         self._run_counter.setdefault("manager_calls", 0)

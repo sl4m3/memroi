@@ -565,8 +565,13 @@ def count_memory_items(block: str) -> int:
 
 
 
-def fit_blocks_by_item(blocks: Sequence[str], budget: int) -> tuple[list[str], int]:
-    """Fit the plugin's blocks into the budget one memory item at a time.
+def fit_blocks_by_item(
+    blocks: Sequence[str], budget: int | None
+) -> tuple[list[str], int]:
+    """Fit the plugin's blocks into a budget one memory item at a time.
+
+    ``budget=None`` (the canonical run: no benchmark injection cap)
+    returns the blocks unchanged.
 
     When the blocks fit whole they are returned unchanged. Otherwise the
     lowest-ranked ◪ items are dropped (last item of the last block
@@ -576,7 +581,7 @@ def fit_blocks_by_item(blocks: Sequence[str], budget: int) -> tuple[list[str], i
     """
 
     blocks = [block for block in blocks if block]
-    if not blocks or token_count("\n\n".join(blocks)) <= budget:
+    if not blocks or budget is None or token_count("\n\n".join(blocks)) <= budget:
         return list(blocks), 0
     lines = [block.splitlines() for block in blocks]
     items = [
@@ -774,7 +779,7 @@ class SupermemoryBackend:
         *,
         scenario_id: str,
         workdir: str | Path,
-        budget_tokens: int,
+        budget_tokens: int | None,
         top_k: int,
         hook_runner: HookRunner | None = None,
         status_fetcher: StatusFetcher | None = None,
@@ -786,14 +791,14 @@ class SupermemoryBackend:
         sleep_fn: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        if budget_tokens <= 0 or top_k <= 0:
+        if (budget_tokens is not None and budget_tokens <= 0) or top_k <= 0:
             raise SessionActionError("supermemory backend budgets must be positive")
         if not str(scenario_id).strip():
             raise SessionActionError("supermemory backend requires a scenario_id")
         self.config = resolved_config
         self.scenario_id = str(scenario_id)
         self.workdir = Path(workdir).expanduser().resolve()
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         # top_k is accepted for the shared backend signature but never
         # applied: the plugin caps itself (profile lists plus 5 recall
         # results; up to 15 items can be delivered at the canonical

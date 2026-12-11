@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **No benchmark injection cap for memory arms:** the shared 4096-token
+  injection budget no longer applies to memory systems. Each one injects
+  what it delivers under its own developer limits, and a memory without
+  a limit has none. Memobase now asks `user.context()` at its shipped
+  default `max_token_size=1000`. Only the `sqlite_fts5` baseline keeps
+  `memory_injection_budget_tokens` (4096); `raw_history` still injects
+  the whole history and `no_memory` nothing.
+
 - **Memory-arm audit fixes (active memory only):** no arm offers the probe
   agent memory tools any more; the generic `memory_tools` seam in the probe
   loop and claude-mem's MCP search tools are removed (memroi measures only
@@ -19,7 +27,7 @@
   (SessionStart, UserPromptSubmit, PostToolUse, Stop) against a local
   claude-mem worker per scenario; its observer LLM writes observations and
   summaries; a probe reads the SessionStart context of a fresh session,
-  packed into the shared 4096-token budget. Observer calls go through a
+  injected whole. Observer calls go through a
   per-family metering route with the run's `memory_reasoning_effort`.
   Chroma vector search is on as shipped (local chroma-mcp via uvx,
   downloaded once into a shared cache). Like every arm, the probe agent
@@ -33,7 +41,7 @@
   `.[memobase]`). One Memobase user per scenario family; each record is
   one `ChatBlob` (user and assistant text with `created_at` = the real
   message time) inserted with `sync=True`, the stage ends with
-  `flush(sync=True)`, and the probe injects `user.context(max_token_size=4096)`
+  `flush(sync=True)`, and the probe injects `user.context()` (shipped `max_token_size=1000`)
   (no chats, as the README and the developer's OpenAI patch call it). Server config stays at the shipped defaults apart from
   the model and embedding endpoints. Model and embedding calls go
   through the `/memobase/` metering route and settle into the run
@@ -63,7 +71,7 @@
   message times in the transcript), the barrier waits until the server
   has processed the session and finished dreaming, and each probe opens
   a fresh session and gets the plugin's profile and recall blocks
-  verbatim inside the 4096-token budget. The server's memory model is
+  verbatim. The server's memory model is
   the run's model through the metering proxy with
   `memory_reasoning_effort`, so its cost is metered; embeddings are the
   server's built-in local model. No cloud service is used. New
@@ -77,8 +85,7 @@
   and tool results in OpenAI chat format) into a LangGraph
   `InMemoryStore` with an embedding index on the shared embedder;
   probes read `store.search` at the shipped default limit 10 (the
-  scenario `top_k=8` is not applied by this arm) inside the 4096-token
-  budget. Manager generations
+  scenario `top_k=8` is not applied by this arm). Manager generations
   use the run model, temperature and `memory_reasoning_effort`, and are
   metered on the arm guard. Install with `pip install '.[langmem]'`; run
   `configs/scenarios/all-langmem.json`.

@@ -786,7 +786,7 @@ def test_runner_family_path_ingests_once_and_probes_only_read(tmp_path):
     assert sum(1 for c in calls if c[0] == "flush") == len(jobs)
     contexts = [c for c in calls if c[0] == "context"]
     assert len(contexts) == len(jobs)
-    assert all(c[2] == config["memory_injection_budget_tokens"] for c in contexts)
+    assert all(c[2] == mbb.MEMOBASE_CONTEXT_MAX_TOKEN_SIZE for c in contexts)
     # every inserted message carries the real message time
     inserted = [m for c in calls if c[0] == "insert" for m in c[2]]
     assert inserted and all("created_at" in m for m in inserted)
@@ -840,7 +840,7 @@ def test_scenario_config_loads_the_memobase_template():
     assert cfg.llm_base_url == config["base_url"].rstrip("/")
     assert cfg.llm_model == config["model"]
     block = config["memobase"]
-    assert block["context_params"]["max_token_size"] == 4096
+    assert block["context_params"]["max_token_size"] == mbb.MEMOBASE_CONTEXT_MAX_TOKEN_SIZE == 1000
     # No unconditional timestamp claim at load time: the factual counts
     # are recorded when the family plan is frozen (_update_..._families).
     assert "timestamps_passed" not in block
@@ -849,3 +849,14 @@ def test_scenario_config_loads_the_memobase_template():
     assert "not idempotent" in block["render_deviation"]
     assert "never used" in block["deployment"]
     assert len(config["memobase_file_sha256"]) == 64
+
+
+def test_recall_without_benchmark_cap_asks_memobase_default_and_keeps_text():
+    client = FakeClient()
+    client.context_text = "\n".join(["# Memory\n"] + ["- fact " + "w " * 300] * 20)
+    backend, client = make_backend(client=client, budget_tokens=None)
+    memory = backend.recall("anything")
+    call = client.calls[-1]
+    assert call[0] == "context" and call[2] == mbb.MEMOBASE_CONTEXT_MAX_TOKEN_SIZE
+    assert memory.text == client.context_text.strip()
+    assert memory.diagnostics["clipped_to_budget"] is False

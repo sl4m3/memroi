@@ -78,7 +78,7 @@ Phase-0 facts frozen here (cognee plan gates G0-G6, 2026-12-11):
   splits marked passages into items (counting foreign-dataset
   marks), keeps the plugin's own ``top_k=5`` (the plugin hardcodes
   it for its graph scope; ``recall.top_k`` in the arm config carries
-  the same value) and packs whole items into the byte budget. The plugin recall trim stays at its
+  the same value) and injects whole items with no benchmark injection cap. The plugin recall trim stays at its
   product defaults (passage 2000 chars / context 12000 chars /
   top_k 5): the harness sets no recall-trim env overrides, exactly
   as in real Codex life.
@@ -1212,7 +1212,7 @@ class CogneeBackend:
         *,
         scenario_id: str,
         workdir: str | Path,
-        budget_tokens: int,
+        budget_tokens: int | None,
         top_k: int,
         server: Any,
         hook_runner: HookRunner | None = None,
@@ -1223,14 +1223,14 @@ class CogneeBackend:
         sleep_fn: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        if budget_tokens <= 0 or top_k <= 0:
+        if (budget_tokens is not None and budget_tokens <= 0) or top_k <= 0:
             raise SessionActionError("cognee backend budgets must be positive")
         if not str(scenario_id).strip():
             raise SessionActionError("cognee backend requires a scenario_id")
         self.config = resolved_config
         self.scenario_id = str(scenario_id)
         self.workdir = Path(workdir).expanduser().resolve()
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self.top_k = int(top_k)
         self.server = server
         self._hook_runner = hook_runner

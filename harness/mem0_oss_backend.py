@@ -1804,7 +1804,7 @@ class Mem0OssBackend:
         *,
         scenario_id: str,
         workdir: str | Path,
-        budget_tokens: int,
+        budget_tokens: int | None,
         top_k: int,
         memory_factory: Callable[[dict[str, Any]], Any] | None = None,
         run_token: str | None = None,
@@ -1813,12 +1813,12 @@ class Mem0OssBackend:
         sleep_fn: Callable[[float], None] | None = None,
         generation_gate: GenerationGate | None = None,
     ) -> None:
-        if budget_tokens <= 0 or top_k <= 0:
+        if (budget_tokens is not None and budget_tokens <= 0) or top_k <= 0:
             raise SessionActionError("mem0_oss backend budgets must be positive")
         self.config = resolved_config
         self.scenario_id = str(scenario_id)
         self.workdir = Path(workdir)
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self.top_k = int(top_k)
         self._factory = memory_factory
         self.run_token = run_token or uuid.uuid4().hex[:8]
@@ -2593,7 +2593,8 @@ class Mem0OssBackend:
         Heading plus numbered lines (whitespace collapsed), whole lines
         while they fit in 4000 chars; a first line that does not fit is
         cut with an ellipsis, later ones are dropped. The result is then
-        held to the harness injection budget like every other arm.
+        held to an injection budget only when one is set (canonical runs set
+        none: no benchmark injection cap).
         """
 
         limit = MEM0_PLUGIN_MAX_CONTEXT_CHARS
@@ -2621,7 +2622,7 @@ class Mem0OssBackend:
         omitted = len(texts) - whole
         text = "\n".join(lines) if len(lines) >= 2 else ""
         tokens = token_count(text) if text else 0
-        if text and tokens > self.budget_tokens:
+        if text and self.budget_tokens is not None and tokens > self.budget_tokens:
             text, tokens, _trunc, extra, kept = pack_complete_context(
                 entries,
                 self.budget_tokens,

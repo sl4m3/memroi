@@ -124,6 +124,7 @@ from harness.claude_mem_backend import (  # noqa: E402
 # production client only.
 from harness.memobase_backend import (  # noqa: E402
     MEMOBASE_CONTEXT_DEFAULTS,
+    MEMOBASE_CONTEXT_MAX_TOKEN_SIZE,
     MEMOBASE_RENDER_DEVIATION,
     MEMOBASE_SERVER_VERSION,
     MemobaseBackend,
@@ -226,6 +227,14 @@ def canonicalize_token_file_key(config: dict[str, Any]) -> dict[str, Any]:
         legacy_value = config.pop("openrouter_token_file")
         config.setdefault("provider_token_file", legacy_value)
     return config
+
+
+# Memory arms get no benchmark injection cap: each memory injects what it
+# delivers under its own developer limits, and a memory without one has
+# none (owner rule, 2026-12-11). ``memory_injection_budget_tokens`` is the
+# sqlite_fts5 baseline's cap only; raw_history injects the whole history
+# (bounded by ``context_budget_tokens``) and no_memory injects nothing.
+MEMORY_ARM_INJECTION_BUDGET: int | None = None
 
 
 DEFAULTS: dict[str, Any] = {
@@ -774,7 +783,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "deviations": [
                 "native Codex transcript ingest: user texts, intermediate commentary, tool calls, tool results and the final assistant text are written to the rollout file as a real Codex session; what is retained is decided by the pinned plugin's own transcript reader (see render_deviation)",
                 "seed UserPromptSubmit fires with autoInject=none (the plugin default reflect would spend an LLM call per round on an injection the replay discards)",
-                "probe-fork uses autoInject=reflect (the pinned plugin 0.9.1 product default: server-side synthesis over the bank, exactly as on the owner's machine with the plugin installed; retry4's recall probe was a non-default ablation, superseded); recallOptions are left at the plugin defaults (no harness override of types/budget/max_tokens); the reflect answer is injected whole as the plugin delivers it and is clipped only at the shared memory_injection_budget_tokens=4096 (flagged per probe as reflect_clipped_to_budget); when reflect fails the plugin's recall fallback items are packed whole into the same budget with no harness top_k cap; fork-only latency accommodation: product default reflectTimeoutMs=15s is sized for a fast cloud, but the muse upstream here takes 2-10s per call times agent iterations, so synthesis over full banks timed out into the observations fallback in retry5 (superseded) — the fork sets reflectTimeoutMs=240000 (240s) and the harness raises only the fork UserPromptSubmit hook timeout to 300s; reflect mode unchanged, seeding timeouts unchanged",
+                "probe-fork uses autoInject=reflect (the pinned plugin 0.9.1 product default: server-side synthesis over the bank, exactly as on the owner's machine with the plugin installed; retry4's recall probe was a non-default ablation, superseded); recallOptions are left at the plugin defaults (no harness override of types/budget/max_tokens); the reflect answer is injected whole as the plugin delivers it (no benchmark injection cap); when reflect fails the plugin's recall fallback items are injected whole, bounded only by the plugin's own recall max_tokens=2000, with no harness top_k cap; fork-only latency accommodation: product default reflectTimeoutMs=15s is sized for a fast cloud, but the muse upstream here takes 2-10s per call times agent iterations, so synthesis over full banks timed out into the observations fallback in retry5 (superseded) — the fork sets reflectTimeoutMs=240000 (240s) and the harness raises only the fork UserPromptSubmit hook timeout to 300s; reflect mode unchanged, seeding timeouts unchanged",
                 "probe-fork never spawns Stop: writeTools=true (pinned-plugin product default), manageBankConfig=false; seed manageBankConfig=true configures the bank at SessionStart and seed writeTools=true too; seeding keeps autoInject=none (replay without a live agent) with autoSeed/git/survey off (no pre-existing git history/past sessions in the fork to import, past-session import would double-retain the transcript rounds, a survey spawn would bypass the gateway and make money unaccountable — on the owner's real machine seeding works for real, in the benchmark the bank starts empty for every arm alike)",
                 "pageTriggerType=manual: no cron page refreshes mutate the bank during a run",
                 "background seeding disabled verbatim in every synthesized plugin config (autoSeed=false, gitIngest=none, codebaseSurvey=false, surveyRefreshCommits=0) and --import-conversations is never used: the bank learns only from the scenario transcripts (negative marker tests + positive git control in phase 0)",
@@ -878,7 +887,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "case C delayed cognify: per-round Stop writes the session cache only; the permanent graph learns each stage through the plugin manual session sync (sync-session-to-graph improve submit) issued by the stage barrier; the server improve is watermark-incremental per session",
                 "seed UserPromptSubmit lookup fires and its injection is discarded (the pinned plugin has no off switch for the lookup hook; the spend is embedding-only)",
                 "probe-fork is recall-only: SessionStart + UserPromptSubmit lookup with COGNEE_PLUGIN_RECALL_MODE=pinned, no prompt store and no Stop ever spawned; the fork uses its own host session id so it cannot read the seed session cache",
-                "recall shaping: the plugin lookup returns only_context HYBRID_COMPLETION text; the harness strips the status/header/credit preamble, splits [dataset <name>]-marked passages into items, keeps the plugin's own top_k=5 (recall.top_k in configs/cognee.json) and packs whole items into memory_injection_budget_tokens=4096",
+                "recall shaping: the plugin lookup returns only_context HYBRID_COMPLETION text; the harness strips the status/header/credit preamble, splits [dataset <name>]-marked passages into items, keeps the plugin's own top_k=5 (recall.top_k in configs/cognee.json) and injects them whole with no benchmark injection cap (the plugin's own top_k and recall trim are the only limits)",
                 "plugin top_k is hardcoded to 5 in the pinned lookup hook (measured phase 0): the arm uses that product value, the harness adds no cap of its own",
                 "plugin recall trim stays at product defaults as in real Codex life (passage 2000 chars / context 12000 chars / top_k 5): the harness sets no COGNEE_RECALL_PASSAGE_CHARS / COGNEE_RECALL_CONTEXT_CHARS overrides and does not reconfigure the plugin trim",
                 "plugin-native capture caps counted per segment (prompt_truncated >4000 chars, assistant_truncated >8000 bytes; corpus-wide measured in phase 0: 1 user segment over the prompt cap, 0 assistant over the byte cap); tool params are capped per-field at 4000 bytes and tool returns at 8000 bytes natively inside the plugin (tool_fed counts fed PostToolUse events; tool_stored/tool_buffered/tool_dropped_by_policy are harvested from the plugin hook.log)",
@@ -1046,9 +1055,9 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "Stop (flush.js) runs synchronously and is retried once when it does not report the save (the plugin keeps the unsent delta until a save succeeds); the installer registers it async — the stage barrier waits either way",
                 "seed turns fire no UserPromptSubmit: recall only reads and its output would be discarded",
                 "reflection stage = Supermemory's own dreaming: the barrier polls GET /ns/{containerTag}/document/{session id} until status=done and dreamingStatus=done on two consecutive polls, at least settle_s after the last saved Stop",
-                "probe = a fresh Codex session (unique session_id) in the family's shared fork home (home_fork reused across probes, not a per-probe copy; plugin state inside the home is keyed by session_id): SessionStart profile block + UserPromptSubmit recall block, both verbatim as the plugin emits them (two whole chunks packed into memory_injection_budget_tokens); no Stop is ever fired from a probe",
+                "probe = a fresh Codex session (unique session_id) in the family's shared fork home (home_fork reused across probes, not a per-probe copy; plugin state inside the home is keyed by session_id): SessionStart profile block + UserPromptSubmit recall block, both verbatim as the plugin emits them (two whole chunks, no benchmark injection cap); no Stop is ever fired from a probe",
                 "write goes only to the canonical family container (projectContainerTag); reads additionally consult the plugin's legacy user/project tags derived from the git-root cwd path (getAllReadTags) — hooks run with a unique per-family cwd and GIT_CEILING_DIRECTORIES ceiled at the run workdir, so git discovery finds no repository and those legacy tags resolve to empty containers; a dedicated Supermemory account/key is still recommended whenever the plugin is pointed at any non-local or shared server",
-                "top_k is not applied by the plugin: it caps itself (profile up to 5 static + 5 dynamic items, recall 5; up to 15 items can reach the harness at the canonical top_k=8), and the canonical 4096-token injection budget keeps the delivered blocks whole when they fit and otherwise drops single ◪ items from the end (last item of the last block first), never a whole block; diagnostics returned_count counts only items actually delivered after packing",
+                "top_k is not applied by the plugin: it caps itself (profile up to 5 static + 5 dynamic items, recall 5; up to 15 items can reach the harness at the canonical top_k=8), and there is no benchmark injection cap: the blocks are injected whole as the plugin delivers them (its own 300-character result cut and item counts are the only limits)",
                 "the npm update check in session-start.js runs as shipped (read-only request to registry.npmjs.org)",
                 "timezone=UTC in hook env; rollout rows carry the corpus' real recorded times, the plugin's metadata.timestamp is its wall clock (product behaviour)",
             ],
@@ -1093,7 +1102,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "backend local only: agents, conversations and MemFS live in a per-family state dir; Letta Cloud is never used and telemetry is off (LETTA_CODE_TELEM=0, the product's own switch)",
                 "model front on the host: Letta Code always streams and the metering route rejects streams, so the front relays each call unstreamed and re-emits it as SSE; reasoning effort is set at the proxy level as on every memory route (the /letta/ metering route replaces the product's value with memory_reasoning_effort in the upstream's style and records the original in the ledger), with the front adding the flat field only when the request carries none",
                 "every checkpoint dreams a fresh agent over the cumulative history (the product's own dream creates a new agent each run); cost grows with the number of probes per family",
-                "probe gets the dreamed agent's core memory exactly as Letta Code compiles it into the system prompt (MemFS v2 root files + MEMORY.md + deferred-memory index from committed HEAD), packed whole-block into memory_injection_budget_tokens; the query is unused and child-directory memory appears only as its index (the probe agent has no tools to open it)",
+                "probe gets the dreamed agent's core memory exactly as Letta Code compiles it into the system prompt (MemFS v2 root files + MEMORY.md + deferred-memory index from committed HEAD), injected whole with no benchmark injection cap (Letta Code's own limits only); the query is unused and child-directory memory appears only as its index (the probe agent has no tools to open it)",
                 "no --budget-usd (product default: no dream budget); the optional trajectory Python package the prompt mentions is not installed (the image does not ship it)",
             ],
         }
@@ -1248,7 +1257,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "server_config": "shipped defaults; MEMOBASE_* overrides only for "
             "LLM/embedding endpoints, model names and embedding_dim",
             "context_params": {
-                "max_token_size": int(config["memory_injection_budget_tokens"]),
+                "max_token_size": MEMOBASE_CONTEXT_MAX_TOKEN_SIZE,
                 "chats": None,
                 **MEMOBASE_CONTEXT_DEFAULTS,
             },
@@ -1822,7 +1831,7 @@ def _make_mem0_backend(
         config["_mem0_config"],
         scenario_id=str(scenario_id),
         workdir=mem0_work_root(config, "mem0_oss"),
-        budget_tokens=config["memory_injection_budget_tokens"],
+        budget_tokens=MEMORY_ARM_INJECTION_BUDGET,
         top_k=config["top_k"],
         memory_factory=config.get("_mem0_memory_factory"),
         run_token=run_token,
@@ -2764,7 +2773,7 @@ def _make_ledgermind_backend(
         "workdir": workdir
         if workdir is not None
         else ledgermind_work_root(config, "ledgermind"),
-        "budget_tokens": config["memory_injection_budget_tokens"],
+        "budget_tokens": MEMORY_ARM_INJECTION_BUDGET,
         # The product's own lifecycle default (context_limit 5).
         "top_k": LEDGERMIND_CONTEXT_LIMIT,
         "server": server,
@@ -2869,7 +2878,7 @@ def _make_reme_backend(
     kwargs: dict[str, Any] = {
         "scenario_id": str(scenario_id),
         "workdir": workdir if workdir is not None else reme_work_root(config, "reme"),
-        "budget_tokens": config["memory_injection_budget_tokens"],
+        "budget_tokens": MEMORY_ARM_INJECTION_BUDGET,
         "top_k": config["top_k"],
         "server": server,
         "run_token": run_token,
@@ -2966,7 +2975,7 @@ def _make_hindsight_backend(
         "workdir": workdir
         if workdir is not None
         else hindsight_work_root(config, "hindsight"),
-        "budget_tokens": config["memory_injection_budget_tokens"],
+        "budget_tokens": MEMORY_ARM_INJECTION_BUDGET,
         "top_k": config["top_k"],
         "server": server,
         "run_token": run_token,
@@ -3103,7 +3112,7 @@ def _make_supermemory_backend(
         "workdir": workdir
         if workdir is not None
         else supermemory_work_root(config, "supermemory"),
-        "budget_tokens": config["memory_injection_budget_tokens"],
+        "budget_tokens": MEMORY_ARM_INJECTION_BUDGET,
         "top_k": config["top_k"],
         "run_token": run_token,
         "run_counter": run_counter,
@@ -3147,7 +3156,7 @@ def _make_cognee_backend(
         "workdir": workdir
         if workdir is not None
         else cognee_work_root(config, "cognee"),
-        "budget_tokens": config["memory_injection_budget_tokens"],
+        "budget_tokens": MEMORY_ARM_INJECTION_BUDGET,
         # The plugin's own lookup top_k (hardcoded 5 in the pinned hook).
         "top_k": getattr(config.get("_cognee_config"), "recall_top_k", config["top_k"]),
         "server": server,
@@ -3246,7 +3255,7 @@ def _make_honcho_backend(
         "workdir": workdir
         if workdir is not None
         else honcho_work_root(config, "honcho"),
-        "budget_tokens": config["memory_injection_budget_tokens"],
+        "budget_tokens": MEMORY_ARM_INJECTION_BUDGET,
         "top_k": config["top_k"],
         "server": server,
         "run_token": run_token,
@@ -5855,7 +5864,7 @@ def _make_langmem_backend(
     return LangMemBackend(
         config["_langmem_config"],
         scenario_id=str(scenario_id),
-        budget_tokens=config["memory_injection_budget_tokens"],
+        budget_tokens=MEMORY_ARM_INJECTION_BUDGET,
         engine_factory=config.get("_langmem_engine_factory"),
         run_counter=run_counter,
         run_lock=run_lock,
@@ -6846,7 +6855,7 @@ def _run_graphiti_family_parallel(
         backend = GraphitiBackend(
             resolved,
             scenario_id=scenario_id,
-            budget_tokens=config["memory_injection_budget_tokens"],
+            budget_tokens=MEMORY_ARM_INJECTION_BUDGET,
             run_token=run_token,
             run_counter=run_counter,
             run_lock=run_lock,
@@ -7312,7 +7321,7 @@ def _run_claude_mem_family_parallel(
         nonlocal secret
         common: dict[str, Any] = {
             "scenario_id": scenario_id,
-            "budget_tokens": config["memory_injection_budget_tokens"],
+            "budget_tokens": MEMORY_ARM_INJECTION_BUDGET,
             "run_token": run_token,
             "work_root": work_root,
             "memory_reasoning_effort": config.get("memory_reasoning_effort"),
@@ -8228,7 +8237,7 @@ def _run_memobase_family_parallel(
             backend = MemobaseBackend(
                 config["_memobase_config"],
                 scenario_id=scenario_id,
-                budget_tokens=config["memory_injection_budget_tokens"],
+                budget_tokens=MEMORY_ARM_INJECTION_BUDGET,
                 client=_make_memobase_client(config, server),
                 guard=guard,
                 proxy_snapshot=proxy_snapshot if callable(proxy_snapshot) else None,
@@ -9133,7 +9142,7 @@ def _make_letta_backend(
     kwargs: dict[str, Any] = {
         "scenario_id": str(scenario_id),
         "workdir": workdir,
-        "budget_tokens": config["memory_injection_budget_tokens"],
+        "budget_tokens": MEMORY_ARM_INJECTION_BUDGET,
         "top_k": config["top_k"],
         "server": server,
         "run_token": run_token,

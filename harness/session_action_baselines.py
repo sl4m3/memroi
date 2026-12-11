@@ -40,6 +40,10 @@ ACTION_PROTOCOL_VERSION = 5
 # is only valid under protocol v5; rubric v2 legacy scoring is preserved.
 LEGACY_PROTOCOL_VERSION = 4
 LEGACY_AGENT_HISTORY_PROTOCOL = "append-only-messages-per-action-retrieval-v4"
+# Injection cap of the sqlite_fts5 baseline only. Memory arms get no
+# benchmark cap (budget None): each memory keeps its own developer limit,
+# and a memory without one has none. raw_history injects the whole history
+# (bounded only by the context window) and no_memory injects nothing.
 MEMORY_INJECTION_TOKEN_BUDGET = 4096
 DEFAULT_CONTEXT_BUDGET_TOKENS = 1_000_000
 DEFAULT_MAX_ACTIONS = 12
@@ -129,15 +133,19 @@ def normalize_literal(value: Any) -> str:
 
 def pack_complete_context(
     chunks: Sequence[str],
-    limit: int,
+    limit: int | None,
     *,
     min_items: int = 0,
     preamble: str = "",
     separator: str = "\n\n",
 ) -> tuple[str, int, bool, int, list[int]]:
-    """Keep whole records in rank order; report, never silently cut, omissions."""
+    """Keep whole records in rank order; report, never silently cut, omissions.
 
-    if limit <= 0:
+    ``limit=None`` means no benchmark cap: memory arms inject what the
+    memory itself delivers, under the memory's own limits only.
+    """
+
+    if limit is not None and limit <= 0:
         raise SessionActionError("memory injection budget must be positive")
     kept: list[str] = []
     kept_indices: list[int] = []
@@ -145,7 +153,7 @@ def pack_complete_context(
     omitted = 0
     for index, chunk in enumerate(chunks):
         size = token_count(chunk)
-        if index < min_items or used + size <= limit:
+        if limit is None or index < min_items or used + size <= limit:
             kept.append(chunk)
             kept_indices.append(index)
             used += size

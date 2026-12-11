@@ -857,7 +857,7 @@ class LettaBackend:
         *,
         scenario_id: str,
         workdir: str | Path,
-        budget_tokens: int,
+        budget_tokens: int | None,
         server: Any,
         run_token: str,
         top_k: int | None = None,
@@ -869,7 +869,7 @@ class LettaBackend:
         self.config = resolved_config
         self.scenario_id = str(scenario_id)
         self.workdir = Path(workdir)
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self.top_k = top_k
         self.server = server
         self.run_token = str(run_token)
@@ -1065,7 +1065,7 @@ class LettaBackend:
         )
 
     def recall(self, query: str, *, probe_id: str | None = None) -> MemoryContext:
-        """The last dreamed agent's core memory, packed whole-block into the budget."""
+        """The last dreamed agent's core memory, injected whole (no benchmark cap)."""
 
         self._stats.recall_calls += 1
         if self._agent_id is None:

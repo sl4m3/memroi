@@ -33,13 +33,14 @@ Run order per scenario family (one Memobase user per family):
    before the next record goes in (history order is kept);
 2. the memory's own processing: ``user.flush(sync=True)`` on the
    remaining buffer -- the product's explicit "process now" call;
-3. the probe: ``user.context(max_token_size=<shared budget>)`` with
-   every other parameter at the server default, as a user gets it from
-   the developer's default path: the README's ``u.context(...)`` and
-   the OpenAI patch both call ``context`` without ``chats`` (the
-   optional context-aware search of docs ``features/context`` is not
-   turned on). The patch's ``max_context_size=1000`` is replaced by the
-   shared 4096-token budget.
+3. the probe: ``user.context()`` with every parameter at the shipped
+   default, as a user gets it from the developer's default path: the
+   SDK's and the server's ``max_token_size`` default is 1000 (the OpenAI
+   patch's ``max_context_size=1000`` too), and the README's
+   ``u.context(...)`` and the OpenAI patch both call ``context`` without
+   ``chats`` (the optional context-aware search of docs
+   ``features/context`` is not turned on). The benchmark adds no cap of
+   its own: Memobase's 1000-token limit is the only one.
 
 Server configuration is the shipped default (the upstream
 ``config.yaml.example`` sets nothing but the LLM key): the default
@@ -76,6 +77,10 @@ from harness.session_action_baselines import (
 
 MEMOBASE_SERVER_VERSION = "0.0.42"
 MEMOBASE_SDK_PIN = "0.0.27"
+# ``User.context(max_token_size=1000)`` in SDK 0.0.27 (core/entry.py) and
+# the server's GET /users/context default (api_layer/context.py): the
+# memory's own injection limit, used whenever the benchmark sets no cap.
+MEMOBASE_CONTEXT_MAX_TOKEN_SIZE = 1000
 # Server-side defaults of GET /api/v1/users/context (memobase_server
 # api_layer/context.py, v0.0.42). The arm passes only max_token_size
 # and chats; these are recorded in the manifest so a reader can see
@@ -102,10 +107,10 @@ MEMOBASE_RENDER_DEVIATION = (
     "sync=True in history order; tool calls, tool results and system "
     "messages are not sent (ChatBlob has no field for them). After the "
     "stage the remaining buffer is processed with flush(sync=True). The "
-    "probe injects user.context(max_token_size=<shared budget>) with every "
-    "other context parameter at the server default and no chats, as the "
-    "README and the developer's OpenAI patch call it (the patch's "
-    "max_context_size=1000 is replaced by the shared budget). Server config is the shipped default except the LLM and "
+    "probe injects user.context() with every context parameter at the "
+    "shipped default (max_token_size=1000, the SDK and server default and "
+    "the OpenAI patch's max_context_size) and no chats, as the README and "
+    "the developer's OpenAI patch call it; no benchmark cap is added. Server config is the shipped default except the LLM and "
     "embedding endpoints, model names and embedding size. Inserts are "
     "retried on transient failures and are not idempotent: a blob the "
     "server committed before the reply was lost can be stored twice "
@@ -526,16 +531,19 @@ def expected_inserts(segments: Sequence[Mapping[str, Any]]) -> int:
     )
 
 
-def fit_context(text: str, budget_tokens: int) -> tuple[str, int, bool, int]:
+def fit_context(text: str, budget_tokens: int | None) -> tuple[str, int, bool, int]:
     """Keep the context prompt's leading whole lines inside the budget.
 
     Memobase's ``max_token_size`` bounds the profile and event content
     with its own tokenizer, not the final prompt string; the shared
     budget is counted with the benchmark tokenizer. If the prompt is
-    over, whole lines are dropped from the end. Returns (text, tokens,
-    clipped, lines_dropped).
+    over, whole lines are dropped from the end. ``None`` means no
+    benchmark cap: the text is kept as Memobase returns it. Returns
+    (text, tokens, clipped, lines_dropped).
     """
 
+    if budget_tokens is None:
+        return text, (token_count(text) if text else 0), False, 0
     if budget_tokens <= 0:
         raise SessionActionError("memory injection budget must be positive")
     if token_count(text) <= budget_tokens:
@@ -713,7 +721,7 @@ class MemobaseBackend:
         config: ResolvedMemobaseConfig,
         *,
         scenario_id: str,
-        budget_tokens: int,
+        budget_tokens: int | None,
         client: MemobaseClient,
         guard: Any | None = None,
         proxy_snapshot: Callable[[], Mapping[str, Any]] | None = None,
@@ -723,7 +731,7 @@ class MemobaseBackend:
     ) -> None:
         self.config = config
         self.scenario_id = str(scenario_id)
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self._client = client
         self.guard = guard
         self._proxy_snapshot = proxy_snapshot
@@ -931,13 +939,18 @@ class MemobaseBackend:
         # not sent, as for a user who installs Memobase as shipped.
         del query
         chats: list[dict[str, str]] = []
+        max_token_size = (
+            MEMOBASE_CONTEXT_MAX_TOKEN_SIZE
+            if self.budget_tokens is None
+            else self.budget_tokens
+        )
         with self._stats_lock:
             self._stats.context_calls += 1
         raw = self._call(
             "context",
             self.config.context_max_retries,
             lambda: self._client.context(
-                user_id, max_token_size=self.budget_tokens, chats=chats
+                user_id, max_token_size=max_token_size, chats=chats
             ),
             "context",
         )
@@ -957,7 +970,7 @@ class MemobaseBackend:
                 "backend": self.name,
                 "scenario_id": self.scenario_id,
                 "deviation": MEMOBASE_RENDER_DEVIATION,
-                "context_max_token_size": self.budget_tokens,
+                "context_max_token_size": max_token_size,
                 "context_chats": len(chats),
                 "raw_tokens": token_count(raw_text),
                 "clipped_to_budget": clipped,

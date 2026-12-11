@@ -59,8 +59,8 @@ reflection, then the probe):
 Recall shaping: ``recall`` returns the ``<honcho-memory>`` block (at
 most five representation lines plus the peer card), a line pointing
 the agent at Honcho MCP tools, and a link to the Honcho web app. The
-harness keeps the block, caps it at ``top_k`` lines and packs it into
-the shared memory budget; the MCP hint and the web link are dropped
+harness keeps the block (the plugin's own 5-line limit; the
+scenario ``top_k`` never bites) with no benchmark injection cap; the MCP hint and the web link are dropped
 because no MCP server is registered in the harness (hook entrypoints
 only) and the web app is not reachable for a local server.
 """
@@ -143,7 +143,7 @@ HONCHO_DEVIATIONS: tuple[str, ...] = (
     "the plugin's recall is the peer context (representation + peer card), "
     "not conditioned on the query, as in real Codex life",
     "recall shaping: the <honcho-memory> block is kept and capped at top_k "
-    "lines inside memory_injection_budget_tokens=4096; the MCP tool hint and "
+    "lines (the plugin renders at most 5), no benchmark injection cap; the MCP tool hint and "
     "the app.honcho.dev link are dropped (no MCP server is registered in the "
     "harness, hook entrypoints only; the web app is cloud)",
     "deriver batching stays at developer defaults (512-token work units, "
@@ -935,7 +935,7 @@ class HonchoBackend:
         *,
         scenario_id: str,
         workdir: str | Path,
-        budget_tokens: int,
+        budget_tokens: int | None,
         top_k: int,
         server: Any,
         hook_runner: HookRunner | None = None,
@@ -946,14 +946,14 @@ class HonchoBackend:
         sleep_fn: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        if budget_tokens <= 0 or top_k <= 0:
+        if (budget_tokens is not None and budget_tokens <= 0) or top_k <= 0:
             raise SessionActionError("honcho backend budgets must be positive")
         if not str(scenario_id).strip():
             raise SessionActionError("honcho backend requires a scenario_id")
         self.config = resolved_config
         self.scenario_id = str(scenario_id)
         self.workdir = Path(workdir).expanduser().resolve()
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self.top_k = int(top_k)
         self.server = server
         self._hook_runner = hook_runner or _subprocess_hook_runner
@@ -1709,7 +1709,11 @@ class HonchoBackend:
         close_tag = "</honcho-memory>"
         wrapper_tokens = token_count(open_tag) + token_count(close_tag)
         body, _tokens, _truncated, omitted, selected = pack_complete_context(
-            chunks, max(1, self.budget_tokens - wrapper_tokens), separator="\n"
+            chunks,
+            None
+            if self.budget_tokens is None
+            else max(1, self.budget_tokens - wrapper_tokens),
+            separator="\n",
         )
         text = f"{open_tag}\n{body}\n{close_tag}" if body else ""
         omitted_total = int(omitted) + int(truncated_by_top_k)

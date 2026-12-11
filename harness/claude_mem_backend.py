@@ -39,7 +39,8 @@ What the adapter does, and why it is the product's own path:
   ``SessionStart`` fires and its ``hookSpecificOutput.additionalContext``
   (claude-mem's context index: recent observations, sessions and the
   last summary, under the shipped context settings) is the memory the
-  agent sees, packed line by line into the shared memory budget. That
+  agent sees, injected whole (no benchmark injection cap; claude-mem
+  itself trims the context to 10,000 characters for the hook). That
   hook only reads (checked: no row is written).
 - **Memory LLM.** ``CLAUDE_MEM_PROVIDER=openai-compatible`` pointed at
   this family's memroi metering route (the run's model and endpoint,
@@ -116,8 +117,8 @@ CLAUDE_MEM_RENDER_DEVIATION = (
     "observer LLM writes observations and summaries itself; hooks take no "
     "timestamps (claude-mem's own clock); probe = fresh session, SessionStart "
     "additionalContext only (active memory; no MCP tools for the agent); "
-    "over the shared budget the heading line and the newest tail of the "
-    "context are kept (claude-mem renders oldest first, newest last)"
+    "no benchmark injection cap (claude-mem trims its own context to "
+    "10,000 characters for the hook output)"
 )
 
 # Plugin files the adapter runs or reads; sha256 pins live in the config.
@@ -196,7 +197,9 @@ _PROJECT_DIR_NAME = "workspace"
 
 
 
-def _select_newest_lines(items: Sequence[str], budget: int) -> tuple[list[int], int]:
+def _select_newest_lines(
+    items: Sequence[str], budget: int | None
+) -> tuple[list[int], int]:
     """Indices of the lines kept when claude-mem's context exceeds the budget.
 
     claude-mem renders its SessionStart timeline oldest first with the
@@ -209,7 +212,7 @@ def _select_newest_lines(items: Sequence[str], budget: int) -> tuple[list[int], 
 
     if not items:
         return [], 0
-    if token_count("\n".join(items)) <= budget:
+    if budget is None or token_count("\n".join(items)) <= budget:
         return list(range(len(items))), 0
     head = [0] if token_count(items[0]) <= budget else []
     tail: list[int] = []
@@ -920,7 +923,7 @@ class ClaudeMemBackend:
         resolved_config: ResolvedClaudeMemConfig,
         *,
         scenario_id: str,
-        budget_tokens: int,
+        budget_tokens: int | None,
         run_token: str,
         work_root: str | Path,
         llm_base_url: str,
@@ -938,11 +941,11 @@ class ClaudeMemBackend:
         sleep: Callable[[float], None] = time.sleep,
         port: int | None = None,
     ) -> None:
-        if budget_tokens <= 0:
+        if budget_tokens is not None and budget_tokens <= 0:
             raise SessionActionError("claude_mem backend budget must be positive")
         self.config = resolved_config
         self.scenario_id = str(scenario_id)
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self.run_token = str(run_token)
         safe = re.sub(r"[^A-Za-z0-9_-]+", "_", self.scenario_id)
         self.family_dir = Path(work_root) / safe

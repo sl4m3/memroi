@@ -903,7 +903,7 @@ class LedgerMindBackend:
         *,
         probe_id: str,
         workdir: str | Path,
-        budget_tokens: int,
+        budget_tokens: int | None,
         top_k: int,
         server: Any,
         hook_runner: HookRunner | None = None,
@@ -916,7 +916,7 @@ class LedgerMindBackend:
         memory_space_id: str | None = None,
         prior_rounds_submitted: int = 0,
     ) -> None:
-        if budget_tokens <= 0 or top_k <= 0:
+        if (budget_tokens is not None and budget_tokens <= 0) or top_k <= 0:
             raise SessionActionError("ledgermind backend budgets must be positive")
         if memory_space_id is None or not str(memory_space_id).strip():
             # No silent per-probe legacy default (``memroi-{probe_id}``):
@@ -943,7 +943,7 @@ class LedgerMindBackend:
         # (live incident 3: bridge never loaded its config, fail-open {}
         # swallowed every event, terminal poll waited on phantom rounds).
         self.workdir = Path(workdir).expanduser().resolve()
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self.top_k = int(top_k)
         self.server = server
         self._hook_runner = hook_runner

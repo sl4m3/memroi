@@ -39,9 +39,9 @@ from a pinned checkout wherever the server has code for it:
   lines (``fact``/``valid_at``/``invalid_at`` JSON), then ``ENTITY``
   lines (``entity_name``/``summary``), under the FACTS/ENTITIES
   preamble copied from core only -- no EPISODES/COMMUNITIES sections
-  and no core context-string section headers. Whole items are packed
-  into the shared memory budget (4096 tokens canonical), in rank
-  order, never cut mid-item.
+  and no core context-string section headers. Whole items are injected
+  in rank order with no benchmark injection cap (the tool defaults
+  max_facts=10 and max_nodes=10 are the only limits).
 
 Deviations from a live MCP session, all forced by the benchmark:
 
@@ -975,7 +975,7 @@ class GraphitiBackend:
         resolved_config: ResolvedGraphitiConfig,
         *,
         scenario_id: str,
-        budget_tokens: int,
+        budget_tokens: int | None,
         run_token: str,
         run_counter: dict[str, int] | None = None,
         run_lock: threading.Lock | None = None,
@@ -983,11 +983,11 @@ class GraphitiBackend:
         meter: Any | None = None,
         client_factory: Callable[..., Any] | None = None,
     ) -> None:
-        if budget_tokens <= 0:
+        if budget_tokens is not None and budget_tokens <= 0:
             raise SessionActionError("graphiti backend budget must be positive")
         self.config = resolved_config
         self.scenario_id = str(scenario_id)
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self.run_token = str(run_token)
         self.group_id = group_id_for(self.run_token, self.scenario_id)
         self._run_counter = run_counter if run_counter is not None else {"episodes": 0}

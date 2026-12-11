@@ -93,8 +93,9 @@ rows above the watermark in `chroma-sync-state.json` plus its pending ids.
 **Reads.** A probe opens a fresh Codex session in the same project: only
 `SessionStart` fires, and its `additionalContext` (claude-mem's context
 index: recent sessions, observations and the last summary, under the
-shipped context settings) is the memory the agent sees, packed whole line by
-line into the shared 4096-token budget. This hook only reads (row counts are
+shipped context settings) is the memory the agent sees, injected whole with
+no benchmark cap (claude-mem trims its own context to 10,000 characters for
+the hook output). This hook only reads (row counts are
 recorded before and after each probe).
 
 **Memory LLM.** `CLAUDE_MEM_PROVIDER=openai-compatible`, pointed at the

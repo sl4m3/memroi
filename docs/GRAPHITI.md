@@ -53,7 +53,8 @@ silently.
   `invalid_at`), then `ENTITY` lines (`entity_name`/`summary`) — under
   the core's FACTS/ENTITIES preamble only: no EPISODES/COMMUNITIES
   sections and no core context-string section headers. Whole items
-  are packed into the shared 4096-token budget, never cut mid-item.
+  are injected with no benchmark cap (the tool defaults `max_facts` 10
+  and `max_nodes` 10 are the only limits).
 - `SEMAPHORE_LIMIT` 10 (server default) as `max_coroutines`.
 
 ## Where the benchmark differs from a live MCP session

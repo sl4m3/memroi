@@ -43,7 +43,7 @@ Phase-0 facts frozen here (hindsight plan gates G0'-G5, 2026-12-10):
   installed; retry4's ``recall`` probe was a non-default ablation,
   superseded) with ``recallOptions`` left at the plugin defaults.
   The reflect answer is injected whole, as the plugin delivers it,
-  and is clipped only at the shared injection budget. Seeding keeps ``autoInject="none"`` (replay without a live
+  with no benchmark injection cap. Seeding keeps ``autoInject="none"`` (replay without a live
   agent; the plugin strips injected memory on retain).
 - barrier receipts are the plugin cursor op ids checked by
   per-operation status (retain/batch_retain completed AND
@@ -194,8 +194,8 @@ HINDSIGHT_RENDER_DEVIATION = (
     "exactly as on the owner's machine with the plugin installed; "
     "retry4's recall probe was a non-default ablation, superseded "
     "as the canonical mode (recallOptions stay at the plugin "
-    "defaults; the reflect answer is injected whole and clipped "
-    "only at the shared injection budget; the reflect-fallback "
+    "defaults; the reflect answer is injected whole with no "
+    "benchmark injection cap; the reflect-fallback "
     "recall path's unavailable-synthesis lead is stripped and its "
     "items are packed whole with no harness top_k cap); "
     "seeding keeps autoInject=none with autoSeed/gitIngest/"
@@ -940,9 +940,11 @@ def _reflect_answer_text(inner: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _clip_to_budget(text: str, budget_tokens: int) -> tuple[str, int, bool]:
-    """Cut ``text`` at the shared benchmark token budget (whole when it fits)."""
+def _clip_to_budget(text: str, budget_tokens: int | None) -> tuple[str, int, bool]:
+    """Cut ``text`` at a token budget (whole when it fits; None = no cap)."""
 
+    if budget_tokens is None:
+        return text, (token_count(text) if text else 0), False
     if budget_tokens <= 0:
         raise SessionActionError("memory injection budget must be positive")
     if not text:
@@ -1114,7 +1116,7 @@ class HindsightBackend:
         *,
         scenario_id: str,
         workdir: str | Path,
-        budget_tokens: int,
+        budget_tokens: int | None,
         top_k: int,
         server: Any,
         hook_runner: HookRunner | None = None,
@@ -1125,14 +1127,14 @@ class HindsightBackend:
         sleep_fn: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        if budget_tokens <= 0 or top_k <= 0:
+        if (budget_tokens is not None and budget_tokens <= 0) or top_k <= 0:
             raise SessionActionError("hindsight backend budgets must be positive")
         if not str(scenario_id).strip():
             raise SessionActionError("hindsight backend requires a scenario_id")
         self.config = resolved_config
         self.scenario_id = str(scenario_id)
         self.workdir = Path(workdir).expanduser().resolve()
-        self.budget_tokens = int(budget_tokens)
+        self.budget_tokens = None if budget_tokens is None else int(budget_tokens)
         self.top_k = int(top_k)
         self.server = server
         self._hook_runner = hook_runner
@@ -2562,8 +2564,7 @@ class HindsightBackend:
         reflect_ok = "reflect_failed" not in new_events
         if reflect_ok:
             # The plugin injects reflect's synthesized answer as one
-            # block; it is delivered whole, cut only at the shared
-            # injection budget.
+            # block; it is delivered whole (no benchmark cap).
             whole = _reflect_answer_text(inner)
             chunks = [whole] if whole else []
             returned_count = len(chunks)
@@ -2573,7 +2574,8 @@ class HindsightBackend:
             chunks = [packed_text] if chunks else []
         else:
             # Plugin recall fallback: every item the plugin injects is
-            # delivered (no top_k cap), whole items within the budget.
+            # delivered whole (no top_k cap, no benchmark cap); the
+            # plugin's own recall max_tokens=2000 bounds them.
             clipped = False
             chunks = _chunk_hindsight_recall(inner)
             returned_count = len(chunks)

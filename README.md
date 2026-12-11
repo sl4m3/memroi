@@ -43,7 +43,11 @@ benchmark protocol in MemROI; no LedgerMind source is imported
 ## Arms
 
 Every arm runs under the same agent, model, budget and metering; only
-the memory differs.
+the memory differs. The benchmark puts no cap on what a memory system
+injects: each one injects what it delivers under its own developer
+limits, and a memory without a limit has none. Only the `sqlite_fts5`
+baseline, which has no developer of its own, keeps a fixed 4096-token
+injection budget (`memory_injection_budget_tokens`).
 
 Built-in arms (no extra installs, run offline with the recording mock):
 
@@ -60,7 +64,7 @@ External memory systems (live only; each has a sidecar template in
 - `mem0_oss` — mem0 OSS in-process (`pip install '.[mem0]'`, pinned
   `mem0ai==2.2.1`), fed the history in order, recall through the
   `codex_plugin` profile (mem0 Codex plugin 0.3.3: no search for prompts
-  under 20 characters, query cut at 6000), 4096-token injection budget
+  under 20 characters, query cut at 6000, context cut at 4000 characters)
   (`configs/mem0_oss.json`);
 - `ledgermind` — LedgerMind through its own Codex hooks and core binary
   (`configs/ledgermind.json`);
@@ -79,8 +83,8 @@ External memory systems (live only; each has a sidecar template in
   `redis:7.4`) driven by the official SDK (`pip install '.[memobase]'`,
   pinned `memobase==0.0.27`): each history record goes in as a
   `ChatBlob` with its real message times, the stage ends with the
-  product's own `flush`, and the probe injects `user.context()` with
-  the 4096-token budget (`configs/memobase.json`). Memobase Cloud is
+  product's own `flush`, and the probe injects `user.context()` at its
+  shipped default of 1000 tokens (`configs/memobase.json`). Memobase Cloud is
   never used.
 - `honcho` — Honcho's Codex plugin (`@honcho-ai/codex-honcho`) against a
   self-hosted Honcho server (API, deriver, Postgres with pgvector, Redis)
@@ -109,8 +113,7 @@ External memory systems (live only; each has a sidecar template in
   `("memories",)` namespace, every other factory argument at its shipped
   default) reads each finished turn into an indexed `InMemoryStore`, and
   the probe injects the `store.search` hits (shipped default limit 10;
-  the scenario `top_k=8` is not applied) inside the 4096-token budget
-  (`configs/langmem.json`).
+  the scenario `top_k=8` is not applied) (`configs/langmem.json`).
 
 The built-in arms keep the benchmark runnable with no keys and no
 services. Deferred axes and the leaderboard model are sketched in
