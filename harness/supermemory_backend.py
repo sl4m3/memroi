@@ -86,6 +86,7 @@ from harness.session_action_baselines import (
     MemoryContext,
     SessionActionError,
     pack_complete_context,
+    token_count,
 )
 
 SUPERMEMORY_RENDER_DEVIATION = (
@@ -562,6 +563,45 @@ def count_memory_items(block: str) -> int:
 
     return sum(1 for line in (block or "").splitlines() if _ITEM_LINE_RE.match(line))
 
+
+
+def fit_blocks_by_item(blocks: Sequence[str], budget: int) -> tuple[list[str], int]:
+    """Fit the plugin's blocks into the budget one memory item at a time.
+
+    When the blocks fit whole they are returned unchanged. Otherwise the
+    lowest-ranked ◪ items are dropped (last item of the last block
+    first) while every block keeps its own wrapper and instruction
+    lines, so an over-budget block loses single items instead of
+    disappearing whole. Returns ``(blocks, dropped_items)``.
+    """
+
+    blocks = [block for block in blocks if block]
+    if not blocks or token_count("\n\n".join(blocks)) <= budget:
+        return list(blocks), 0
+    lines = [block.splitlines() for block in blocks]
+    items = [
+        (b, i)
+        for b, block_lines in enumerate(lines)
+        for i, line in enumerate(block_lines)
+        if _ITEM_LINE_RE.match(line)
+    ]
+    dropped: set[tuple[int, int]] = set()
+
+    def render() -> list[str]:
+        out = []
+        for b, block_lines in enumerate(lines):
+            kept = [line for i, line in enumerate(block_lines) if (b, i) not in dropped]
+            if any(_ITEM_LINE_RE.match(line) for line in kept):
+                out.append("\n".join(kept))
+        return out
+
+    current = render()
+    for key in reversed(items):
+        if token_count("\n\n".join(current)) <= budget:
+            break
+        dropped.add(key)
+        current = render()
+    return current, len(dropped)
 
 def count_tool_fed(records: Sequence[Mapping[str, Any]]) -> int:
     count = 0
@@ -1561,10 +1601,12 @@ class SupermemoryBackend:
             )
             self._record_fork_error(text)
             raise MemoryBackendError(text)
-        chunks = [block for block in (profile_block, recall_block) if block]
-        packed_text, tokens, _truncated, omitted, selected = pack_complete_context(
+        blocks = [block for block in (profile_block, recall_block) if block]
+        chunks, omitted = fit_blocks_by_item(blocks, self.budget_tokens)
+        packed_text, tokens, _truncated, extra, selected = pack_complete_context(
             chunks, self.budget_tokens
         )
+        omitted += int(extra)
         item_counts = [count_memory_items(block) for block in chunks]
         # returned_count counts items actually delivered after packing,
         # not everything the plugin emitted before the budget cut.

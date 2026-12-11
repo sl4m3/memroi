@@ -4,8 +4,8 @@ The adapter emulates a Codex CLI host: it spawns the real
 ``ledgermind-integrations hook`` binary as a subprocess with Codex-shaped
 payloads and parses ``hookSpecificOutput.additionalContext`` back into the
 benchmark's ``MemoryContext`` slot. Seeding a benchmark round is
-``UserPromptSubmit`` (opener) + ``Stop`` with a synthesized Claude-style
-JSONL transcript: the bridge rebuilds the round from the transcript and
+``UserPromptSubmit`` (opener) + ``Stop`` with a Codex rollout transcript from
+the shared renderer: the bridge rebuilds the round from the transcript and
 marks exactly one assistant text as final (the last one), preserving
 intermediate assistant texts, tool calls and tool results. No direct HTTP
 calls to LedgerMind are made by this adapter; delivery to the local
@@ -62,7 +62,7 @@ LEDGERMIND_CONTEXT_LIMIT = 5
 
 LEDGERMIND_RENDER_DEVIATION = (
     "codex-hook ingest: each benchmark round is emitted as UserPromptSubmit + "
-    "Stop(transcript_path) with a synthesized Claude-style JSONL transcript "
+    "Stop(transcript_path) with a Codex rollout transcript from the shared renderer "
     "(intermediate assistant texts preserved as non-final message events, "
     "exactly one final assistant); tool calls/results restored from source "
     "messages; rounds without any assistant text get a bridge-synthesized "
@@ -645,7 +645,7 @@ def validate_ledgermind_config(
 
 
 # ---------------------------------------------------------------------------
-# Transcript synthesis (one benchmark round -> Claude-style JSONL records)
+# Transcript rendering (one benchmark round -> Codex rollout records)
 # ---------------------------------------------------------------------------
 
 

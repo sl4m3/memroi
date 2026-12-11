@@ -16,8 +16,8 @@ insert / flush / context cycle of the official Python SDK
   ``max_chat_blob_buffer_token_size`` (default 1024 tokens) or when the
   application calls ``user.flush()``;
 * before a reply the application calls ``user.context(...)``, which
-  returns one ready-to-inject memory prompt (profile + events), and
-  passing recent ``chats`` turns on the context-aware event search.
+  returns one ready-to-inject memory prompt (profile + events); passing
+  recent ``chats`` is an optional extra the default path does not use.
 
 This arm runs exactly that, against a **self-hosted** Memobase server
 (the developer's own docker-compose stack: ``pgvector/pgvector:pg17``,
@@ -33,14 +33,13 @@ Run order per scenario family (one Memobase user per family):
    before the next record goes in (history order is kept);
 2. the memory's own processing: ``user.flush(sync=True)`` on the
    remaining buffer -- the product's explicit "process now" call;
-3. the probe: ``user.context(max_token_size=<shared budget>,
-   chats=[{"role": "user", "content": <probe goal>}])`` with every
-   other parameter at the server default. ``chats`` is the docs'
-   context-aware retrieval (docs ``features/context``: "provide recent
-   chat messages" to make the context relevant to the conversation).
-   The developer's OpenAI patch calls ``context`` without ``chats`` and
-   with ``max_context_size=1000``; the arm uses the documented
-   ``chats`` feature and the shared 4096-token budget instead.
+3. the probe: ``user.context(max_token_size=<shared budget>)`` with
+   every other parameter at the server default, as a user gets it from
+   the developer's default path: the README's ``u.context(...)`` and
+   the OpenAI patch both call ``context`` without ``chats`` (the
+   optional context-aware search of docs ``features/context`` is not
+   turned on). The patch's ``max_context_size=1000`` is replaced by the
+   shared 4096-token budget.
 
 Server configuration is the shipped default (the upstream
 ``config.yaml.example`` sets nothing but the LLM key): the default
@@ -103,10 +102,10 @@ MEMOBASE_RENDER_DEVIATION = (
     "sync=True in history order; tool calls, tool results and system "
     "messages are not sent (ChatBlob has no field for them). After the "
     "stage the remaining buffer is processed with flush(sync=True). The "
-    "probe injects user.context(max_token_size=<shared budget>, "
-    "chats=[probe goal]) with every other context parameter at the server "
-    "default (chats = the docs' context-aware retrieval; the OpenAI patch "
-    "itself passes no chats and max_context_size=1000). Server config is the shipped default except the LLM and "
+    "probe injects user.context(max_token_size=<shared budget>) with every "
+    "other context parameter at the server default and no chats, as the "
+    "README and the developer's OpenAI patch call it (the patch's "
+    "max_context_size=1000 is replaced by the shared budget). Server config is the shipped default except the LLM and "
     "embedding endpoints, model names and embedding size. Inserts are "
     "retried on transient failures and are not idempotent: a blob the "
     "server committed before the reply was lost can be stored twice "
@@ -618,6 +617,7 @@ class SdkMemobaseClient:
         self, user_id: str, *, max_token_size: int, chats: list[dict[str, str]]
     ) -> str:
         # Same request as ``User.context(max_token_size=..., chats=...)``
+        # (``chats_str`` is sent only when chats are given, as in the SDK)
         # in SDK 0.0.27, sent through the SDK's own HTTP client, except
         # that the query is URL-encoded: the SDK pastes ``chats_str``
         # into the URL unencoded, so a goal with "#" or "&" would be cut
@@ -627,14 +627,11 @@ class SdkMemobaseClient:
 
         for chat in chats:
             OpenAICompatibleMessage(**chat)
+        params: dict[str, Any] = {"max_token_size": int(max_token_size)}
+        if chats:
+            params["chats_str"] = json.dumps(chats, ensure_ascii=False)
         response = unpack_response(
-            self._client.client.get(
-                f"/users/context/{user_id}",
-                params={
-                    "max_token_size": int(max_token_size),
-                    "chats_str": json.dumps(chats, ensure_ascii=False),
-                },
-            )
+            self._client.client.get(f"/users/context/{user_id}", params=params)
         )
         data = response.data if isinstance(response.data, Mapping) else {}
         return str(data.get("context") or "")
@@ -930,7 +927,10 @@ class MemobaseBackend:
         self.prepare()
         assert self.user_id is not None
         user_id = self.user_id
-        chats = [{"role": "user", "content": str(query)}]
+        # Default path: no chats (README and OpenAI patch); the query is
+        # not sent, as for a user who installs Memobase as shipped.
+        del query
+        chats: list[dict[str, str]] = []
         with self._stats_lock:
             self._stats.context_calls += 1
         raw = self._call(

@@ -103,7 +103,6 @@ from harness.mem0_oss_backend import MemoryBackendError, resolve_secret
 from harness.session_action_baselines import (
     MemoryContext,
     SessionActionError,
-    pack_complete_context,
     token_count,
 )
 
@@ -116,7 +115,9 @@ CLAUDE_MEM_RENDER_DEVIATION = (
     "Stop with the assistant's final text at each turn end); claude-mem's "
     "observer LLM writes observations and summaries itself; hooks take no "
     "timestamps (claude-mem's own clock); probe = fresh session, SessionStart "
-    "additionalContext only (active memory; no MCP tools for the agent)"
+    "additionalContext only (active memory; no MCP tools for the agent); "
+    "over the shared budget the heading line and the newest tail of the "
+    "context are kept (claude-mem renders oldest first, newest last)"
 )
 
 # Plugin files the adapter runs or reads; sha256 pins live in the config.
@@ -193,6 +194,32 @@ _LIMIT_KEYS = frozenset(
 
 _PROJECT_DIR_NAME = "workspace"
 
+
+
+def _select_newest_lines(items: Sequence[str], budget: int) -> tuple[list[int], int]:
+    """Indices of the lines kept when claude-mem's context exceeds the budget.
+
+    claude-mem renders its SessionStart timeline oldest first with the
+    newest entry and the last summary at the end ("grouped by day,
+    oldest first; the newest entry is last"), and itself selects the
+    most recent observations. So a cut keeps the heading line and the
+    longest tail of the context that fits, dropping the oldest lines
+    first; the kept lines stay in the product's order.
+    """
+
+    if not items:
+        return [], 0
+    if token_count("\n".join(items)) <= budget:
+        return list(range(len(items))), 0
+    head = [0] if token_count(items[0]) <= budget else []
+    tail: list[int] = []
+    for index in range(len(items) - 1, 0, -1):
+        candidate = head + [index] + tail[::-1]
+        if token_count("\n".join(items[i] for i in sorted(candidate))) > budget:
+            break
+        tail.append(index)
+    selected = head + sorted(tail)
+    return selected, len(items) - len(selected)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -1634,16 +1661,10 @@ class ClaudeMemBackend:
             self._stats.probe_reads += 1
         lines = [line for line in context.splitlines()]
         items = [line for line in lines if line.strip()] if context.strip() else []
-        text, tokens, truncated, omitted, selected = pack_complete_context(
-            items, self.budget_tokens, min_items=0, separator="\n"
-        )
-        while selected and tokens > self.budget_tokens:
-            # separators can add a token or two past the per-line count
-            selected = selected[:-1]
-            omitted += 1
-            truncated = True
-            text = "\n".join(items[i] for i in selected)
-            tokens = token_count(text)
+        selected, omitted = _select_newest_lines(items, self.budget_tokens)
+        truncated = omitted > 0
+        text = "\n".join(items[i] for i in selected)
+        tokens = token_count(text) if text else 0
         kept = [items[i] for i in selected]
         return MemoryContext(
             text=text,

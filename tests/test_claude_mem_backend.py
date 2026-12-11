@@ -759,7 +759,14 @@ def test_recall_keeps_whole_lines_within_budget(tmp_path) -> None:
     assert memory.tokens <= 40
     assert memory.omitted_count > 0
     assert memory.diagnostics["truncated"] is True
-    for line in memory.text.splitlines():
+    lines = memory.text.splitlines()
+    # claude-mem renders oldest first: the cut drops the oldest lines and
+    # keeps the heading, the newest observation and the last summary.
+    assert lines[0] == "# [workspace] recent context"
+    assert lines[-1] == "Last summary: done r1"
+    assert f"#12 {worker.observations[-1]}" in lines
+    assert f"#1 {worker.observations[0]}" not in lines
+    for line in lines:
         assert line in "\n".join(
             ["# [workspace] recent context"]
             + [f"#{i} {obs}" for i, obs in enumerate(worker.observations, 1)]

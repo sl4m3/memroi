@@ -1048,7 +1048,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
                 "reflection stage = Supermemory's own dreaming: the barrier polls GET /ns/{containerTag}/document/{session id} until status=done and dreamingStatus=done on two consecutive polls, at least settle_s after the last saved Stop",
                 "probe = a fresh Codex session (unique session_id) in the family's shared fork home (home_fork reused across probes, not a per-probe copy; plugin state inside the home is keyed by session_id): SessionStart profile block + UserPromptSubmit recall block, both verbatim as the plugin emits them (two whole chunks packed into memory_injection_budget_tokens); no Stop is ever fired from a probe",
                 "write goes only to the canonical family container (projectContainerTag); reads additionally consult the plugin's legacy user/project tags derived from the git-root cwd path (getAllReadTags) — hooks run with a unique per-family cwd and GIT_CEILING_DIRECTORIES ceiled at the run workdir, so git discovery finds no repository and those legacy tags resolve to empty containers; a dedicated Supermemory account/key is still recommended whenever the plugin is pointed at any non-local or shared server",
-                "top_k is not applied by the plugin: it caps itself (profile up to 5 static + 5 dynamic items, recall 5; up to 15 items can reach the harness at the canonical top_k=8), and the canonical 4096-token injection budget packs the delivered blocks whole; diagnostics returned_count counts only items actually delivered after packing",
+                "top_k is not applied by the plugin: it caps itself (profile up to 5 static + 5 dynamic items, recall 5; up to 15 items can reach the harness at the canonical top_k=8), and the canonical 4096-token injection budget keeps the delivered blocks whole when they fit and otherwise drops single ◪ items from the end (last item of the last block first), never a whole block; diagnostics returned_count counts only items actually delivered after packing",
                 "the npm update check in session-start.js runs as shipped (read-only request to registry.npmjs.org)",
                 "timezone=UTC in hook env; rollout rows carry the corpus' real recorded times, the plugin's metadata.timestamp is its wall clock (product behaviour)",
             ],
@@ -1231,7 +1231,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "integration": (
                 "self-hosted Memobase server + official Python SDK: "
                 "insert(ChatBlob, sync=True) -> flush(sync=True) -> "
-                "context(max_token_size, chats)"
+                "context(max_token_size)"
             ),
             "server_version": MEMOBASE_SERVER_VERSION,
             "image": resolved_memobase.image.ref,
@@ -1249,7 +1249,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
             "LLM/embedding endpoints, model names and embedding_dim",
             "context_params": {
                 "max_token_size": int(config["memory_injection_budget_tokens"]),
-                "chats": "[probe goal as one user message]",
+                "chats": None,
                 **MEMOBASE_CONTEXT_DEFAULTS,
             },
             "llm_model": resolved_memobase.llm_model,

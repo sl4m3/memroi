@@ -33,8 +33,8 @@
   `.[memobase]`). One Memobase user per scenario family; each record is
   one `ChatBlob` (user and assistant text with `created_at` = the real
   message time) inserted with `sync=True`, the stage ends with
-  `flush(sync=True)`, and the probe injects `user.context(max_token_size=4096,
-  chats=[goal])`. Server config stays at the shipped defaults apart from
+  `flush(sync=True)`, and the probe injects `user.context(max_token_size=4096)`
+  (no chats, as the README and the developer's OpenAI patch call it). Server config stays at the shipped defaults apart from
   the model and embedding endpoints. Model and embedding calls go
   through the `/memobase/` metering route and settle into the run
   budget. Config `configs/memobase.json`, scenario

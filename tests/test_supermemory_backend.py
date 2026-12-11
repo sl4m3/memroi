@@ -651,7 +651,7 @@ def test_recall_budget_drops_whole_blocks(tmp_path: Path) -> None:
     assert memory.tokens <= 40
 
 
-def test_returned_count_excludes_profile_block_dropped_by_budget(
+def test_returned_count_counts_items_left_after_the_budget_cut(
     tmp_path: Path,
 ) -> None:
     plugin = FakePlugin()
@@ -660,21 +660,21 @@ def test_returned_count_excludes_profile_block_dropped_by_budget(
     full = backend.recall("what is fact number 6", probe_id="P1")
     assert full.diagnostics["selected_indices"] == [0, 1]
     assert len(full.chunks) == 2
-    # Budget that fits the recall block alone but not the profile block.
+    # A budget that cannot hold both blocks whole: single items go,
+    # the blocks themselves do not vanish whole.
     recall_tokens = sab.token_count(full.chunks[1])
     assert sab.token_count(full.chunks[0]) > recall_tokens
     backend.budget_tokens = recall_tokens
     memory = backend.recall("what is fact number 6", probe_id="P2")
     diag = memory.diagnostics
-    # profile_items stays a pre-packing diagnostic, as emitted.
+    # profile_items / recall_items stay pre-packing diagnostics, as emitted.
     assert diag["profile_items"] == 5
     assert diag["recall_items"] == 2
-    assert diag["selected_indices"] == [1]
-    assert diag["returned_count"] == 2
-    assert memory.item_count == 2
-    assert memory.chunks == [full.chunks[1]]
+    assert memory.tokens <= recall_tokens
     assert memory.omitted_count >= 1
-    assert full.chunks[0] not in memory.text
+    delivered = sum(smb.count_memory_items(chunk) for chunk in memory.chunks)
+    assert diag["returned_count"] == delivered == memory.item_count
+    assert 0 < delivered < 7
 
 
 def test_recall_empty_memory_is_not_an_error(tmp_path: Path) -> None:
@@ -1033,3 +1033,26 @@ def test_local_server_exit_before_ready_fails(tmp_path: Path, monkeypatch) -> No
     with pytest.raises(SessionActionError, match="exited with code 1"):
         server.start()
     assert server.closed
+
+
+def test_over_budget_blocks_lose_items_not_whole_blocks() -> None:
+    from harness.supermemory_backend import fit_blocks_by_item
+    from harness.session_action_baselines import token_count
+
+    profile = "<supermemory-context>\nRecalled memory.\n\n[Memory Profile]\n" + "\n".join(
+        f"{i}. ◪ profile fact number {i} " + "x" * 40 for i in range(1, 6)
+    ) + "\n</supermemory-context>"
+    recall = "<supermemory-recall>\n◪ Recalled:\n" + "\n".join(
+        f"- ◪ recalled memory {i} " + "y" * 40 for i in range(1, 6)
+    ) + "\n</supermemory-recall>"
+    whole, dropped = fit_blocks_by_item([profile, recall], 10_000)
+    assert whole == [profile, recall] and dropped == 0
+    budget = token_count(profile + "\n\n" + recall) - 20
+    fitted, dropped = fit_blocks_by_item([profile, recall], budget)
+    assert dropped >= 1
+    assert len(fitted) == 2
+    assert token_count("\n\n".join(fitted)) <= budget
+    assert "recalled memory 1 " in fitted[1]
+    assert "recalled memory 5 " not in fitted[1]
+    assert fitted[0] == profile
+    assert fitted[1].startswith("<supermemory-recall>") and fitted[1].endswith("</supermemory-recall>")

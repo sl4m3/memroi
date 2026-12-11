@@ -306,13 +306,15 @@ def test_ingest_inserts_each_record_in_order_then_flushes_once():
     assert guard.calls == 2
 
 
-def test_recall_asks_context_with_the_shared_budget_and_the_goal():
+def test_recall_asks_context_with_the_shared_budget_and_no_chats():
+    # Default user path (README u.context(...) and the OpenAI patch):
+    # no chats, so the probe goal is not sent.
     backend, client = make_backend(budget_tokens=4096)
     memory = backend.recall("Update the deploy script")
     call = client.calls[-1]
     assert call[0] == "context"
     assert call[2] == 4096
-    assert call[3] == [{"role": "user", "content": "Update the deploy script"}]
+    assert call[3] == []
     assert memory.text == client.context_text
     assert memory.item_count == 1 and memory.tokens == sab.token_count(memory.text)
     assert memory.diagnostics["clipped_to_budget"] is False
@@ -657,6 +659,8 @@ def test_sdk_client_speaks_the_documented_endpoints(monkeypatch):
         {"role": "user", "content": "fix #12 & ship?"}
     ]
     assert set(context.url.params) == {"max_token_size", "chats_str"}
+    client.context(uid, max_token_size=4096, chats=[])
+    assert set(requests[4].url.params) == {"max_token_size"}
     assert all(r.headers["authorization"] == "Bearer root-token" for r in requests)
 
 

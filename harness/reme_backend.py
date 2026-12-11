@@ -1002,7 +1002,7 @@ class RemeBackend:
             "autoMemoryEnabled": bool(memory_enabled),
             "searchLimit": REME_PLUGIN_SEARCH_LIMIT,
             "recallMinScore": 0.0,
-            "requestTimeoutMs": 20000,
+            "requestTimeoutMs": 10000,
             "backgroundTimeoutMs": 3600000,
             "autoMemoryInterval": REME_PLUGIN_AUTO_MEMORY_INTERVAL,
             "shutdownTimeoutMs": 5000,
