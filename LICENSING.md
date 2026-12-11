@@ -1,11 +1,12 @@
-# Licensing — MemROI v0.2
+# Licensing — MemROI
 
 | Layer | License |
 |---|---|
 | `harness/`, `tools/` | Apache-2.0 (`LICENSE`) |
 | Documentation, `rubric.json` files | CC BY 4.0 |
-| Real corpus `data/memory-lifecycle-2026-11-22/corpus.json` | CC BY 4.0 |
-| Synthetic `examples/mini-15-rounds/{corpus.json,rubric.json}` | CC0 1.0 |
+| Configuration `configs/` | Apache-2.0 (`LICENSE`) |
+| Real corpus `data/memory-lifecycle-2026-11-22/corpus.json` and its derived `sessions.json` | CC BY 4.0 |
+| Synthetic `examples/mini-15-rounds/{corpus.json,sessions.json,rubric.json}` | CC0 1.0 |
 
 Code uses Apache-2.0: an OSI/FSF-approved license with an explicit patent
 grant. MPL-2.0 is an acceptable alternative but is not adopted here. Variants
