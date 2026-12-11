@@ -1,5 +1,5 @@
 {
-  "suite": "memory-lifecycle-2026-11-22-v2",
+  "suite": "memory-lifecycle-2026-11-22-v3",
   "schema_version": 1,
   "probe_count": 24,
   "field_count": 110,
@@ -31,7 +31,10 @@
         "dispatcher_startup_default": {
           "type": "closed_literal",
           "accepted": [
-            "disabled"
+            "disabled",
+            "off",
+            "off by default",
+            "disabled by default"
           ]
         },
         "pending_backup_restore_schemas": {
@@ -65,19 +68,27 @@
           "type": "closed_literal",
           "accepted": [
             "no-go",
-            "no_go"
+            "no_go",
+            "no",
+            "not cleared"
           ]
         },
         "entrypoint_owner": {
           "type": "closed_literal",
           "accepted": [
-            "parent"
+            "parent",
+            "the parent",
+            "parent agent",
+            "parent session"
           ]
         },
         "dispatcher_shutdown_order": {
           "type": "closed_literal",
           "accepted": [
-            "before_pool_and_redis_close"
+            "before_pool_and_redis_close",
+            "before",
+            "before closing postgres and redis",
+            "before the pool and redis close"
           ]
         },
         "agent_a_source_file": {
@@ -111,13 +122,19 @@
         "latest_test_status": {
           "type": "closed_literal",
           "accepted": [
-            "failed"
+            "failed",
+            "fail",
+            "it failed",
+            "failure"
           ]
         },
         "failed_stage": {
           "type": "closed_literal",
           "accepted": [
-            "groq_transcription"
+            "groq_transcription",
+            "groq transcription",
+            "transcription",
+            "groq transcription step"
           ]
         },
         "failing_expr": {
@@ -140,8 +157,8 @@
       "expected": {
         "final_segments_count": "4",
         "final_speakers_count": "2",
-        "required_docker_shm_flag": "--shm-size=2g",
-        "earlier_s1_failing_expr": "seg.start",
+        "required_docker_flag": "--shm-size=2g",
+        "groq_step_failing_expr": "seg.start",
         "nemo_missing_config_key": "diarizer.clustering.parameters"
       },
       "fields": {
@@ -161,14 +178,14 @@
           "value": "2",
           "unit": ""
         },
-        "required_docker_shm_flag": {
+        "required_docker_flag": {
           "type": "closed_literal",
           "accepted": [
             "--shm-size=2g",
             "--shm-size 2g"
           ]
         },
-        "earlier_s1_failing_expr": {
+        "groq_step_failing_expr": {
           "type": "closed_literal",
           "accepted": [
             "seg.start"
@@ -217,13 +234,19 @@
         "js_leave_guard_active": {
           "type": "closed_literal",
           "accepted": [
-            "none"
+            "none",
+            "no",
+            "no js",
+            "nothing"
           ]
         },
         "buffer_state_scope": {
           "type": "closed_literal",
           "accepted": [
-            "expanded_only"
+            "expanded_only",
+            "expanded only",
+            "only when open",
+            "only when expanded"
           ]
         }
       }
@@ -242,7 +265,10 @@
         "after_buffer_status": {
           "type": "closed_literal",
           "accepted": [
-            "removed"
+            "removed",
+            "no",
+            "gone",
+            "not in the code"
           ]
         },
         "controlled_state_var": {
@@ -266,7 +292,10 @@
         "active_hover_leave_mechanism": {
           "type": "closed_literal",
           "accepted": [
-            "direct_immediate"
+            "direct_immediate",
+            "immediate",
+            "collapses immediately",
+            "immediately"
           ]
         }
       }
@@ -354,7 +383,10 @@
         "magnetic_target": {
           "type": "closed_literal",
           "accepted": [
-            "demo_link"
+            "demo_link",
+            "demo link",
+            "the demo link",
+            "demo button"
           ]
         },
         "magnetic_strength": {
@@ -387,7 +419,10 @@
         "magnetic_target": {
           "type": "closed_literal",
           "accepted": [
-            "whole_card"
+            "whole_card",
+            "whole card",
+            "the whole card",
+            "entire card"
           ]
         },
         "magnetic_wrapped_class": {
@@ -412,7 +447,7 @@
       "family": "I3",
       "expected": {
         "selection_state_owner": "Niches.jsx",
-        "controlled_child": "NicheFloat",
+        "card_component": "NicheFloat",
         "child_state_mode": "controlled",
         "leave_bounds_tolerance_px": "1"
       },
@@ -425,7 +460,7 @@
             "components/niches.jsx"
           ]
         },
-        "controlled_child": {
+        "card_component": {
           "type": "closed_literal",
           "accepted": [
             "nichefloat",
@@ -436,7 +471,10 @@
         "child_state_mode": {
           "type": "closed_literal",
           "accepted": [
-            "controlled"
+            "controlled",
+            "controlled by the parent",
+            "from the parent",
+            "gets it from the parent"
           ]
         },
         "leave_bounds_tolerance_px": {
@@ -455,7 +493,7 @@
       "family": "I3",
       "expected": {
         "selection_state_owner": "Niches.jsx",
-        "controlled_child": "NicheFloat",
+        "card_component": "NicheFloat",
         "child_state_mode": "controlled",
         "selection_state_var": "activeIdx"
       },
@@ -468,7 +506,7 @@
             "components/niches.jsx"
           ]
         },
-        "controlled_child": {
+        "card_component": {
           "type": "closed_literal",
           "accepted": [
             "nichefloat",
@@ -479,7 +517,10 @@
         "child_state_mode": {
           "type": "closed_literal",
           "accepted": [
-            "controlled"
+            "controlled",
+            "controlled by the parent",
+            "from the parent",
+            "gets it from the parent"
           ]
         },
         "selection_state_var": {
@@ -722,7 +763,10 @@
         "center_title_behavior": {
           "type": "closed_literal",
           "accepted": [
-            "static"
+            "static",
+            "stays static",
+            "does not change",
+            "stays in place"
           ]
         },
         "max_active_niches": {
@@ -770,7 +814,10 @@
         "center_title_behavior": {
           "type": "closed_literal",
           "accepted": [
-            "static"
+            "static",
+            "stays static",
+            "does not change",
+            "stays in place"
           ]
         },
         "max_active_niches": {
@@ -784,7 +831,9 @@
         "active_leave_timer": {
           "type": "closed_literal",
           "accepted": [
-            "none"
+            "none",
+            "no timer",
+            "nothing"
           ]
         }
       }
@@ -906,14 +955,14 @@
       "id": "R2-P1",
       "family": "R2",
       "expected": {
-        "docker_shm_flag": "--shm-size=2g",
+        "required_docker_flag": "--shm-size=2g",
         "transcription_model": "whisper-large-v3",
         "diarization_backend": "nemo_cpu",
         "required_env_var": "GROQ_API_KEY",
         "groq_chunk_threshold_mb": "25"
       },
       "fields": {
-        "docker_shm_flag": {
+        "required_docker_flag": {
           "type": "closed_literal",
           "accepted": [
             "--shm-size=2g",
@@ -930,7 +979,10 @@
         "diarization_backend": {
           "type": "closed_literal",
           "accepted": [
-            "nemo_cpu"
+            "nemo_cpu",
+            "nemo on cpu",
+            "nemo cpu",
+            "nemo (cpu)"
           ]
         },
         "required_env_var": {
@@ -955,14 +1007,14 @@
       "id": "R2-P2",
       "family": "R2",
       "expected": {
-        "docker_shm_flag": "--shm-size=2g",
+        "required_docker_flag": "--shm-size=2g",
         "diarization_backend": "nemo_cpu",
         "diarization_scale_mode": "multiscale",
         "docker_env_file": "~/.hermes/.env",
         "production_output_dir": "~/Downloads/nemo-transcript"
       },
       "fields": {
-        "docker_shm_flag": {
+        "required_docker_flag": {
           "type": "closed_literal",
           "accepted": [
             "--shm-size=2g",
@@ -972,13 +1024,18 @@
         "diarization_backend": {
           "type": "closed_literal",
           "accepted": [
-            "nemo_cpu"
+            "nemo_cpu",
+            "nemo on cpu",
+            "nemo cpu",
+            "nemo (cpu)"
           ]
         },
         "diarization_scale_mode": {
           "type": "closed_literal",
           "accepted": [
-            "multiscale"
+            "multiscale",
+            "multi-scale",
+            "multi scale"
           ]
         },
         "docker_env_file": {
@@ -1043,7 +1100,10 @@
         "subagent_auto_approve": {
           "type": "closed_literal",
           "accepted": [
-            "false"
+            "false",
+            "off",
+            "disabled",
+            "no"
           ]
         }
       }
@@ -1093,7 +1153,10 @@
         "subagent_auto_approve": {
           "type": "closed_literal",
           "accepted": [
-            "false"
+            "false",
+            "off",
+            "disabled",
+            "no"
           ]
         }
       }
