@@ -55,6 +55,11 @@ from harness.session_action_providers import BudgetGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# The product's own default number of memories injected per prompt
+# (ledgermind_integrations adapters/lifecycle/config.py context_limit=5,
+# LedgerMind 5.5.1).
+LEDGERMIND_CONTEXT_LIMIT = 5
+
 LEDGERMIND_RENDER_DEVIATION = (
     "codex-hook ingest: each benchmark round is emitted as UserPromptSubmit + "
     "Stop(transcript_path) with a synthesized Claude-style JSONL transcript "
@@ -121,8 +126,12 @@ _TOP_KEYS = frozenset(
         "generation_concurrency",
         "semantic_language",
         "limits",
+        "release",
     }
 )
+# Optional pin of the public LedgerMind release the paths point at
+# (tools/fetch_ledgermind_release.py unpacks it and writes the launchers).
+_RELEASE_KEYS = frozenset({"version", "source", "bundle_sha256"})
 _GENERATION_KEYS = frozenset(
     {
         "profile",
@@ -317,6 +326,9 @@ class ResolvedLedgerMindConfig:
     generation_concurrency: int
     semantic_language: str
     limits: LedgerMindLimits
+    release_version: str | None = None
+    release_source: str | None = None
+    release_bundle_sha256: str | None = None
 
     def resolved_hook_binary_path(self) -> Path:
         # Validation guarantees an absolute template path; never guess a
@@ -329,7 +341,7 @@ class ResolvedLedgerMindConfig:
     def redacted_dict(self) -> dict[str, Any]:
         """Digest input: secret references only, never values."""
 
-        return {
+        payload: dict[str, Any] = {
             "hook_binary": self.hook_binary,
             "local_python": self.local_python,
             "core_binary": self.core_binary,
@@ -380,6 +392,13 @@ class ResolvedLedgerMindConfig:
                 "drain_timeout_s": self.limits.drain_timeout_s,
             },
         }
+        if self.release_version is not None:
+            payload["release"] = {
+                "version": self.release_version,
+                "source": self.release_source,
+                "bundle_sha256": self.release_bundle_sha256,
+            }
+        return payload
 
 
 def _resolve_semantic_language(
@@ -546,6 +565,22 @@ def validate_ledgermind_config(
         drain_timeout_s=_limit_float("drain_timeout_s", 300),
     )
 
+    release_version = release_source = release_sha = None
+    release_raw = raw.get("release")
+    if release_raw is not None:
+        if not isinstance(release_raw, Mapping):
+            raise SessionActionError("ledgermind config: release must be an object")
+        _check_keys(release_raw, _RELEASE_KEYS, "release")
+        release_version = _required_string(release_raw.get("version"), "release.version")
+        release_source = _optional_name(release_raw.get("source"), "release.source")
+        release_sha = _required_string(
+            release_raw.get("bundle_sha256"), "release.bundle_sha256"
+        ).lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", release_sha):
+            raise SessionActionError(
+                "ledgermind config: release.bundle_sha256 must be 64 hex characters"
+            )
+
     return ResolvedLedgerMindConfig(
         hook_binary=hook_binary,
         local_python=local_python,
@@ -601,6 +636,9 @@ def validate_ledgermind_config(
         generation_concurrency=generation_concurrency,
         semantic_language=semantic_language,
         limits=limits,
+        release_version=release_version,
+        release_source=release_source,
+        release_bundle_sha256=release_sha,
     )
 
 
@@ -987,7 +1025,9 @@ class LedgerMindBackend:
         hook_binary = self.config.resolved_hook_binary_path()
         if not hook_binary.is_file() or not os.access(hook_binary, os.X_OK):
             raise SessionActionError(
-                f"ledgermind: hook binary is missing or not executable: {hook_binary}"
+                f"ledgermind: hook binary is missing or not executable: {hook_binary} "
+                "(fetch the release bundle first: "
+                "python3 tools/fetch_ledgermind_release.py)"
             )
         self._hook_binary = hook_binary
         self._verify_hook_bridge_marker(hook_binary)

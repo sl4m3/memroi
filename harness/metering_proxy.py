@@ -133,6 +133,9 @@ class MeteringProxy:
         embedded: bool = False,
         normalize_embedding_encoding_format: bool = False,
         normalize_tool_choice: bool = False,
+        reasoning_effort: str | None = None,
+        reasoning_style: str = "flat",
+        upstream_rerank_url: str | None = None,
     ) -> None:
         if not upstream_llm_base_url.strip():
             raise ValueError("metering proxy: upstream LLM base_url is required")
@@ -199,6 +202,28 @@ class MeteringProxy:
         # rejects: only "auto" is supported for tool_choice); runner /
         # ledgermind / reme routes keep byte-for-byte bodies.
         self._normalize_tool_choice = bool(normalize_tool_choice)
+        # One memory reasoning effort for every arm (provider.json
+        # ``memory_reasoning_effort``). When set, every LLM request on
+        # this route carries exactly that effort in the provider's own
+        # style (flat ``reasoning_effort`` or OpenRouter's nested
+        # ``reasoning.effort``); any effort the memory product sent on
+        # its own is replaced, and the ledger row records both.
+        if reasoning_style not in {"flat", "nested_openrouter"}:
+            raise ValueError(
+                f"metering proxy: unknown reasoning_style {reasoning_style!r}"
+            )
+        self._reasoning_effort = (
+            str(reasoning_effort).strip() if reasoning_effort else None
+        ) or None
+        self._reasoning_style = reasoning_style
+        # Optional rerank leg: a Cohere-compatible ``/rerank`` endpoint
+        # on the host (the reranker service the operator runs). Only
+        # routes whose product ships a reranker opt in; containers
+        # cannot reach host loopback directly, so the call goes through
+        # this hop. No tokens or cost are metered for it.
+        self._upstream_rerank = (
+            upstream_rerank_url.rstrip("/") if upstream_rerank_url else None
+        )
         self._route_name: str | None = None
         self._gateway_container_base_url: str | None = None
         self._gateway_host_base_url: str | None = None
@@ -213,6 +238,7 @@ class MeteringProxy:
             "embedding_tokens": 0,
             "embedding_cost_usd": 0.0,
             "embedding_estimated_token_calls": 0,
+            "rerank_calls": 0,
             "rejected_stream_calls": 0,
             "rejected_auth_calls": 0,
             "last_activity_ts": None,
@@ -322,6 +348,8 @@ class MeteringProxy:
                     row.get("cached_tokens") or 0
                 )
                 self._counters["llm_cost_usd"] += float(row.get("cost_usd") or 0.0)
+            elif row.get("kind") == "rerank" and row.get("upstream_status") == 200:
+                self._counters["rerank_calls"] += 1
             elif row.get("kind") == "embedding" and row.get("upstream_status") == 200:
                 self._counters["embedding_calls"] += 1
                 self._counters["embedding_tokens"] += int(row.get("prompt_tokens") or 0)
@@ -356,6 +384,8 @@ class MeteringProxy:
             kind = "llm"
         elif path.endswith("/embeddings"):
             kind = "embedding"
+        elif path.endswith("/rerank") and self._upstream_rerank is not None:
+            kind = "rerank"
         else:
             self._send_json(handler, 404, b'{"error":{"message":"not found"}}')
             return
@@ -476,6 +506,26 @@ class MeteringProxy:
             ).encode("utf-8")
             tool_choice_rewritten = True
 
+        reasoning_effort_original: str | None = None
+        if kind == "llm" and self._reasoning_effort is not None:
+            previous = request_body.get("reasoning_effort")
+            if previous is None and isinstance(request_body.get("reasoning"), Mapping):
+                previous = request_body["reasoning"].get("effort")
+            if previous is not None:
+                reasoning_effort_original = str(previous)[:64]
+            request_body = {
+                key: value
+                for key, value in request_body.items()
+                if key not in {"reasoning_effort", "reasoning"}
+            }
+            if self._reasoning_style == "nested_openrouter":
+                request_body["reasoning"] = {"effort": self._reasoning_effort}
+            else:
+                request_body["reasoning_effort"] = self._reasoning_effort
+            raw = json.dumps(
+                request_body, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+
         if kind == "llm" and self._limiter is not None:
             # Shared provider quota gate: every LLM HTTP attempt —
             # including service-side retries, which arrive as new
@@ -485,19 +535,20 @@ class MeteringProxy:
             # bucket lock) until RPM/TPM tokens are available.
             self._limiter.acquire(_estimate_request_tokens(request_body))
 
+        upstream_headers = {"Content-Type": "application/json"}
         if kind == "llm":
             upstream_url = f"{self._upstream_llm}/chat/completions"
-            upstream_key = self._llm_api_key
+            upstream_headers["Authorization"] = f"Bearer {self._llm_api_key}"
+        elif kind == "rerank":
+            assert self._upstream_rerank is not None
+            upstream_url = self._upstream_rerank
         else:
             upstream_url = f"{self._upstream_embedding}/embeddings"
-            upstream_key = self._embedding_api_key
+            upstream_headers["Authorization"] = f"Bearer {self._embedding_api_key}"
         upstream_request = urllib.request.Request(
             upstream_url,
             data=raw,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {upstream_key}",
-            },
+            headers=upstream_headers,
             method="POST",
         )
         status = 0
@@ -543,11 +594,22 @@ class MeteringProxy:
         }
         if encoding_format_rewritten:
             row["encoding_format_rewritten"] = True
+        if kind == "llm" and self._reasoning_effort is not None:
+            row["reasoning_effort"] = self._reasoning_effort
+            row["reasoning_effort_original"] = reasoning_effort_original
         try:
             parsed = json.loads(response_body) if response_body else {}
         except (ValueError, UnicodeDecodeError):
             parsed = {}
-        if status == 200 and isinstance(parsed, dict):
+        if kind == "rerank":
+            if status == 200 and isinstance(parsed, dict):
+                results = parsed.get("results")
+                if isinstance(results, list):
+                    row["rerank_results"] = len(results)
+            documents = request_body.get("documents")
+            if isinstance(documents, list):
+                row["rerank_documents"] = len(documents)
+        elif status == 200 and isinstance(parsed, dict):
             usage = parsed.get("usage")
             if isinstance(usage, Mapping):
                 details = usage.get("prompt_tokens_details")

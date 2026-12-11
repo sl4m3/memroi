@@ -41,10 +41,9 @@ Phase-0 facts frozen here (hindsight plan gates G0'-G5, 2026-12-10):
   (the pinned plugin's product default: server-side synthesis over
   the bank, exactly as on the owner's machine with the plugin
   installed; retry4's ``recall`` probe was a non-default ablation,
-  superseded) and fork ``recallOptions`` widened to all fact types
-  (applied on the plugin's reflect-fallback recall path) — the
-  plugin default recalls observations only and misses world-only
-  facts. Seeding keeps ``autoInject="none"`` (replay without a live
+  superseded) with ``recallOptions`` left at the plugin defaults.
+  The reflect answer is injected whole, as the plugin delivers it,
+  and is clipped only at the shared injection budget. Seeding keeps ``autoInject="none"`` (replay without a live
   agent; the plugin strips injected memory on retain).
 - barrier receipts are the plugin cursor op ids checked by
   per-operation status (retain/batch_retain completed AND
@@ -104,9 +103,11 @@ from harness.codex_transcript import (
 from harness.mem0_oss_backend import MemoryBackendError, split_rounds
 from harness.run_retention import KEEP_STORE_DEFAULT
 from harness.session_action_baselines import (
+    _TOOL_RE as _BUDGET_TOKEN_RE,
     MemoryContext,
     SessionActionError,
     pack_complete_context,
+    token_count,
 )
 from harness.session_action_providers import BudgetGuard
 
@@ -192,9 +193,11 @@ HINDSIGHT_RENDER_DEVIATION = (
     "(resolveAutoInject default reflect; writeTools defaults true), "
     "exactly as on the owner's machine with the plugin installed; "
     "retry4's recall probe was a non-default ablation, superseded "
-    "as the canonical mode (recallOptions still apply on the "
-    "plugin's reflect-fallback recall path, whose "
-    "unavailable-synthesis lead the chunker already strips); "
+    "as the canonical mode (recallOptions stay at the plugin "
+    "defaults; the reflect answer is injected whole and clipped "
+    "only at the shared injection budget; the reflect-fallback "
+    "recall path's unavailable-synthesis lead is stripped and its "
+    "items are packed whole with no harness top_k cap); "
     "seeding keeps autoInject=none with autoSeed/gitIngest/"
     "codebaseSurvey off — in the fork there is no pre-existing git "
     "history or past sessions to import, importing past "
@@ -325,7 +328,11 @@ _EMBEDDING_KEYS = frozenset(
         "api_key_token_file",
     }
 )
-_RERANKER_KEYS = frozenset({"provider"})
+_RERANKER_KEYS = frozenset({"provider", "endpoint", "model"})
+# Reranker providers the arm accepts: "cohere" is the product's own
+# Cohere-compatible reranker client pointed at the operator's reranker
+# service; "rrf" (fusion only, no reranker) is kept for ablations.
+_RERANKER_PROVIDERS = frozenset({"cohere", "rrf"})
 _LIMITS_KEYS = frozenset(
     {
         "max_rounds_per_probe",
@@ -540,6 +547,8 @@ class ResolvedHindsightConfig:
     embedding_api_key_token_file: str | None
     reranker_provider: str
     limits: HindsightLimits
+    reranker_endpoint: str | None = None
+    reranker_model: str | None = None
 
     def resolved_entrypoint_path(self, key: str) -> Path:
         return Path(self.plugin_root).expanduser() / self.entrypoints[key]
@@ -604,7 +613,11 @@ class ResolvedHindsightConfig:
                 "api_key_env": self.embedding_api_key_env,
                 "api_key_token_file": self.embedding_api_key_token_file,
             },
-            "reranker": {"provider": self.reranker_provider},
+            "reranker": {
+                "provider": self.reranker_provider,
+                "endpoint": self.reranker_endpoint,
+                "model": self.reranker_model,
+            },
             "limits": {
                 "max_rounds_per_probe": self.limits.max_rounds_per_probe,
                 "max_rounds_per_run": self.limits.max_rounds_per_run,
@@ -760,10 +773,24 @@ def validate_hindsight_config(
     reranker = _section(raw, "reranker")
     _check_keys(reranker, _RERANKER_KEYS, "reranker")
     reranker_provider = _required_string(reranker.get("provider"), "reranker.provider")
-    if reranker_provider != "rrf":
+    if reranker_provider not in _RERANKER_PROVIDERS:
         raise SessionActionError(
-            "hindsight config: reranker.provider must be 'rrf' (a local "
-            "reranker model would be a second model copy in the contour)"
+            "hindsight config: reranker.provider must be 'cohere' (the "
+            "product's Cohere-compatible reranker client pointed at the "
+            "operator's reranker service) or 'rrf'"
+        )
+    reranker_endpoint = reranker.get("endpoint")
+    reranker_model = reranker.get("model")
+    if reranker_provider == "cohere":
+        reranker_endpoint = _required_string(reranker_endpoint, "reranker.endpoint")
+        if not re.match(r"^https?://[^\s/]+(/\S*)?$", reranker_endpoint):
+            raise SessionActionError(
+                "hindsight config: reranker.endpoint must be an http(s) URL"
+            )
+        reranker_model = _required_string(reranker_model, "reranker.model")
+    elif reranker_endpoint is not None or reranker_model is not None:
+        raise SessionActionError(
+            "hindsight config: reranker.endpoint/model apply only to provider 'cohere'"
         )
 
     limits_raw = _section(raw, "limits")
@@ -832,6 +859,8 @@ def validate_hindsight_config(
         embedding_api_key_env=emb_key_env,
         embedding_api_key_token_file=emb_key_file,
         reranker_provider=reranker_provider,
+        reranker_endpoint=reranker_endpoint,
+        reranker_model=reranker_model,
         limits=limits,
     )
 
@@ -896,6 +925,38 @@ def _chunk_hindsight_recall(inner: str) -> list[str]:
     if current:
         chunks.append(" ".join(current).strip())
     return [chunk for chunk in chunks if chunk]
+
+
+def _reflect_answer_text(inner: str) -> str:
+    """Reflect synthesis as the plugin injects it (lead notes stripped)."""
+
+    lines = (inner or "").strip().splitlines()
+    while lines and (
+        not lines[0].strip()
+        or lines[0].startswith("(These memories were recalled")
+        or lines[0].startswith("(Hindsight's synthesis was unavailable")
+    ):
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
+def _clip_to_budget(text: str, budget_tokens: int) -> tuple[str, int, bool]:
+    """Cut ``text`` at the shared benchmark token budget (whole when it fits)."""
+
+    if budget_tokens <= 0:
+        raise SessionActionError("memory injection budget must be positive")
+    if not text:
+        return "", 0, False
+    size = token_count(text)
+    if size <= budget_tokens:
+        return text, size, False
+    end = 0
+    for count, match in enumerate(_BUDGET_TOKEN_RE.finditer(text), start=1):
+        end = match.end()
+        if count >= budget_tokens:
+            break
+    clipped = text[:end].rstrip()
+    return clipped, token_count(clipped), True
 
 
 def _extract_additional_context(result: Mapping[str, Any]) -> str:
@@ -1200,11 +1261,7 @@ class HindsightBackend:
             "logLevel": "debug",
         }
         if fork:
-            cfg["recallOptions"] = {
-                "types": ["world", "observation", "experience"],
-                "budget": "mid",
-                "max_tokens": 8192,
-            }
+            # recallOptions stay the plugin defaults (no override).
             # Latency accommodation only (see _FORK_REFLECT_TIMEOUT_MS
             # and HINDSIGHT_RENDER_DEVIATION): the pinned default
             # 15s cannot cover server-side reflect iterations over a
@@ -2502,20 +2559,36 @@ class HindsightBackend:
                 f"{probe_label}: {type(exc).__name__}: {exc}"
             )
             raise
-        chunks_all = _chunk_hindsight_recall(inner)
-        returned_count = len(chunks_all)
-        truncated_by_top_k = max(0, len(chunks_all) - self.top_k)
-        chunks = chunks_all[: self.top_k]
-        packed_text, tokens, truncated, omitted, selected = pack_complete_context(
-            chunks, self.budget_tokens
-        )
-        omitted_total = int(omitted) + int(truncated_by_top_k)
+        reflect_ok = "reflect_failed" not in new_events
+        if reflect_ok:
+            # The plugin injects reflect's synthesized answer as one
+            # block; it is delivered whole, cut only at the shared
+            # injection budget.
+            whole = _reflect_answer_text(inner)
+            chunks = [whole] if whole else []
+            returned_count = len(chunks)
+            omitted_total = 0
+            packed_text, tokens, clipped = _clip_to_budget(whole, self.budget_tokens)
+            selected = [0] if chunks else []
+            chunks = [packed_text] if chunks else []
+        else:
+            # Plugin recall fallback: every item the plugin injects is
+            # delivered (no top_k cap), whole items within the budget.
+            clipped = False
+            chunks = _chunk_hindsight_recall(inner)
+            returned_count = len(chunks)
+            packed_text, tokens, truncated, omitted, selected = pack_complete_context(
+                chunks, self.budget_tokens
+            )
+            omitted_total = int(omitted)
         diagnostics: dict[str, Any] = {
             "backend": self.name,
             "deviation": HINDSIGHT_RENDER_DEVIATION,
             "probe_read_path": "plugin_hook_fork_recall_only",
-            "context_limit": self.top_k,
+            "context_limit": None,
             "returned_count": returned_count,
+            "reflect_delivered_whole": reflect_ok,
+            "reflect_clipped_to_budget": clipped,
             "selected_indices": selected,
             "omitted_count": omitted_total,
             "hook_failures": self._stats.hook_failures,

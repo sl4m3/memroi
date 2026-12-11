@@ -775,8 +775,9 @@ def test_prepare_seed_plugin_config(tmp_path, monkeypatch):
     seed_cfg = json.loads(
         (backend._seed_home / "reme" / "config.json").read_text(encoding="utf-8")
     )
-    assert seed_cfg["searchLimit"] == 8
-    assert seed_cfg["autoMemoryInterval"] == 1
+    # Plugin defaults (reme_config.DEFAULTS), not benchmark-tuned values.
+    assert seed_cfg["searchLimit"] == rb.REME_PLUGIN_SEARCH_LIMIT == 5
+    assert seed_cfg["autoMemoryInterval"] == rb.REME_PLUGIN_AUTO_MEMORY_INTERVAL == 5
     assert seed_cfg["timezone"] == "UTC"
     assert seed_cfg["autoMemoryEnabled"] is True
     assert seed_cfg["autoRecall"] is True
@@ -958,7 +959,7 @@ def test_probe_fork_recall_parses_and_truncates(tmp_path, monkeypatch):
     )
     assert fork_cfg["autoMemoryEnabled"] is False
     assert fork_cfg["autoRecall"] is True
-    assert fork_cfg["searchLimit"] == 2
+    assert fork_cfg["searchLimit"] == rb.REME_PLUGIN_SEARCH_LIMIT
 
     records = read_records(record_path)
     fork_session = "E2-P1-" + backend.run_token + "-fork"
@@ -1294,3 +1295,87 @@ def test_transcript_uses_real_source_times_not_run_clock(tmp_path, monkeypatch):
     assert max(stamps) < day2 + 3600.0  # never the benchmark run's clock
     # Second round's user prompt (index 1; the system row is not rendered).
     assert any(abs(stamp - (day2 + 60.0)) < 1.0 for stamp in stamps)
+
+
+def test_transcript_day_uses_history_floor_across_midnight(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    hook = write_fake_hook(tmp_path)
+    backend, _s, _r, _c = make_backend(tmp_path, monkeypatch, hook)
+    backend._ts_base = datetime(2026, 7, 1, 22, 17, 39, tzinfo=timezone.utc).timestamp()
+    backend._ts_tick = 3.0
+    backend._history_floor = datetime(
+        2026, 7, 2, 1, 33, 55, tzinfo=timezone.utc
+    ).timestamp()
+    # The tick-based formula would still say 2026-07-01; the real
+    # (corpus-timestamped) last row is already past midnight.
+    assert backend._transcript_day() == "2026-07-02"
+
+
+def test_transcript_day_falls_back_to_tick_without_history_floor(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    hook = write_fake_hook(tmp_path)
+    backend, _s, _r, _c = make_backend(tmp_path, monkeypatch, hook)
+    backend._ts_base = datetime(2026, 7, 1, 22, 17, 39, tzinfo=timezone.utc).timestamp()
+    backend._ts_tick = 3.0
+    backend._history_floor = None
+    assert backend._transcript_day() == "2026-07-01"
+
+
+# ---------------------------------------------------------------------------
+# Auto Dream (plugin execute_dream at each probe barrier)
+# ---------------------------------------------------------------------------
+
+FAKE_REME_CONFIG = """
+def load_config():
+    return {"timezone": "UTC"}
+"""
+
+FAKE_REME_RUNTIME = """
+import json, os
+
+async def execute_dream(config, *, date="", hint=None, origin="manual", scheduled_at=""):
+    with open(os.environ["FAKE_REME_DREAM_LOG"], "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"date": date, "origin": origin,
+                                 "scheduled_at": scheduled_at,
+                                 "home": os.environ.get("CODEX_HOME")}) + "\\n")
+    return "dreamed"
+"""
+
+
+def _plugin_layout(tmp_path: Path) -> Path:
+    plugin = tmp_path / "plugin"
+    (plugin / "hooks").mkdir(parents=True)
+    hook = plugin / "hooks" / "fake_auto_memory.py"
+    hook.write_text(FAKE_HOOK_BODY, encoding="utf-8")
+    (plugin / "reme_config.py").write_text(FAKE_REME_CONFIG, encoding="utf-8")
+    (plugin / "reme_runtime.py").write_text(FAKE_REME_RUNTIME, encoding="utf-8")
+    return hook
+
+
+def test_auto_dream_runs_plugin_execute_dream_at_barrier(tmp_path, monkeypatch):
+    hook = _plugin_layout(tmp_path)
+    dream_log = tmp_path / "dreams.jsonl"
+    monkeypatch.setenv("FAKE_REME_DREAM_LOG", str(dream_log))
+    backend, _server, _rec, _counters = make_backend(tmp_path, monkeypatch, hook)
+    backend.ingest_rounds([complete_segment("E2-r1")])
+    backend.ingest_rounds([complete_segment("E2-r2")])
+    runs = [json.loads(line) for line in dream_log.read_text().splitlines()]
+    assert len(runs) == 2
+    assert all(run["origin"] == "scheduled" for run in runs)
+    assert runs[0]["date"] == backend._transcript_day()
+    assert runs[0]["scheduled_at"] != runs[1]["scheduled_at"]
+    assert runs[0]["home"] == str(backend._seed_home)
+    stats = backend.stats()
+    assert stats["dream_runs"] == 2
+    assert stats["dream_failures"] == 0
+
+
+def test_auto_dream_failure_is_counted_not_fatal(tmp_path, monkeypatch):
+    hook = write_fake_hook(tmp_path)  # no plugin modules next to it
+    backend, _server, _rec, _counters = make_backend(tmp_path, monkeypatch, hook)
+    backend.ingest_rounds([complete_segment("E2-r1")])
+    stats = backend.stats()
+    assert stats["dream_runs"] == 1
+    assert stats["dream_failures"] == 1

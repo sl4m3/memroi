@@ -9,7 +9,7 @@ development set, not a held-out test set.
 | Property | Value |
 |---|---|
 | Original file digest (SHA-256, not published) | `1fd4d52163294f166fd481569bb6ab3f5654852ad0e3bdace72f74ce6158934f` |
-| Published derivative file digest | `bc1cc2b8cda1289e37103520b1618e42d5f4121ddf226b7f9b27b11129aebf4c` |
+| Published derivative file digest | `92252708ab0ae7b11d6878d5a5f64589a920370e6d58997c80ea6f26e2b01e68` |
 | Scenarios | 12 |
 | Probes | 24 |
 | Checked fields | 110 |
@@ -30,7 +30,7 @@ replacement and the hashes derived from it; see `REDACTION.md`.
 The archived pilot's `artifact-digests.json` and `summary.json` pin the
 **original corpus** (`1fd4d521…`). The corpus in
 `data/memory-lifecycle-2026-11-22/corpus.json` is the **derivative**
-(`bc1cc2b8…`). Byte-level comparison between the two sets will therefore
+(`92252708…`). Byte-level comparison between the two sets will therefore
 fail by design; this is recorded rather than hidden. The pilot is evidence
 that the protocol was run once, not a leaderboard on the published corpus.
 
