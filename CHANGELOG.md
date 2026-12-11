@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **ReMe runs at its shipped max_tokens:** the ReMe arm now asks the model
+  with ReMe's own `max_tokens=65536` instead of our 16384. In the
+  ledgermind-reme run one extraction call in the E1 family stopped at
+  16384 tokens (`finish_reason=length`), ReMe stored nothing from those
+  turns and E1-P1 got an empty recall. The per-shard proxy timeout rises
+  from 180 s to 900 s so a full-length reply is not cut either, and the
+  barrier floor from 600 s to 1200 s. Metering proxies now count
+  `llm_length_truncated` and `llm_upstream_failures`; ReMe reports them as
+  `extraction_length_truncated` / `extraction_upstream_failures`, and a
+  length cut below ReMe's shipped cap fails the barrier loudly instead of
+  probing an incomplete store.
+
 - **No benchmark injection cap for memory arms:** the shared 4096-token
   injection budget no longer applies to memory systems. Each one injects
   what it delivers under its own developer limits, and a memory without

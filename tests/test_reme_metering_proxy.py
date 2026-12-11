@@ -35,6 +35,8 @@ class FakeUpstream(BaseHTTPRequestHandler):
     seen_paths: list[str] = []
     embedding_usage: dict | None = None
     hang_s: float = 0.0
+    finish_reason: str = "stop"
+    status: int = 200
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
@@ -48,7 +50,12 @@ class FakeUpstream(BaseHTTPRequestHandler):
             time.sleep(type(self).hang_s)
         if self.path.endswith("/chat/completions"):
             payload = {
-                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "choices": [
+                    {
+                        "message": {"content": "ok"},
+                        "finish_reason": type(self).finish_reason,
+                    }
+                ],
                 "usage": {
                     "prompt_tokens": 1000,
                     "completion_tokens": 100,
@@ -67,7 +74,7 @@ class FakeUpstream(BaseHTTPRequestHandler):
             if type(self).embedding_usage is not None:
                 payload["usage"] = type(self).embedding_usage
         body = json.dumps(payload).encode()
-        self.send_response(200)
+        self.send_response(type(self).status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -80,12 +87,16 @@ def upstream():
     FakeUpstream.seen_paths = []
     FakeUpstream.embedding_usage = None
     FakeUpstream.hang_s = 0.0
+    FakeUpstream.finish_reason = "stop"
+    FakeUpstream.status = 200
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstream)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server
     FakeUpstream.hang_s = 0.0
+    FakeUpstream.finish_reason = "stop"
+    FakeUpstream.status = 200
     server.shutdown()
     server.server_close()
 
@@ -154,6 +165,35 @@ def test_llm_call_is_metered_at_provider_rates(proxy):
     assert REAL_LLM_KEY not in ledger_text
     assert DUMMY_KEY not in ledger_text
     assert '"hi"' not in ledger_text
+
+
+def test_length_cut_and_upstream_failure_are_counted(proxy):
+    payload = {"model": "muse-ember-1.1", "messages": [{"role": "user", "content": "hi"}]}
+    status, _ = _post(proxy, "/v1/chat/completions", payload)
+    assert status == 200
+    snap = proxy.snapshot()
+    assert snap["llm_length_truncated"] == 0
+    assert snap["llm_upstream_failures"] == 0
+
+    FakeUpstream.finish_reason = "length"
+    status, _ = _post(proxy, "/v1/chat/completions", payload)
+    assert status == 200
+    snap = proxy.snapshot()
+    assert snap["llm_calls"] == 2
+    assert snap["llm_length_truncated"] == 1
+    assert _ledger_rows(proxy)[-1]["finish_reason"] == "length"
+
+    FakeUpstream.status = 500
+    status, _ = _post(proxy, "/v1/chat/completions", payload)
+    assert status == 500
+    snap = proxy.snapshot()
+    assert snap["llm_calls"] == 2
+    assert snap["llm_upstream_failures"] == 1
+
+    # Client-side rejections are not upstream failures.
+    _post(proxy, "/v1/chat/completions", payload, key="wrong-key")
+    _post(proxy, "/v1/chat/completions", {**payload, "stream": True})
+    assert proxy.snapshot()["llm_upstream_failures"] == 1
 
 
 def test_embedding_call_costs_zero_and_tokens_estimated_without_usage(proxy):
@@ -464,6 +504,7 @@ def test_hanging_upstream_times_out_instead_of_hanging(tmp_path, upstream):
         assert len(rows) == 1
         assert rows[0]["upstream_status"] == 0
         assert meter.snapshot()["llm_calls"] == 0
+        assert meter.snapshot()["llm_upstream_failures"] == 1
     finally:
         meter.stop()
 

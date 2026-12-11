@@ -74,6 +74,8 @@ def bump_counters(n_turns):
     cur["embedding_calls"] = int(cur.get("embedding_calls", 0)) + int(n_turns)
     cur["embedding_tokens"] = int(cur.get("embedding_tokens", 0)) + 20 * int(n_turns)
     cur["embedding_cost_usd"] = 0.0
+    if os.environ.get("FAKE_REME_LENGTH_CUT"):
+        cur["llm_length_truncated"] = int(cur.get("llm_length_truncated", 0)) + 1
     p.write_text(json.dumps(cur))
 
 def flush(home, cfg, session_id):
@@ -197,6 +199,8 @@ class FakeProxy:
             "llm_completion_tokens": int(data.get("llm_completion_tokens", 0)),
             "llm_cached_tokens": int(data.get("llm_cached_tokens", 0)),
             "llm_cost_usd": float(data.get("llm_cost_usd", 0.0)),
+            "llm_length_truncated": int(data.get("llm_length_truncated", 0)),
+            "llm_upstream_failures": int(data.get("llm_upstream_failures", 0)),
             "embedding_calls": int(data.get("embedding_calls", 0)),
             "embedding_tokens": int(data.get("embedding_tokens", 0)),
             "embedding_cost_usd": 0.0,
@@ -397,7 +401,12 @@ class FakeHookRunner:
         return (0, "{}", "")
 
 
-def resolved_config(hook_path: Path, *, limits_patch: dict | None = None):
+def resolved_config(
+    hook_path: Path,
+    *,
+    limits_patch: dict | None = None,
+    llm_patch: dict | None = None,
+):
     raw = json.loads((ROOT / "configs" / "reme.json").read_text(encoding="utf-8"))
     raw["plugin"]["root"] = str(hook_path.parent)
     raw["plugin"]["hook_script"] = str(hook_path)
@@ -416,6 +425,11 @@ def resolved_config(hook_path: Path, *, limits_patch: dict | None = None):
     )
     if limits_patch:
         raw["limits"].update(limits_patch)
+    for key, value in (llm_patch or {}).items():
+        if value is None:
+            raw["llm"].pop(key, None)  # exercise the config default
+        else:
+            raw["llm"][key] = value
     return rb.validate_reme_config(
         raw, run_base_url="https://api.meta.ai/v1", run_model="muse-ember-1.1"
     )
@@ -443,6 +457,7 @@ def make_backend(
     limits_patch: dict | None = None,
     clock: FakeClock | None = None,
     hook_runner=None,
+    llm_patch: dict | None = None,
 ):
     record_path = tmp_path / "hook-records.jsonl"
     counter_path = tmp_path / "proxy-counters.json"
@@ -454,10 +469,11 @@ def make_backend(
     monkeypatch.delenv("FAKE_REME_NOFLUSH", raising=False)
     monkeypatch.delenv("FAKE_REME_NOCOUNTERS", raising=False)
     monkeypatch.delenv("FAKE_REME_CONTEXT", raising=False)
+    monkeypatch.delenv("FAKE_REME_LENGTH_CUT", raising=False)
     if server is None:
         server = FakeServer(counter_path)
     backend = rb.RemeBackend(
-        resolved_config(hook, limits_patch=limits_patch),
+        resolved_config(hook, limits_patch=limits_patch, llm_patch=llm_patch),
         scenario_id="E2",
         workdir=tmp_path / "work",
         budget_tokens=4096,
@@ -912,6 +928,36 @@ def test_barrier_metered_zero_fails_loud(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_REME_NOCOUNTERS", "1")
     with pytest.raises(MemoryBackendError, match="metered zero"):
         backend.ingest_rounds([complete_segment("E2-r1")])
+
+
+def test_shipped_config_uses_reme_factory_max_tokens(tmp_path):
+    raw = json.loads((ROOT / "configs" / "reme.json").read_text(encoding="utf-8"))
+    assert raw["llm"]["max_tokens"] == rb.REME_FACTORY_MAX_TOKENS == 65536
+    hook = write_fake_hook(tmp_path)
+    cfg = resolved_config(hook, llm_patch={"max_tokens": None})
+    assert cfg.llm_max_tokens == rb.REME_FACTORY_MAX_TOKENS
+
+
+def test_barrier_length_cut_below_factory_cap_fails_loud(tmp_path, monkeypatch):
+    hook = write_fake_hook(tmp_path)
+    backend, _s, _r, _c = make_backend(
+        tmp_path, monkeypatch, hook, llm_patch={"max_tokens": 16384}
+    )
+    monkeypatch.setenv("FAKE_REME_LENGTH_CUT", "1")
+    with pytest.raises(MemoryBackendError, match="cut at harness max_tokens=16384"):
+        backend.ingest_rounds([complete_segment("E2-r1")])
+
+
+def test_barrier_length_cut_at_factory_cap_is_recorded(tmp_path, monkeypatch):
+    # At ReMe's shipped cap a cut reply is product behaviour: the run
+    # goes on and the cut is visible in the memory stats.
+    hook = write_fake_hook(tmp_path)
+    backend, _s, _r, _c = make_backend(tmp_path, monkeypatch, hook)
+    monkeypatch.setenv("FAKE_REME_LENGTH_CUT", "1")
+    before = backend.stats()
+    backend.ingest_rounds([complete_segment("E2-r1")])
+    assert backend.stats()["extraction_length_truncated"] == 1
+    assert backend.stats_delta(before)["extraction_length_truncated"] == 1
 
 
 def test_stats_delta_sums_to_cumulative(tmp_path, monkeypatch):

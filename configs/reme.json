@@ -21,7 +21,7 @@
     "model": null,
     "base_url": null,
     "temperature": 0.0,
-    "max_tokens": 16384,
+    "max_tokens": 65536,
     "api_key_env": "MODEL_API_KEY",
     "api_key_token_file": null
   },
@@ -38,7 +38,7 @@
     "hook_timeout_s": 125,
     "capture_timeout_s": 30,
     "async_timeout_s": 3600,
-    "barrier_timeout_s": 600,
+    "barrier_timeout_s": 1200,
     "poll_interval_s": 1.0,
     "settle_s": 15,
     "startup_timeout_s": 180
