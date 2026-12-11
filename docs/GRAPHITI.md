@@ -25,6 +25,16 @@ silently.
   OpenAI-compatible endpoint that is not api.openai.com the factory
   picks `OpenAIGenericClient` (`structured_output_mode: json_schema`),
   temperature unset, `max_tokens` 4096: the server defaults.
+- Cross-encoder: for `provider="openai"` the server's
+  `CrossEncoderFactory` returns graphiti-core's `OpenAIRerankerClient`
+  pointed at the same metering proxy (core default model
+  `gpt-4.1-mini` while its config model is unset; this adapter pins
+  the client's model to the run model). The RRF paths used here —
+  `add_episode` candidate search and `search`/`search_nodes` — never
+  call its `rank()`, so no reranker calls are made or metered and the
+  local BGE fallback weights are never downloaded. Startup asserts
+  this client type, so a factory-default change fails loud instead of
+  silently downloading BGE.
 - Entity types: the ten listed in the server's `config/config.yaml`
   (Preference, Requirement, Procedure, Location, Event, Organization,
   Document, Topic, Person, Object), built by the server's
@@ -35,12 +45,15 @@ silently.
   `update_communities=false`. Contradicting facts are invalidated inside
   `add_episode` (Graphiti's temporal edges); there is no separate
   reflection step.
-- Reads: the server's documented agent workflow (`docs/cursor_rules.md`:
-  search nodes, then facts): `search_memory_facts`
-  (`EDGE_HYBRID_SEARCH_RRF`, 10 facts) plus `search_nodes`
-  (`NODE_HYBRID_SEARCH_RRF`, 10 nodes), rendered in graphiti-core's
-  context-string layout (facts with `valid_at`/`invalid_at`, then
-  entities) and packed whole into the shared 4096-token budget.
+- Reads: facts first, then nodes — `search_memory_facts`
+  (`EDGE_HYBRID_SEARCH_RRF`, 10 facts, the tool default) plus
+  `search_nodes` (`NODE_HYBRID_SEARCH_RRF`, 10 nodes, tool default; no
+  node-label/type filter is set). Rendering is per item in
+  graphiti-core's key layout — `FACT` lines (`fact`/`valid_at`/
+  `invalid_at`), then `ENTITY` lines (`entity_name`/`summary`) — under
+  the core's FACTS/ENTITIES preamble only: no EPISODES/COMMUNITIES
+  sections and no core context-string section headers. Whole items
+  are packed into the shared 4096-token budget, never cut mid-item.
 - `SEMAPHORE_LIMIT` 10 (server default) as `max_coroutines`.
 
 ## Where the benchmark differs from a live MCP session
@@ -56,8 +69,9 @@ silently.
 - One FalkorDB graph per scenario family (`memroi-<run>-<scenario>`).
 - Every LLM and embedding call goes through a memroi metering proxy
   (one gateway route per family) for exact cost and the run-wide rate
-  limit; the shared `memory_reasoning_effort` is applied there when the
-  proxy supports it.
+  limit; the shared `memory_reasoning_effort` is applied there in the
+  provider's own style (`reasoning_style` derived from the resolved
+  base_url).
 
 ## Running it
 

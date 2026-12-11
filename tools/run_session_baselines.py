@@ -5399,10 +5399,19 @@ def _load_graphiti_overlay(
             "LLM/embedder/cross-encoder clients built by the server's own "
             "factories; an OpenAI-compatible non-OpenAI endpoint selects "
             "OpenAIGenericClient (structured_output_mode json_schema), as in the server",
+            "cross-encoder: CrossEncoderFactory with provider=openai returns "
+            "OpenAIRerankerClient (base_url = the family metering proxy; core "
+            "default model gpt-4.1-mini, pinned here to the run model); it is "
+            "never called on the RRF paths used (add_episode candidate search, "
+            "search/search_nodes), so no reranker calls are made and no BGE "
+            "weights are downloaded; startup asserts this client type",
             "probe read = search_memory_facts (EDGE_HYBRID_SEARCH_RRF, max_facts 10) "
-            "+ search_nodes (NODE_HYBRID_SEARCH_RRF, max_nodes 10), rendered in "
-            "graphiti-core's context-string layout, packed whole into the shared "
-            "memory budget",
+            "then search_nodes (NODE_HYBRID_SEARCH_RRF, max_nodes 10, no "
+            "node-label/type filter set), rendered per item in graphiti-core's "
+            "key layout (FACT fact/valid_at/invalid_at lines, then ENTITY "
+            "entity_name/summary lines; FACTS/ENTITIES preamble only — no "
+            "EPISODES/COMMUNITIES sections, no core section headers), packed "
+            "whole into the shared memory budget",
             "communities: not built (MCP add_memory default update_communities=false; "
             "the server's search tools never read communities)",
             "embeddings via the family metering route to the local Nemotron "
@@ -5448,15 +5457,9 @@ def _make_graphiti_family_meter(
         # graphiti-core's OpenAIEmbedder uses the OpenAI SDK default
         # (base64); the local Nemotron endpoint accepts float only.
         "normalize_embedding_encoding_format": True,
+        "reasoning_effort": config.get("memory_reasoning_effort"),
+        "reasoning_style": reasoning_style(resolved.llm_base_url),
     }
-    effort = config.get("memory_reasoning_effort")
-    if effort is not None:
-        try:
-            names = set(inspect.signature(MeteringProxy).parameters)
-        except (TypeError, ValueError):
-            names = set()
-        if "reasoning_effort" in names:
-            kwargs["reasoning_effort"] = str(effort)
     proxy = MeteringProxy(**kwargs)
     if gateway is not None:
         gateway.register_route(route, proxy)

@@ -28,15 +28,20 @@ from a pinned checkout wherever the server has code for it:
   default), no ``previous_episode_uuids`` (core picks the context
   episodes itself). ``reference_time`` is the real recorded time of
   the round (shared benchmark setting; the tool accepts it).
-- **Reads** follow the server's documented agent workflow
-  (``docs/cursor_rules.md``: "search nodes ... search facts too"): one
-  ``search_memory_facts`` (``Graphiti.search`` -> EDGE_HYBRID_SEARCH_RRF,
-  tool default ``max_facts=10``) plus one ``search_nodes``
-  (``Graphiti.search_`` with NODE_HYBRID_SEARCH_RRF, tool default
-  ``max_nodes=10``). The result is rendered in graphiti-core's own
-  context layout (``search_helpers.search_results_to_context_string``:
-  FACTS with valid/invalid dates, then ENTITIES) and packed into the
-  shared memory budget item by item, in rank order, never cut mid-item.
+- **Reads** run facts first, then nodes (the code's actual order, not
+  the ``docs/cursor_rules.md`` "search nodes ... search facts too"
+  workflow order): one ``search_memory_facts`` (``Graphiti.search`` ->
+  EDGE_HYBRID_SEARCH_RRF, tool default ``max_facts=10``) plus one
+  ``search_nodes`` (``Graphiti.search_`` with NODE_HYBRID_SEARCH_RRF,
+  tool default ``max_nodes=10``; no node-label/type filter is set --
+  the tool default). Rendering is per item in graphiti-core's key
+  layout, not ``search_results_to_context_string`` output: ``FACT``
+  lines (``fact``/``valid_at``/``invalid_at`` JSON), then ``ENTITY``
+  lines (``entity_name``/``summary``), under the FACTS/ENTITIES
+  preamble copied from core only -- no EPISODES/COMMUNITIES sections
+  and no core context-string section headers. Whole items are packed
+  into the shared memory budget (4096 tokens canonical), in rank
+  order, never cut mid-item.
 
 Deviations from a live MCP session, all forced by the benchmark:
 
@@ -563,7 +568,9 @@ def group_id_for(run_token: str, scenario_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Recall rendering (graphiti-core search_results_to_context_string layout)
+# Recall rendering (per item, graphiti-core key layout; not its full
+# search_results_to_context_string output: no EPISODES/COMMUNITIES
+# sections, no core section headers)
 # ---------------------------------------------------------------------------
 
 _CONTEXT_HEADER = (
@@ -753,6 +760,30 @@ class LiveGraphitiClient:
         llm_client = factories.LLMClientFactory.create(llm_cfg)
         embedder = factories.EmbedderFactory.create(emb_cfg)
         cross_encoder = factories.CrossEncoderFactory.create(llm_cfg, emb_cfg)
+        # Cross-encoder disclosure (docs/GRAPHITI.md): with
+        # provider="openai" the server factory returns graphiti-core's
+        # OpenAIRerankerClient (base_url = this family's metering
+        # proxy; core default model gpt-4.1-mini while config.model is
+        # unset). The RRF paths used here (add_episode candidate
+        # search, search/search_nodes) never call its rank(), so no
+        # reranker traffic exists and no local BGE weights are
+        # downloaded. The factory has no cross-encoder model parameter,
+        # so pin the client's config model to the run model and fail
+        # loud if the factory default ever returns another client type
+        # (e.g. the BGE fallback).
+        from graphiti_core.cross_encoder.openai_reranker_client import (
+            OpenAIRerankerClient,
+        )
+
+        if not isinstance(cross_encoder, OpenAIRerankerClient):
+            raise SessionActionError(
+                "graphiti: CrossEncoderFactory did not return an "
+                f"OpenAIRerankerClient (got {type(cross_encoder).__name__}); "
+                "refusing to start because a different cross-encoder "
+                "(e.g. the local BGE fallback) would change downloads "
+                "and cost silently"
+            )
+        cross_encoder.config.model = resolved.llm_model
 
         from graphiti_core import Graphiti
         from graphiti_core.driver.falkordb_driver import FalkorDriver

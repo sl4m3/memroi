@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from harness import graphiti_backend as gb  # noqa: E402
 from harness import ledgermind_backend as lmb  # noqa: E402
 from harness import mem0_oss_backend as mob  # noqa: E402
 from harness import reme_backend as rb  # noqa: E402
@@ -207,6 +208,13 @@ def _resolved_ledgermind():
         run_base_url=ORIGINAL_UPSTREAM,
         run_model="muse-ember-1.1",
         run_language="en",
+    )
+
+
+def _resolved_graphiti(llm_base_url: str):
+    raw = json.loads((ROOT / "configs" / "graphiti.json").read_text(encoding="utf-8"))
+    return gb.validate_graphiti_config(
+        raw, run_base_url=llm_base_url, run_model="muse-ember-1.1"
     )
 
 
@@ -560,6 +568,63 @@ def test_ledgermind_core_route_applies_the_one_memory_reasoning_effort(
         assert FakeUpstream.seen_bodies[-1]["reasoning_effort"] == "minimal"
     finally:
         gateway.stop()
+
+
+def test_graphiti_family_meter_derives_reasoning_style_from_resolved_base_url(
+    tmp_path, upstream
+):
+    # F1: the graphiti family meter passes the one memory reasoning
+    # effort and reasoning_style(resolved.llm_base_url) to its
+    # MeteringProxy, like the mem0/ledgermind-core routes above. The
+    # openrouter case fixes the style at construction from the resolved
+    # URL; the upstream pointer is then repointed at the local fake so
+    # no real egress happens.
+    local_base = f"http://127.0.0.1:{upstream.server_address[1]}/v1"
+    cases = [
+        (local_base, "flat"),
+        ("https://openrouter.ai/api/v1", "nested_openrouter"),
+    ]
+    for llm_base_url, expected_style in cases:
+        registered: dict = {}
+
+        class _FakeGateway:
+            @staticmethod
+            def register_route(name, proxy):
+                registered[name] = proxy
+
+        config = {
+            "out_dir": str(tmp_path),
+            "name": "egress-test",
+            "memory_reasoning_effort": "minimal",
+            "_graphiti_config": _resolved_graphiti(llm_base_url),
+        }
+        proxy = runner._make_graphiti_family_meter(
+            config,
+            "scenario-1",
+            llm_key="llm-key-for-test-only",
+            embedding_key="embedding-key-for-test-only",
+            limiter=None,
+            gateway=_FakeGateway(),
+        )
+        assert registered == {"graphiti-scenario-1": proxy}
+        proxy._upstream_llm = local_base  # keep egress local (nested case)
+        gateway = GatewayProxy({"graphiti-scenario-1": proxy})
+        gateway.start()
+        try:
+            status, _body = _post_url(
+                f"{gateway.host_route_url('graphiti-scenario-1')}/chat/completions",
+                str(proxy.client_api_key),
+            )
+            assert status == 200
+            seen = FakeUpstream.seen_bodies[-1]
+            if expected_style == "nested_openrouter":
+                assert seen["reasoning"] == {"effort": "minimal"}
+                assert "reasoning_effort" not in seen
+            else:
+                assert seen["reasoning_effort"] == "minimal"
+                assert "reasoning" not in seen
+        finally:
+            gateway.stop()
 
 
 def test_ledgermind_generation_inherits_the_memory_reasoning_effort():
