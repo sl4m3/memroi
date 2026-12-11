@@ -42,7 +42,6 @@ from typing import Any
 from harness.memobase_backend import (
     MEMOBASE_SERVER_VERSION,
     ResolvedMemobaseConfig,
-    proxy_supports_reasoning_effort,
     resolve_secret,
 )
 from harness.metering_proxy import GatewayProxy, MeteringProxy
@@ -235,9 +234,9 @@ class MemobaseServer:
             # encoding_format="float" itself.
             "normalize_embedding_encoding_format": False,
         }
-        # One memory_reasoning_effort for every memory LLM call, where
-        # the shared proxy supports it (shared-settings change, PR #8).
-        if cfg.reasoning_effort and proxy_supports_reasoning_effort(self._proxy_cls):
+        # One memory_reasoning_effort for every memory LLM call: the
+        # shared MeteringProxy accepts it as a constructor option.
+        if cfg.reasoning_effort:
             kwargs["reasoning_effort"] = cfg.reasoning_effort
             self.reasoning_effort_applied = True
         return self._proxy_cls(**kwargs)

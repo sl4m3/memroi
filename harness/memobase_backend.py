@@ -53,7 +53,6 @@ the assistant's text reply only. ``system`` messages are not sent.
 from __future__ import annotations
 
 import importlib.metadata
-import inspect
 import json
 import re
 import threading
@@ -137,8 +136,17 @@ _PLACEHOLDER_RE = re.compile(r"<[^>]+>")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _TOP_KEYS = frozenset(
-    {"schema_version", "image", "database", "redis", "sdk", "service", "llm",
-     "embedding", "limits"}
+    {
+        "schema_version",
+        "image",
+        "database",
+        "redis",
+        "sdk",
+        "service",
+        "llm",
+        "embedding",
+        "limits",
+    }
 )
 _IMAGE_KEYS = frozenset({"name", "tag", "digest"})
 _SDK_KEYS = frozenset({"package", "version", "wheel_sha256"})
@@ -348,7 +356,9 @@ def validate_memobase_config(
     service = _section(raw, "service")
     _check_keys(service, _SERVICE_KEYS, "service")
     port = _positive_int(service.get("port", 8000), "service.port")
-    project_id = _string(service.get("project_id", "memobase_dev"), "service.project_id")
+    project_id = _string(
+        service.get("project_id", "memobase_dev"), "service.project_id"
+    )
 
     llm = _section(raw, "llm")
     _check_keys(llm, _LLM_KEYS, "llm")
@@ -597,7 +607,9 @@ class SdkMemobaseClient:
         return self._client.get_user(user_id, no_get=True)
 
     def insert(self, user_id: str, messages: list[dict[str, str]]) -> str:
-        return str(self._user(user_id).insert(self._chat_blob(messages=messages), sync=True))
+        return str(
+            self._user(user_id).insert(self._chat_blob(messages=messages), sync=True)
+        )
 
     def flush(self, user_id: str) -> None:
         self._user(user_id).flush(sync=True)
@@ -962,8 +974,11 @@ class MemobaseBackend:
                 key: getattr(s, key)
                 for key in s.__dataclass_fields__  # type: ignore[attr-defined]
             }
-        for key in ("insert_duration_ms_max", "flush_duration_ms_max",
-                    "context_duration_ms_max"):
+        for key in (
+            "insert_duration_ms_max",
+            "flush_duration_ms_max",
+            "context_duration_ms_max",
+        ):
             row[key] = round(float(row[key]), 3)
         row["scenario_id"] = self.scenario_id
         row["error"] = (
@@ -986,16 +1001,3 @@ class MemobaseBackend:
         if isinstance(delta.get("extraction_cost_usd"), float):
             delta["extraction_cost_usd"] = round(delta["extraction_cost_usd"], 10)
         return delta
-
-
-def proxy_supports_reasoning_effort(proxy_cls: Any) -> bool:
-    """Whether ``MeteringProxy`` can set one reasoning effort per route.
-
-    The option arrives with the shared-settings change (PR #8); on a
-    proxy without it the memobase route forwards bodies unchanged.
-    """
-
-    try:
-        return "reasoning_effort" in inspect.signature(proxy_cls).parameters
-    except (TypeError, ValueError):
-        return False

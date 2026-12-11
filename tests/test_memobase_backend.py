@@ -368,12 +368,18 @@ def test_settle_books_route_spend_into_the_guard_telescopically():
     lock = threading.Lock()
     guard = BudgetGuard(max_calls=100, budget_cap_usd=0.0)
     a, client_a = make_backend(
-        scenario_id="a", guard=guard, proxy_snapshot=proxy.snapshot,
-        run_counter=counter, run_lock=lock,
+        scenario_id="a",
+        guard=guard,
+        proxy_snapshot=proxy.snapshot,
+        run_counter=counter,
+        run_lock=lock,
     )
     b, client_b = make_backend(
-        scenario_id="b", guard=guard, proxy_snapshot=proxy.snapshot,
-        run_counter=counter, run_lock=lock,
+        scenario_id="b",
+        guard=guard,
+        proxy_snapshot=proxy.snapshot,
+        run_counter=counter,
+        run_lock=lock,
     )
     client_a.on_flush = lambda: proxy.meter(3, cost=0.03)
     client_b.on_flush = lambda: proxy.meter(2, cost=0.02)
@@ -418,11 +424,6 @@ def test_stats_delta_and_close():
     assert delta["flush_calls"] == 1
     backend.close()
     assert client.closed is True
-
-
-def test_proxy_reasoning_effort_detection():
-    assert mbb.proxy_supports_reasoning_effort(FakeProxyWithEffort) is True
-    assert mbb.proxy_supports_reasoning_effort(FakeProxy) is False
 
 
 # ---------------------------------------------------------------------------
@@ -489,8 +490,10 @@ def test_server_starts_the_upstream_stack_locally_and_cleans_up(tmp_path, monkey
     server, docker, preflight = make_server(tmp_path, monkeypatch)
     server.start()
     runs = [c for c in docker.calls if c[:2] == ["docker", "run"]]
-    images = [c[-1] if "redis-server" not in c else c[c.index("redis-server") - 1]
-              for c in runs]
+    images = [
+        c[-1] if "redis-server" not in c else c[c.index("redis-server") - 1]
+        for c in runs
+    ]
     assert images[0].startswith("pgvector/pgvector:pg17@sha256:")
     assert images[1].startswith("redis:7.4@sha256:")
     assert images[2].startswith("ghcr.io/memodb-io/memobase:0.0.42@sha256:")
@@ -502,8 +505,11 @@ def test_server_starts_the_upstream_stack_locally_and_cleans_up(tmp_path, monkey
     assert preflight[0]["dimensions"] == 2048
     assert preflight[0]["encoding_format"] == "float"
     # env files: 0600, proxy URL and dummy key only, no upstream secrets
-    api_env = next(v for k, v in docker.env_snapshots.items()
-                   if k.endswith(".env") and "mb-api" in k)
+    api_env = next(
+        v
+        for k, v in docker.env_snapshots.items()
+        if k.endswith(".env") and "mb-api" in k
+    )
     assert "MEMOBASE_LLM_BASE_URL=http://host.docker.internal:9999/v1" in api_env
     assert "MEMOBASE_LLM_API_KEY=dummy-client-key" in api_env
     assert "MEMOBASE_BEST_LLM_MODEL=run-model" in api_env
@@ -513,37 +519,46 @@ def test_server_starts_the_upstream_stack_locally_and_cleans_up(tmp_path, monkey
     assert "memobase.dev" not in api_env  # never the cloud
     keys = {line.split("=", 1)[0] for line in api_env.splitlines() if line}
     assert {k for k in keys if k.startswith("MEMOBASE_")} == {
-        "MEMOBASE_LLM_STYLE", "MEMOBASE_LLM_BASE_URL", "MEMOBASE_LLM_API_KEY",
-        "MEMOBASE_BEST_LLM_MODEL", "MEMOBASE_THINKING_LLM_MODEL",
-        "MEMOBASE_EMBEDDING_PROVIDER", "MEMOBASE_EMBEDDING_BASE_URL",
-        "MEMOBASE_EMBEDDING_API_KEY", "MEMOBASE_EMBEDDING_MODEL",
+        "MEMOBASE_LLM_STYLE",
+        "MEMOBASE_LLM_BASE_URL",
+        "MEMOBASE_LLM_API_KEY",
+        "MEMOBASE_BEST_LLM_MODEL",
+        "MEMOBASE_THINKING_LLM_MODEL",
+        "MEMOBASE_EMBEDDING_PROVIDER",
+        "MEMOBASE_EMBEDDING_BASE_URL",
+        "MEMOBASE_EMBEDDING_API_KEY",
+        "MEMOBASE_EMBEDDING_MODEL",
         "MEMOBASE_EMBEDDING_DIM",
     }
-    assert all(v == "0o600" for k, v in docker.env_snapshots.items()
-               if k.endswith(":mode"))
+    assert all(
+        v == "0o600" for k, v in docker.env_snapshots.items() if k.endswith(":mode")
+    )
     proxy = server.proxy
     assert proxy.kwargs["llm_api_key"] == "real-upstream-key"
     assert proxy.kwargs["upstream_llm_base_url"] == "http://upstream.test/v1"
     assert proxy.started is True
     server.close()
     removed = [c[-1] for c in docker.calls if c[:3] == ["docker", "rm", "-f"]]
-    assert removed == ["memroi-mb-api-t0k3n", "memroi-mb-redis-t0k3n",
-                       "memroi-mb-db-t0k3n"]
+    assert removed == [
+        "memroi-mb-api-t0k3n",
+        "memroi-mb-redis-t0k3n",
+        "memroi-mb-db-t0k3n",
+    ]
     assert ["docker", "network", "rm", "memroi-mb-net-t0k3n"] in docker.calls
     assert not list((tmp_path / "work").glob("*.env"))
     assert proxy.stopped is True
 
 
-def test_server_passes_reasoning_effort_only_when_the_proxy_supports_it(
-    tmp_path, monkeypatch
-):
+def test_server_passes_reasoning_effort_to_the_proxy(tmp_path, monkeypatch):
     server, _docker, _ = make_server(tmp_path, monkeypatch, reasoning_effort="minimal")
     server.start()
-    assert "reasoning_effort" not in server.proxy.kwargs
-    assert server.reasoning_effort_applied is False
+    assert server.proxy.kwargs["reasoning_effort"] == "minimal"
+    assert server.reasoning_effort_applied is True
     server.close()
     server, _docker, _ = make_server(
-        tmp_path, monkeypatch, proxy_cls=FakeProxyWithEffort,
+        tmp_path,
+        monkeypatch,
+        proxy_cls=FakeProxyWithEffort,
         reasoning_effort="minimal",
     )
     server.start()
@@ -600,11 +615,13 @@ def test_sdk_client_speaks_the_documented_endpoints(monkeypatch):
         transport=httpx.MockTransport(handler),
     )
     uid = client.add_user()
-    client.insert(uid, [{"role": "user", "content": "hi",
-                         "created_at": "2026-11-20T08:01:00Z"}])
+    client.insert(
+        uid, [{"role": "user", "content": "hi", "created_at": "2026-11-20T08:01:00Z"}]
+    )
     client.flush(uid)
-    text = client.context(uid, max_token_size=4096,
-                          chats=[{"role": "user", "content": "fix #12 & ship?"}])
+    text = client.context(
+        uid, max_token_size=4096, chats=[{"role": "user", "content": "fix #12 & ship?"}]
+    )
     assert text == "<memory>ctx</memory>"
     insert, flush, context = requests[1], requests[2], requests[3]
     assert insert.url.params["wait_process"] in ("True", "true")
@@ -706,7 +723,9 @@ def _read_bundle(out_dir: Path, name: str, arm: str) -> dict:
         "metrics": json.loads((bundle / "metrics.json").read_text(encoding="utf-8")),
         "probes": [
             json.loads(line)
-            for line in (bundle / "probes.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in (bundle / "probes.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
             if line.strip()
         ],
     }
