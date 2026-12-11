@@ -138,7 +138,8 @@ def test_real_corpus_raw_history_fits_model_context_window(tmp_path: Path) -> No
             job["events"], context_budget_tokens=sab.DEFAULT_CONTEXT_BUDGET_TOKENS
         ).recall("query")
         peak = max(peak, memory.tokens)
-    assert peak == 209_665
+    # Includes each message's real recorded time ("time" field).
+    assert peak == 217_137
     assert peak < sab.DEFAULT_CONTEXT_BUDGET_TOKENS
 
 

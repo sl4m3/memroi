@@ -49,6 +49,7 @@ from harness.session_action_baselines import (  # noqa: E402
     iter_corpus_probes,
     load_json,
     probe_messages,
+    attach_source_timestamps,
     retrieval_query,
     run_action_probe,
     verify_action_bundle,
@@ -1093,7 +1094,12 @@ def build_jobs(
             probe.get("assertion_rubric") is None
         )
         derived = derived or is_derived
-        messages = probe_messages(scenario, probe_id)
+        # Real recorded times ride along with each message so memory
+        # plugins, raw history and FTS5 all see when things happened
+        # (not the wall clock of the benchmark run).
+        messages = attach_source_timestamps(
+            probe_messages(scenario, probe_id), scenario, corpus.get("sources")
+        )
         jobs.append(
             {
                 "probe_id": probe_id,

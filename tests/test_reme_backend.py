@@ -1261,3 +1261,36 @@ def test_close_kills_writer_only_when_queue_not_drained(tmp_path, monkeypatch):
     backend._pending_async = [handle]
     backend.close()
     assert handle.killed is True
+
+
+def _stamped(segment: dict, start: float) -> dict:
+    messages = [
+        {**message, "timestamp": start + 60.0 * index}
+        for index, message in enumerate(segment["messages"])
+    ]
+    return {**segment, "messages": messages}
+
+
+def test_transcript_uses_real_source_times_not_run_clock(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    hook = write_fake_hook(tmp_path)
+    backend, _s, _r, _c = make_backend(tmp_path, monkeypatch, hook)
+    day1 = 1782176775.0  # 2026-06-23, a real corpus source time
+    day2 = day1 + 3 * 24 * 3600.0
+    backend.ingest_rounds([_stamped(complete_segment("E2-r1"), day1)])
+    backend.ingest_rounds([_stamped(complete_segment("E2-r2"), day2)])
+    rows = [
+        json.loads(line)
+        for line in backend._transcript_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    stamps = [
+        datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
+        for row in rows
+    ]
+    assert stamps == sorted(stamps)
+    assert abs(stamps[0] - day1) < 1.0  # session_meta at the history's start
+    assert max(stamps) < day2 + 3600.0  # never the benchmark run's clock
+    # Second round's user prompt (index 1; the system row is not rendered).
+    assert any(abs(stamp - (day2 + 60.0)) < 1.0 for stamp in stamps)

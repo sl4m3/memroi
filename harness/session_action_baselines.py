@@ -1087,7 +1087,13 @@ _EVENT_KEYS = (
 
 
 def project_event(event: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: event[key] for key in _EVENT_KEYS if key in event}
+    projected = {key: event[key] for key in _EVENT_KEYS if key in event}
+    stamp = event.get("timestamp")
+    if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+        # Real recorded time of the message (see attach_source_timestamps);
+        # every arm sees the same time information as the memory plugins.
+        projected = {"time": iso_utc(stamp), **projected}
+    return projected
 
 
 class RawHistoryBackend:
@@ -1172,7 +1178,8 @@ class FTS5Backend:
         self.budget = budget
         self._conn = sqlite3.connect(":memory:")
         self._conn.execute(
-            "CREATE VIRTUAL TABLE docs USING fts5(content, role UNINDEXED, seq UNINDEXED)"
+            "CREATE VIRTUAL TABLE docs USING fts5("
+            "content, role UNINDEXED, seq UNINDEXED, time UNINDEXED)"
         )
         rows = []
         for seq, message in enumerate(messages):
@@ -1198,23 +1205,34 @@ class FTS5Backend:
                 content = " ".join(parts).strip()
             if not content:
                 continue
-            rows.append((content, str(message.get("role") or ""), seq))
+            stamp = message.get("timestamp")
+            when = (
+                iso_utc(stamp)
+                if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+                else ""
+            )
+            rows.append((content, str(message.get("role") or ""), seq, when))
         if rows:
             self._conn.executemany(
-                "INSERT INTO docs(content, role, seq) VALUES (?, ?, ?)", rows
+                "INSERT INTO docs(content, role, seq, time) VALUES (?, ?, ?, ?)", rows
             )
             self._conn.commit()
 
     def recall(self, query: str) -> MemoryContext:
         expression = fts5_expression(query)
-        rows: list[tuple[str, str, int]] = []
+        rows: list[tuple[str, str, int, str]] = []
         if expression:
             rows = self._conn.execute(
-                "SELECT content, role, seq FROM docs WHERE docs MATCH ? "
+                "SELECT content, role, seq, time FROM docs WHERE docs MATCH ? "
                 "ORDER BY bm25(docs) ASC, rowid DESC LIMIT ?",
                 (expression, self.top_k),
             ).fetchall()
-        numbered = [f"M{index}: {row[0]}" for index, row in enumerate(rows, start=1)]
+        # The record's real time is shown, never indexed (dates would skew
+        # BM25 toward date tokens).
+        numbered = [
+            f"M{index} [{row[3]}]: {row[0]}" if row[3] else f"M{index}: {row[0]}"
+            for index, row in enumerate(rows, start=1)
+        ]
         text, tokens, truncated, omitted, selected = pack_complete_context(
             numbered, self.budget, min_items=0
         )
@@ -1331,6 +1349,49 @@ def probe_messages(scenario: Mapping[str, Any], probe_id: str) -> list[dict[str,
             clean["tool_calls"] = scrubbed_calls
         messages.append(clean)
     return messages
+
+
+def iso_utc(epoch_seconds: float) -> str:
+    """Second-precision ISO-8601 UTC string for a source timestamp."""
+
+    from datetime import datetime, timezone
+
+    return (
+        datetime.fromtimestamp(float(epoch_seconds), tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def attach_source_timestamps(
+    messages: Sequence[Mapping[str, Any]],
+    scenario: Mapping[str, Any],
+    sources: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Attach each message's real recorded time from the corpus sources.
+
+    ``sessions.json`` messages carry no time; ``meta[i].source_key`` names
+    the corpus source row they were converted from, and that row carries
+    the original epoch ``timestamp``. The value is attached as
+    ``timestamp`` (epoch seconds, float) so every arm can see when a
+    message happened instead of a run-time clock. Messages whose source has
+    no timestamp are returned unchanged; nothing is invented.
+    """
+
+    meta = scenario.get("meta") or []
+    rows = sources if isinstance(sources, Mapping) else {}
+    result: list[dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        clean = dict(message)
+        item = meta[index] if index < len(meta) else None
+        key = str(item.get("source_key")) if isinstance(item, Mapping) else ""
+        source = rows.get(key) if key else None
+        value = source.get("timestamp") if isinstance(source, Mapping) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            clean["timestamp"] = float(value)
+        result.append(clean)
+    return result
 
 
 def prefix_events(
