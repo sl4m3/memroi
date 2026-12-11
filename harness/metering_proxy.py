@@ -234,6 +234,13 @@ class MeteringProxy:
             "llm_completion_tokens": 0,
             "llm_cached_tokens": 0,
             "llm_cost_usd": 0.0,
+            # finish_reason == "length": the reply was cut at the
+            # request's max_tokens (the memory got a truncated answer).
+            "llm_length_truncated": 0,
+            # LLM calls that reached no 200 answer: upstream error,
+            # connection failure or this proxy's own request timeout
+            # (auth/stream rejections are counted separately below).
+            "llm_upstream_failures": 0,
             "embedding_calls": 0,
             "embedding_tokens": 0,
             "embedding_cost_usd": 0.0,
@@ -348,6 +355,14 @@ class MeteringProxy:
                     row.get("cached_tokens") or 0
                 )
                 self._counters["llm_cost_usd"] += float(row.get("cost_usd") or 0.0)
+                if row.get("finish_reason") == "length":
+                    self._counters["llm_length_truncated"] += 1
+            elif (
+                row.get("kind") == "llm"
+                and not row.get("rejected_auth")
+                and not row.get("rejected_stream")
+            ):
+                self._counters["llm_upstream_failures"] += 1
             elif row.get("kind") == "rerank" and row.get("upstream_status") == 200:
                 self._counters["rerank_calls"] += 1
             elif row.get("kind") == "embedding" and row.get("upstream_status") == 200:

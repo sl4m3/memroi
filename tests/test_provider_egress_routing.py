@@ -378,11 +378,12 @@ def test_make_reme_server_factory_receives_limiter(tmp_path):
 
 
 def test_reme_shard_proxy_uses_finite_request_timeout(tmp_path, monkeypatch):
-    # Per-shard ReMe proxies get the bounded timeout justified by the
-    # perround1/2 latency distribution (max completed call 36.1s);
-    # runner/core proxies keep the 900s default (their helpers do not
-    # pass request_timeout_s).
-    assert REME_PROXY_REQUEST_TIMEOUT_S == 180.0
+    # Per-shard ReMe proxies get a bounded timeout sized so a reply at
+    # ReMe's shipped max_tokens=65536 (~520 s at the slowest observed
+    # ~127 tok/s) is never cut by the harness; it equals the 900s
+    # default the runner/core proxies keep.
+    assert REME_PROXY_REQUEST_TIMEOUT_S == 900.0
+    assert REME_PROXY_REQUEST_TIMEOUT_S >= rb.REME_FACTORY_MAX_TOKENS / 127.0
     monkeypatch.setenv("MODEL_API_KEY", RUNNER_KEY)
     token_file = tmp_path / "emb.token"
     token_file.write_text("emb-key-for-test\n", encoding="utf-8")
