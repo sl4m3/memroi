@@ -8,7 +8,8 @@ verdicts where present) and recomputes the score-bearing evaluations
 and metrics (see ``harness/bundle_audit.py`` for exactly which keys are
 re-derived; ``costs.cost_usd`` is not one of them). It exits 0 only when
 the probe set, evaluations and re-derived metrics all match, and never
-calls a provider.
+calls a provider. A bundle whose memory calls hit a warm provider cache
+gets a ``warn:`` line under its result (cost, not score: exit code unchanged).
 
 Usage::
 
@@ -73,10 +74,14 @@ def main(argv: list[str] | None = None) -> int:
                     f"ok   {bundle}: {result['probes_passed']}/{result['probes_total']}"
                     f" probes, {result['fields_correct']} fields correct"
                 )
+                for warning in result.get("cost_warnings") or []:
+                    print(f"     warn: {warning}")
             else:
                 print(f"FAIL {bundle}")
                 for error in result["errors"]:
                     print(f"     {error}")
+                for warning in result.get("cost_warnings") or []:
+                    print(f"     warn: {warning}")
     return 0 if all(item["ok"] for item in results.values()) else 1
 
 

@@ -22,6 +22,22 @@
   to arm end); before, only ReMe and mem0 reported cut or failed memory
   calls, so the same failures on these arms were invisible. ReMe also
   reports `extraction_rate_limited_retries`.
+- **Warm provider cache on memory calls is marked:** `run_summary` and
+  `tools/audit_bundle.py` now flag an arm whose metered memory calls left
+  fewer than 512 uncached input tokens per call on average, with at
+  least half of input tokens cached. Every memory
+  write carries transcript the run has not sent before, so only an earlier
+  run of the same arm can explain that: the provider keeps cached prefixes
+  across runs, and a per-run `prompt_cache_key` does not isolate them (v5
+  check: the mem0 agent's first call of E3-P2, under a fresh run key, came
+  back 2420 of 2431 tokens cached). The v5 mem0 rerun is the case that
+  showed it: 77 extraction calls, 97.7% of input cached, 237 uncached
+  tokens per call, memory $0.0147 against about $0.025 cold; other memory
+  arms leave 950 to 2400 uncached tokens per call. The summary table
+  marks such an arm's cost with `w` and drops its `raw_history`
+  comparison; the audit prints a `warn:` line and keeps the score verdict
+  and exit code as they were. LedgerMind is checked on its core gateway
+  money calls.
 
 - **No harness item cut for memory arms; Cognee proxy timeout = Cognee's own:**
   the Cognee, ReMe, LedgerMind and Honcho backends no longer cut recall to
