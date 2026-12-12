@@ -496,6 +496,9 @@ class LettaServer:
             # so an explicit effort from Letta/dream cannot leak through.
             reasoning_effort=self.reasoning_effort,
             reasoning_style=reasoning_style(cfg.llm_base_url),
+            # 429s here come from the benchmark's shared quota, not from
+            # what a real user would see: the hop waits and retries.
+            retry_rate_limited=True,
         )
         self.proxy_baseline0 = self.proxy.snapshot()
         if embedded:
