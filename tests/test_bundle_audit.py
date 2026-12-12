@@ -330,3 +330,70 @@ def test_cli_expands_run_directory_and_sets_exit_code(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out.count("ok   ") == 2
     assert audit_bundle.main([str(run_dir)]) == 1  # default data != mini digests
+
+
+def test_warm_memory_cache_is_a_cost_warning_not_a_score_failure(tmp_path, capsys):
+    run_dir = _run(tmp_path, ["no_memory", "raw_history"])
+    metrics_path = run_dir / "no_memory" / "metrics.json"
+    metrics = json.loads(metrics_path.read_text("utf-8"))
+    assert rescore_action_bundle(run_dir / "no_memory", **DATA)["cost_warnings"] == []
+    metrics["memory_extraction"] = {
+        "extraction_calls": 77,
+        "extraction_prompt_tokens": 794435,
+        "extraction_cached_tokens": 776164,
+    }
+    metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+    result = rescore_action_bundle(run_dir / "no_memory", **DATA)
+    assert result["ok"], result["errors"]
+    assert len(result["cost_warnings"]) == 1
+    assert "warm provider cache" in result["cost_warnings"][0]
+    assert audit_bundle.main([str(run_dir), "--data-dir", str(MINI)]) == 0
+    assert "warn: memory calls hit a warm provider cache" in capsys.readouterr().out
+
+
+def _inject_warm_memory(metrics_path: Path) -> None:
+    metrics = json.loads(metrics_path.read_text("utf-8"))
+    metrics["memory_extraction"] = {
+        "extraction_calls": 77,
+        "extraction_prompt_tokens": 794435,
+        "extraction_cached_tokens": 776164,
+    }
+    metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+
+
+def test_early_returns_carry_cost_warnings(tmp_path):
+    bundle = _run(tmp_path, ["no_memory"]) / "no_memory"
+    # Layout path: a missing bundle file fails before metrics are read.
+    layout_case = tmp_path / "layout_case"
+    shutil.copytree(bundle, layout_case)
+    (layout_case / "calls.jsonl").unlink()
+    layout_result = rescore_action_bundle(layout_case, **DATA)
+    assert not layout_result["ok"]
+    assert layout_result["cost_warnings"] == []
+    # Digest path: metrics are already loaded, so the warning is computed.
+    digest_case = tmp_path / "digest_case"
+    shutil.copytree(bundle, digest_case)
+    _inject_warm_memory(digest_case / "metrics.json")
+    rubric = tmp_path / "rubric.json"
+    shutil.copy(DATA["rubric"], rubric)
+    rubric.write_text(rubric.read_text("utf-8") + "\n", encoding="utf-8")
+    digest_result = rescore_action_bundle(digest_case, **{**DATA, "rubric": rubric})
+    assert not digest_result["ok"]
+    assert any(e.startswith("rubric digest") for e in digest_result["errors"])
+    assert len(digest_result["cost_warnings"]) == 1
+    assert "warm provider cache" in digest_result["cost_warnings"][0]
+
+
+def test_cli_fail_still_prints_warm_cache_warn(tmp_path, capsys):
+    run_dir = _run(tmp_path, ["no_memory"])
+    bundle = run_dir / "no_memory"
+    _inject_warm_memory(bundle / "metrics.json")
+    # Tamper a score-bearing total so the audit FAILs (not a cost issue).
+    metrics = json.loads((bundle / "metrics.json").read_text("utf-8"))
+    metrics["probes_passed"] += 1
+    (bundle / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    capsys.readouterr()
+    assert audit_bundle.main([str(run_dir), "--data-dir", str(MINI)]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL " in out
+    assert "warn: memory calls hit a warm provider cache" in out
