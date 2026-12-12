@@ -2723,6 +2723,7 @@ def test_live_mini_ledgermind_recall_nonempty(tmp_path):
 def _fake_installer_models(
     monkeypatch, retry_default: int, timeout_default: float = 180.0
 ) -> None:
+    pytest.importorskip("pydantic")
     import types
 
     from pydantic import BaseModel, Field
