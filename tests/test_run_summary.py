@@ -215,3 +215,70 @@ def test_cli_writes_summary_json(tmp_path, capsys):
     written = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     assert written["reference_arm"] == "raw_history"
     assert "raw_history" in capsys.readouterr().out
+
+
+def _memory_stats(calls, prompt, cached, *, prefix="extraction"):
+    return {
+        f"{prefix}_calls": calls,
+        f"{prefix}_prompt_tokens": prompt,
+        f"{prefix}_cached_tokens": cached,
+        "metering_complete": True,
+    }
+
+
+def test_warm_provider_cache_on_memory_calls_is_marked(tmp_path):
+    # v5 mem0 rerun: 77 calls, 794435 prompt tokens, 776164 cached.
+    warm = _metrics(
+        "mem0_oss",
+        2,
+        3,
+        0.4,
+        status="metered_generation_gate",
+        memory_extraction=_memory_stats(77, 794435, 776164),
+    )
+    # v5 ReMe: 974 calls, ~1500 uncached tokens per call.
+    cold = _metrics(
+        "reme",
+        2,
+        3,
+        0.5,
+        status="metered_proxy",
+        memory_extraction=_memory_stats(974, 3963702, 2491952),
+    )
+    run_dir = _write(tmp_path / "run", _metrics("raw_history", 2, 3, 2.0), warm, cold)
+    summary = summarize_run(run_dir)
+    rows = {row["arm"]: row for row in summary["arms"]}
+    assert rows["mem0_oss"]["memory_cache_warm"] is True
+    assert rows["mem0_oss"]["memory_cache"]["uncached_tokens_per_call"] == 237.3
+    assert rows["mem0_oss"]["cost_complete"] is True
+    assert rows["mem0_oss"]["vs_raw_history"]["comparable"] is False
+    assert rows["reme"]["memory_cache_warm"] is False
+    assert rows["reme"]["vs_raw_history"]["comparable"] is True
+    assert rows["raw_history"]["memory_cache"] is None
+    table = render_table(summary)
+    assert "0.4000w" in table and "warm provider cache" in table
+
+
+def test_ledgermind_cache_check_reads_core_gateway_money_calls():
+    from harness.run_summary import memory_cache_check, memory_cache_warning
+
+    stats = _memory_stats(5934, 4032323, 0)
+    stats.update(_memory_stats(879, 2860975, 2023324, prefix="core_gateway"))
+    metrics = _metrics("ledgermind", 1, 1, 1.0, memory_extraction=stats)
+    check = memory_cache_check(metrics)
+    assert check["source"] == "ledgermind core gateway"
+    assert check["calls"] == 879 and check["warm"] is False
+    assert memory_cache_warning(metrics) is None
+
+
+def test_cache_check_claims_nothing_without_cached_counts():
+    from harness.run_summary import memory_cache_check
+
+    no_cached = {"extraction_calls": 10, "extraction_prompt_tokens": 1000}
+    assert memory_cache_check(_metrics("claude_mem", 1, 1, 1.0)) is None
+    assert (
+        memory_cache_check(
+            _metrics("claude_mem", 1, 1, 1.0, memory_extraction=no_cached)
+        )
+        is None
+    )

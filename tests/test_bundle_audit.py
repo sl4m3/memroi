@@ -330,3 +330,22 @@ def test_cli_expands_run_directory_and_sets_exit_code(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out.count("ok   ") == 2
     assert audit_bundle.main([str(run_dir)]) == 1  # default data != mini digests
+
+
+def test_warm_memory_cache_is_a_cost_warning_not_a_score_failure(tmp_path, capsys):
+    run_dir = _run(tmp_path, ["no_memory", "raw_history"])
+    metrics_path = run_dir / "no_memory" / "metrics.json"
+    metrics = json.loads(metrics_path.read_text("utf-8"))
+    assert rescore_action_bundle(run_dir / "no_memory", **DATA)["cost_warnings"] == []
+    metrics["memory_extraction"] = {
+        "extraction_calls": 77,
+        "extraction_prompt_tokens": 794435,
+        "extraction_cached_tokens": 776164,
+    }
+    metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+    result = rescore_action_bundle(run_dir / "no_memory", **DATA)
+    assert result["ok"], result["errors"]
+    assert len(result["cost_warnings"]) == 1
+    assert "warm provider cache" in result["cost_warnings"][0]
+    assert audit_bundle.main([str(run_dir), "--data-dir", str(MINI)]) == 0
+    assert "warn: memory calls hit a warm provider cache" in capsys.readouterr().out

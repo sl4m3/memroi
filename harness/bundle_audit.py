@@ -43,6 +43,9 @@ hand (or produced by a buggy runner) is rejected:
 
 The audit never calls a provider: judge verdicts are taken from the
 bundle, and their content is the one thing the audit cannot re-derive.
+It reports, without failing the score, a cost warning when the arm's
+memory calls came back almost entirely from a warm provider cache
+(``cost_warnings``; see ``harness.run_summary.memory_cache_check``).
 It likewise does not re-derive ``costs.cost_usd`` -- that is the runner's
 ``BudgetGuard`` total, which also settles judge and memory-backend spend
 that never enters ``calls.jsonl`` -- or any per-probe judge spend/usage;
@@ -69,6 +72,7 @@ from .session_action_baselines import (
     load_json,
     verify_action_bundle,
 )
+from .run_summary import memory_cache_warning
 from .session_action_judge import apply_semantic_judge
 
 HOOK_BLOCK_CODES = frozenset({"hook_blocked", "hook_error"})
@@ -588,9 +592,14 @@ def rescore_action_bundle(
             errors.append("metrics judge does not re-score")
     elif metrics.get("judge") is not None:
         errors.append("metrics judge does not re-score (no replayed judge blocks)")
+    # Cost evidence, not score: ``ok`` stays about the score. A warm
+    # provider cache on memory calls understates the arm's memory cost
+    # (see ``harness.run_summary.memory_cache_check``).
+    cost_warnings = [warning for warning in (memory_cache_warning(metrics),) if warning]
     return {
         "ok": not errors,
         "errors": errors,
+        "cost_warnings": cost_warnings,
         "probes_total": expected_metrics["probes_total"],
         "probes_passed": expected_metrics["probes_passed"],
         "fields_correct": expected_metrics["fields_correct"],
