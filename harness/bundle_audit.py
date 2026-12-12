@@ -455,7 +455,7 @@ def rescore_action_bundle(
     layout = verify_action_bundle(target)
     errors: list[str] = list(layout.get("errors") or [])
     if not layout.get("ok"):
-        return {"ok": False, "errors": errors}
+        return {"ok": False, "errors": errors, "cost_warnings": []}
     manifest = load_json(target / "manifest.json")
     metrics = load_json(target / "metrics.json")
     traces = _read_jsonl(target / "probes.jsonl")
@@ -490,7 +490,12 @@ def rescore_action_bundle(
                 f"{name} digest {actual} does not match manifest {pinned or '(none)'}"
             )
     if errors:
-        return {"ok": False, "errors": errors}
+        warning = memory_cache_warning(metrics)
+        return {
+            "ok": False,
+            "errors": errors,
+            "cost_warnings": [warning] if warning else [],
+        }
     index = _probe_index(
         load_json(paths["corpus"]),
         load_json(paths["sessions"]),

@@ -56,45 +56,61 @@ METERED_COST_STATUSES = frozenset(
 # earlier run of the same arm, so its memory cost is understated (v5
 # mem0 rerun: 237 per call, 97.7% cached, memory $0.0147 against about
 # $0.025 cold). The provider caches in 128-token blocks, so a cold call
-# leaves at most a block of rounding on top of its new text.
+# leaves at most a block of rounding on top of its new text. The share
+# guard keeps small prompts (100 tokens/call, nothing cached) from
+# reading as warm on the <512 rule alone.
 WARM_CACHE_UNCACHED_TOKENS_PER_CALL = 512
+WARM_CACHE_MIN_CACHED_SHARE = 0.5
 
 
 def memory_cache_check(metrics: Mapping[str, Any]) -> dict[str, Any] | None:
     """Uncached input per metered memory LLM call; ``warm`` when implausibly low.
 
-    Reads the arm's own ``memory_extraction`` counters. LedgerMind's money
-    calls are its core gateway calls (its ``extraction_*`` tokens are
-    telemetry over every http event, and its jev leg reports no cached
-    tokens). Returns ``None`` when the arm has no metered memory calls or
-    does not record cached tokens, so nothing is claimed either way.
+    ``warm`` needs both fewer than 512 uncached tokens per call on
+    average and at least half of prompt tokens cached, so small prompts
+    with little cached do not read as warm. Reads the arm's own
+    ``memory_extraction`` counters. LedgerMind's money calls are its
+    core gateway calls (its ``extraction_*`` tokens are telemetry over
+    every http event, and its jev leg reports no cached tokens); the
+    core-gateway counters are read only for that arm. Returns ``None``
+    when the arm has no metered memory calls, does not record cached
+    tokens, or any counter is not a non-negative ``int`` (``bool``
+    excluded), so a hand-edited or buggy bundle claims nothing either
+    way instead of raising.
     """
 
     stats = metrics.get("memory_extraction")
     if not isinstance(stats, Mapping):
         return None
-    if metrics.get("arm") == "ledgermind" or "core_gateway_calls" in stats:
+    if metrics.get("arm") == "ledgermind":
         prefix, source = "core_gateway", "ledgermind core gateway"
     else:
         prefix, source = "extraction", "memory extraction"
     calls = stats.get(f"{prefix}_calls")
     prompt = stats.get(f"{prefix}_prompt_tokens")
     cached = stats.get(f"{prefix}_cached_tokens")
-    if not calls or prompt is None or cached is None:
+    if not all(
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        for value in (calls, prompt, cached)
+    ):
         return None
-    calls, prompt, cached = int(calls), int(prompt), min(int(cached), int(prompt))
     if calls <= 0 or prompt <= 0:
         return None
+    cached = min(max(cached, 0), prompt)
     per_call = (prompt - cached) / calls
+    cached_share = cached / prompt
     return {
         "source": source,
         "calls": calls,
         "prompt_tokens": prompt,
         "cached_tokens": cached,
-        "cached_share": round(cached / prompt, 4),
+        "cached_share": round(cached_share, 4),
         "uncached_tokens_per_call": round(per_call, 1),
         "floor": WARM_CACHE_UNCACHED_TOKENS_PER_CALL,
-        "warm": per_call < WARM_CACHE_UNCACHED_TOKENS_PER_CALL,
+        "warm": (
+            per_call < WARM_CACHE_UNCACHED_TOKENS_PER_CALL
+            and cached_share >= WARM_CACHE_MIN_CACHED_SHARE
+        ),
     }
 
 

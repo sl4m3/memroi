@@ -80,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"FAIL {bundle}")
                 for error in result["errors"]:
                     print(f"     {error}")
+                for warning in result.get("cost_warnings") or []:
+                    print(f"     warn: {warning}")
     return 0 if all(item["ok"] for item in results.values()) else 1
 
 

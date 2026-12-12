@@ -282,3 +282,84 @@ def test_cache_check_claims_nothing_without_cached_counts():
         )
         is None
     )
+
+
+def test_cache_check_rejects_invalid_counters_without_raising(tmp_path):
+    from harness.run_summary import memory_cache_check
+
+    base = _memory_stats(77, 794435, 776164)
+    bad_variants = [
+        {**base, "extraction_cached_tokens": "776164"},
+        {**base, "extraction_calls": "77"},
+        {**base, "extraction_prompt_tokens": 794435.0},
+        {**base, "extraction_cached_tokens": True},
+        {**base, "extraction_calls": False},
+        {**base, "extraction_cached_tokens": -1},
+        {**base, "extraction_prompt_tokens": -5},
+        {**base, "extraction_cached_tokens": None},
+    ]
+    for stats in bad_variants:
+        metrics = _metrics("mem0_oss", 1, 1, 1.0, memory_extraction=stats)
+        assert memory_cache_check(metrics) is None, stats
+    # A hand-edited bundle with a string counter must not crash the summary.
+    run_dir = _write(
+        tmp_path / "run",
+        _metrics("raw_history", 1, 1, 2.0),
+        _metrics("mem0_oss", 1, 1, 1.0, memory_extraction=bad_variants[0]),
+    )
+    rows = {row["arm"]: row for row in summarize_run(run_dir)["arms"]}
+    assert rows["mem0_oss"]["memory_cache"] is None
+    assert rows["mem0_oss"]["memory_cache_warm"] is False
+
+
+def test_cache_check_clamps_cached_above_prompt():
+    from harness.run_summary import memory_cache_check
+
+    metrics = _metrics(
+        "mem0_oss", 1, 1, 1.0, memory_extraction=_memory_stats(10, 1000, 1500)
+    )
+    check = memory_cache_check(metrics)
+    assert check["cached_tokens"] == 1000
+    assert check["cached_share"] == 1.0
+    assert check["warm"] is True
+
+
+def test_non_ledgermind_arm_ignores_core_gateway_counters():
+    from harness.run_summary import memory_cache_check
+
+    # Warm-looking core_gateway counters alone claim nothing for other arms.
+    only_core = _memory_stats(77, 794435, 776164, prefix="core_gateway")
+    metrics = _metrics("reme", 1, 1, 1.0, memory_extraction=only_core)
+    assert memory_cache_check(metrics) is None
+    # With both, the extraction counters (cold ReMe v5) are the ones read.
+    both = _memory_stats(974, 3963702, 2491952)
+    both.update(only_core)
+    check = memory_cache_check(_metrics("reme", 1, 1, 1.0, memory_extraction=both))
+    assert check["source"] == "memory extraction"
+    assert check["calls"] == 974 and check["warm"] is False
+
+
+def test_warm_requires_at_least_half_cached():
+    from harness.run_summary import memory_cache_check
+
+    def check(calls, prompt, cached):
+        return memory_cache_check(
+            _metrics(
+                "mem0_oss",
+                1,
+                1,
+                1.0,
+                memory_extraction=_memory_stats(calls, prompt, cached),
+            )
+        )
+
+    # Small prompts, nothing cached: <512/call alone is not warm.
+    small = check(10, 1000, 0)
+    assert small["uncached_tokens_per_call"] == 100.0
+    assert small["warm"] is False
+    # Just under half cached is not warm even below the token floor.
+    assert check(10, 10000, 4999)["warm"] is False
+    # Exactly half cached and below the floor is warm.
+    assert check(10, 10000, 5000)["warm"] is True
+    # The v5 mem0 case (97.7% cached, 237/call) stays warm.
+    assert check(77, 794435, 776164)["warm"] is True

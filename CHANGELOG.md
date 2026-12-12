@@ -4,7 +4,8 @@
 
 - **Warm provider cache on memory calls is marked:** `run_summary` and
   `tools/audit_bundle.py` now flag an arm whose metered memory calls left
-  fewer than 512 uncached input tokens per call on average. Every memory
+  fewer than 512 uncached input tokens per call on average, with at
+  least half of input tokens cached. Every memory
   write carries transcript the run has not sent before, so only an earlier
   run of the same arm can explain that: the provider keeps cached prefixes
   across runs, and a per-run `prompt_cache_key` does not isolate them (v5

@@ -205,7 +205,8 @@ correct field, and cost relative to `raw_history`. An arm whose metrics
 say its memory calls were not fully priced (mem0 extraction today) is
 marked, because its cost is only a lower bound. An arm whose metered
 memory calls came back almost entirely from the provider's prompt cache
-(fewer than 512 uncached input tokens per memory call on average) is
+(fewer than 512 uncached input tokens per memory call on average, with
+at least half of input tokens cached) is
 marked `w`: an earlier run of the same arm left its prompts in the cache,
 so its memory cost is understated and it is not compared with
 `raw_history`; rerun it once the cache has expired. A per-run
