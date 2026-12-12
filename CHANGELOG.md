@@ -14,7 +14,9 @@
   forces `max_retries=0` on generation and embedding profiles: both use
   LedgerMind's own `advanced.retry_attempts` default, read from the
   installed package (`embedding.max_retries` in `configs/ledgermind.json`
-  is now `null`). In the v5 run 16 of 895 LedgerMind Core calls got an
+  is now `null`). The generation call timeout is LedgerMind's own
+  `generation.timeout_seconds` default too (180 s in 5.5.2, was a harness
+  300 s). In the v5 run 16 of 895 LedgerMind Core calls got an
   upstream 429 and were lost with no retry. Output limits stay at 16384 for
   every slot and `LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET` stays 16384, by
   the LedgerMind author's decision; both now stand in the manifest as

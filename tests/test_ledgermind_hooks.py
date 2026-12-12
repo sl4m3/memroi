@@ -2720,7 +2720,9 @@ def test_live_mini_ledgermind_recall_nonempty(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _fake_installer_models(monkeypatch, retry_default: int) -> None:
+def _fake_installer_models(
+    monkeypatch, retry_default: int, timeout_default: float = 180.0
+) -> None:
     import types
 
     from pydantic import BaseModel, Field
@@ -2728,8 +2730,12 @@ def _fake_installer_models(monkeypatch, retry_default: int) -> None:
     class AdvancedConfig(BaseModel):
         retry_attempts: int = Field(default=retry_default, ge=0, le=10)
 
+    class GenerationConfig(BaseModel):
+        timeout_seconds: float = Field(default=timeout_default, gt=0, le=600)
+
     models = types.ModuleType("ledgermind_local.installer.models")
     models.AdvancedConfig = AdvancedConfig  # type: ignore[attr-defined]
+    models.GenerationConfig = GenerationConfig  # type: ignore[attr-defined]
     for name in ("ledgermind_local", "ledgermind_local.installer"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "ledgermind_local.installer.models", models)
@@ -2738,11 +2744,13 @@ def _fake_installer_models(monkeypatch, retry_default: int) -> None:
 def test_driver_generation_uses_shipped_retry_attempts(monkeypatch):
     from harness import ledgermind_driver as drv
 
-    _fake_installer_models(monkeypatch, 7)
+    _fake_installer_models(monkeypatch, 7, timeout_default=123.0)
     generation = drv._Generation(
         {"endpoint": "http://127.0.0.1:9/v1", "model": "m"}, "dummy-token"
     )
     assert generation.max_retries == 7
+    # The installer's own generation timeout, not a harness number.
+    assert generation.timeout_seconds == 123.0
     # The operational slot keeps the arm's 16384 output ceiling.
     assert generation.max_output_tokens == 16384
 
@@ -2769,6 +2777,7 @@ def test_arm_config_leaves_retries_to_ledgermind():
     assert "max_retries" not in raw["generation"]
     source = (ROOT / "harness" / "ledgermind_driver.py").read_text("utf-8")
     assert "self.max_retries = 0" not in source
+    assert "self.timeout_seconds = 300.0" not in source
 
 
 def test_settings_deviations_recorded_in_manifest_block():

@@ -78,6 +78,20 @@ def _shipped_retry_attempts() -> int:
     return int(default)
 
 
+def _shipped_generation_timeout_seconds() -> float:
+    """LedgerMind's own default generation call timeout.
+
+    The installer writes ``generation.timeout_seconds`` into every
+    generation profile (installer/config_writer.py); its default lives on
+    ``GenerationConfig`` (installer/models.py, 180 s in 5.5.2). The arm
+    reads it from the installed package.
+    """
+
+    from ledgermind_local.installer.models import GenerationConfig
+
+    return float(GenerationConfig.model_fields["timeout_seconds"].default)
+
+
 class _ReasoningProfile:
     def __init__(self, reasoning_effort: str | None) -> None:
         self.extra_body: dict[str, Any] = {}
@@ -93,7 +107,7 @@ class _Generation:
         self.model = str(spec["model"])
         self.route = spec.get("route")
         self.token = SecretStr(token)
-        self.timeout_seconds = 300.0
+        self.timeout_seconds = _shipped_generation_timeout_seconds()
         self.max_retries = _shipped_retry_attempts()
         self.max_output_tokens = int(spec.get("max_output_tokens") or 16384)
         self.structured_output_modes = ("strict_json_schema",)
