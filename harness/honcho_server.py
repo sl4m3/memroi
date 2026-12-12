@@ -292,6 +292,9 @@ class HonchoServer:
             # does not know to accept base64 (resolve_encoding_format).
             normalize_embedding_encoding_format=False,
             **self._proxy_kwargs(),
+            # 429s here come from the benchmark's shared quota, not from
+            # what a real user would see: the hop waits and retries.
+            retry_rate_limited=True,
         )
         self.proxy_baseline0 = self.proxy.snapshot()
         started = self._clock()

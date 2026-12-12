@@ -23,6 +23,42 @@
   `ledgermind.settings_deviations` (the installer's 2048 fallback for
   object_resolution and background is a LedgerMind installer bug; Core's
   own round-semantic default is 8000).
+- **Memory routes retry the shared quota's 429; Hindsight, Cognee and
+  LedgerMind show failed and cut memory calls:** every memory route proxy
+  (ReMe, Hindsight, Cognee, LedgerMind core, mem0, Letta, Honcho,
+  Supermemory, Memobase, Graphiti, claude-mem) now waits and retries an
+  upstream 429 on an LLM call (`Retry-After` honoured, else 1, 2, 4 ... s,
+  at most six retries and never past the route's own request timeout, each
+  attempt through the shared limiter) instead of handing it to the memory
+  product. The 429s come from the benchmark itself: all arms, shards and the
+  agent share one provider quota at once, which a real user running one
+  memory with their own key does not hit. In the v5 runs ReMe lost 17
+  extraction calls this way. The runner route (agent, judge, LangMem) is
+  unchanged: those clients count and retry their own 429s. Each absorbed
+  429 is a ledger row with `rate_limited_retry: true` and counts as
+  `llm_rate_limited_retries`; only a call that still fails counts as
+  `llm_upstream_failures`. Hindsight, Cognee and LedgerMind
+  `memory_extraction` metrics now carry `extraction_length_truncated`,
+  `extraction_upstream_failures` and `extraction_rate_limited_retries`
+  (arm-wide route deltas from baseline0 to arm end); before, only ReMe and
+  mem0 reported cut or failed memory calls, so the same failures on these
+  arms were invisible. ReMe also reports `extraction_rate_limited_retries`.
+- **Warm provider cache on memory calls is marked:** `run_summary` and
+  `tools/audit_bundle.py` now flag an arm whose metered memory calls left
+  fewer than 512 uncached input tokens per call on average, with at
+  least half of input tokens cached. Every memory
+  write carries transcript the run has not sent before, so only an earlier
+  run of the same arm can explain that: the provider keeps cached prefixes
+  across runs, and a per-run `prompt_cache_key` does not isolate them (v5
+  check: the mem0 agent's first call of E3-P2, under a fresh run key, came
+  back 2420 of 2431 tokens cached). The v5 mem0 rerun is the case that
+  showed it: 77 extraction calls, 97.7% of input cached, 237 uncached
+  tokens per call, memory $0.0147 against about $0.025 cold; other memory
+  arms leave 950 to 2400 uncached tokens per call. The summary table
+  marks such an arm's cost with `w` and drops its `raw_history`
+  comparison; the audit prints a `warn:` line and keeps the score verdict
+  and exit code as they were. LedgerMind is checked on its core gateway
+  money calls.
 
 - **No harness item cut for memory arms; Cognee proxy timeout = Cognee's own:**
   the Cognee, ReMe, LedgerMind and Honcho backends no longer cut recall to

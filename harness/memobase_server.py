@@ -271,6 +271,9 @@ class MemobaseServer:
             # The server's openai embedding call sends
             # encoding_format="float" itself.
             "normalize_embedding_encoding_format": False,
+            # 429s here come from the benchmark's shared quota, not from
+            # what a real user would see: the hop waits and retries.
+            "retry_rate_limited": True,
         }
         # One memory_reasoning_effort for every memory LLM call: the
         # shared MeteringProxy accepts it as a constructor option.

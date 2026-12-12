@@ -203,7 +203,16 @@ writes `summary.json` beside the arm bundles and prints, per arm,
 probes passed, fields correct, cost, cost per passed probe and per
 correct field, and cost relative to `raw_history`. An arm whose metrics
 say its memory calls were not fully priced (mem0 extraction today) is
-marked, because its cost is only a lower bound.
+marked, because its cost is only a lower bound. An arm whose metered
+memory calls came back almost entirely from the provider's prompt cache
+(fewer than 512 uncached input tokens per memory call on average, with
+at least half of input tokens cached) is
+marked `w`: an earlier run of the same arm left its prompts in the cache,
+so its memory cost is understated and it is not compared with
+`raw_history`; rerun it once the cache has expired. A per-run
+`prompt_cache_key` does not prevent this, because the provider shares
+cached prefixes across keys. `tools/audit_bundle.py` prints the same
+finding as a `warn:` line without failing the score audit.
 
 Launching is always `--config <one file>` — there are no other CLI
 arguments. Ten canonical scenario configs are shipped, all of them

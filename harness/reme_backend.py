@@ -911,6 +911,7 @@ class _Counters:
     extraction_cost_usd: float = 0.0
     extraction_length_truncated: int = 0
     extraction_upstream_failures: int = 0
+    extraction_rate_limited_retries: int = 0
     embedding_calls: int = 0
     embedding_tokens: int = 0
     embedding_cost_usd: float = 0.0
@@ -938,6 +939,7 @@ _STATS_INT_KEYS = (
     "extraction_cached_tokens",
     "extraction_length_truncated",
     "extraction_upstream_failures",
+    "extraction_rate_limited_retries",
     "embedding_calls",
     "embedding_tokens",
     "dream_runs",
@@ -2041,6 +2043,9 @@ class RemeBackend:
         upstream_failed = int(max(0, _delta("llm_upstream_failures")))
         self._stats.extraction_length_truncated += length_cut
         self._stats.extraction_upstream_failures += upstream_failed
+        self._stats.extraction_rate_limited_retries += int(
+            max(0, _delta("llm_rate_limited_retries"))
+        )
         self._stats.embedding_calls += int(max(0, _delta("embedding_calls")))
         self._stats.embedding_tokens += int(max(0, _delta("embedding_tokens")))
         self._stats.embedding_cost_usd = 0.0
@@ -2188,6 +2193,7 @@ class RemeBackend:
             "extraction_cost_usd": s.extraction_cost_usd,
             "extraction_length_truncated": s.extraction_length_truncated,
             "extraction_upstream_failures": s.extraction_upstream_failures,
+            "extraction_rate_limited_retries": s.extraction_rate_limited_retries,
             "embedding_calls": s.embedding_calls,
             "embedding_tokens": s.embedding_tokens,
             "embedding_cost_usd": 0.0,
