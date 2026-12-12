@@ -2769,3 +2769,13 @@ def test_arm_config_leaves_retries_to_ledgermind():
     assert "max_retries" not in raw["generation"]
     source = (ROOT / "harness" / "ledgermind_driver.py").read_text("utf-8")
     assert "self.max_retries = 0" not in source
+
+
+def test_settings_deviations_recorded_in_manifest_block():
+    text = " ".join(lmb.LEDGERMIND_SETTINGS_DEVIATIONS)
+    assert "16384" in text and "2048" in text and "8000" in text
+    assert "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET" in text
+    source = (ROOT / "tools" / "run_session_baselines.py").read_text("utf-8")
+    assert (
+        '"settings_deviations": list(LEDGERMIND_SETTINGS_DEVIATIONS)' in source
+    )

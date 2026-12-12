@@ -82,6 +82,7 @@ from harness.ledgermind_backend import (  # noqa: E402
     LEDGERMIND_CONTEXT_LIMIT,
     LEDGERMIND_INGEST_FORMAT,
     LEDGERMIND_RENDER_DEVIATION,
+    LEDGERMIND_SETTINGS_DEVIATIONS,
     LedgerMindBackend,
     validate_ledgermind_config,
 )
@@ -561,6 +562,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
         config["ledgermind_hook_sha256"] = hook_sha
         config["ledgermind"] = {
             "render_deviation": LEDGERMIND_RENDER_DEVIATION,
+            "settings_deviations": list(LEDGERMIND_SETTINGS_DEVIATIONS),
             "ingest_format": LEDGERMIND_INGEST_FORMAT,
             "hook_binary_sha256": hook_sha,
             "core_binary_sha256": "",

@@ -16,7 +16,11 @@
   installed package (`embedding.max_retries` in `configs/ledgermind.json`
   is now `null`). In the v5 run 16 of 895 LedgerMind Core calls got an
   upstream 429 and were lost with no retry. Output limits stay at 16384 for
-  every slot.
+  every slot and `LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET` stays 16384, by
+  the LedgerMind author's decision; both now stand in the manifest as
+  `ledgermind.settings_deviations` (the installer's 2048 fallback for
+  object_resolution and background is a LedgerMind installer bug; Core's
+  own round-semantic default is 8000).
 
 - **No harness item cut for memory arms; Cognee proxy timeout = Cognee's own:**
   the Cognee, ReMe, LedgerMind and Honcho backends no longer cut recall to

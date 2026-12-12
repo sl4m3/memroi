@@ -406,6 +406,8 @@ def run(spec: dict[str, Any]) -> dict[str, Any]:
     environment["LEDGERMIND_PROVIDER_TELEMETRY_PATH"] = str(
         home / "provider-telemetry.jsonl"
     )
+    # Kept on purpose (the installer does not set it; Core's own default
+    # is 8000): see LEDGERMIND_SETTINGS_DEVIATIONS in the manifest.
     environment["LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET"] = str(
         generation.max_output_tokens
     )

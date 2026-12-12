@@ -59,6 +59,21 @@ ROOT = Path(__file__).resolve().parents[1]
 # (ledgermind_integrations adapters/lifecycle/config.py context_limit=5).
 LEDGERMIND_CONTEXT_LIMIT = 5
 
+# Settings where the arm departs from what the LedgerMind 5.5.2 installer
+# writes, kept on purpose by LedgerMind's author (recorded in the
+# manifest).
+LEDGERMIND_SETTINGS_DEVIATIONS = (
+    "generation output limit 16384 on every slot (operational, "
+    "object_resolution, background): the installer's 2048 fallback for "
+    "object_resolution and background (installer/config_writer.py, no "
+    "per-slot value in installer/profiles/generation.py) is a LedgerMind "
+    "installer bug, so the arm keeps 16384 by the LedgerMind author's "
+    "decision until a fixed release is measured",
+    "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET=16384 is set for Core: the "
+    "installer does not set it, so Core's round-semantic default (8000) "
+    "would apply; kept at 16384 by the LedgerMind author's decision",
+)
+
 LEDGERMIND_RENDER_DEVIATION = (
     "codex-hook ingest: each benchmark round is emitted as UserPromptSubmit + "
     "Stop(transcript_path) with a Codex rollout transcript from the shared renderer "
