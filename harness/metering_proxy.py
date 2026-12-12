@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import email.utils
 import json
+import math
 import re
 import secrets
 import threading
@@ -126,9 +127,16 @@ def _retry_after_delay(raw: str | None, attempt: int) -> float:
         return default_delay
     text = str(raw).strip()
     try:
-        return min(_RATE_LIMIT_MAX_DELAY_S, max(0.0, float(text)))
+        value = float(text)
     except ValueError:
-        pass
+        value = None
+    if value is not None:
+        # A negative or non-finite header is invalid, not an immediate
+        # retry: fall back to the same exponential backoff as a missing
+        # or unparseable header.
+        if not math.isfinite(value) or value < 0:
+            return default_delay
+        return min(_RATE_LIMIT_MAX_DELAY_S, value)
     try:
         target = email.utils.parsedate_to_datetime(text)
     except (TypeError, ValueError):
@@ -136,7 +144,9 @@ def _retry_after_delay(raw: str | None, attempt: int) -> float:
     if target.tzinfo is None:
         target = target.replace(tzinfo=timezone.utc)
     delta = (target - datetime.now(timezone.utc)).total_seconds()
-    return min(_RATE_LIMIT_MAX_DELAY_S, max(0.0, delta))
+    if not math.isfinite(delta) or delta < 0:
+        return default_delay
+    return min(_RATE_LIMIT_MAX_DELAY_S, delta)
 
 
 class MeteringProxy:
@@ -165,6 +175,7 @@ class MeteringProxy:
         upstream_rerank_url: str | None = None,
         retry_rate_limited: bool = False,
         sleep: Callable[[float], None] = time.sleep,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not upstream_llm_base_url.strip():
             raise ValueError("metering proxy: upstream LLM base_url is required")
@@ -192,6 +203,10 @@ class MeteringProxy:
         self._client_api_key = client_api_key or secrets.token_urlsafe(32)
         self._request_timeout_s = float(request_timeout_s)
         self._clock = clock
+        # Monotonic seam for the retry deadline/elapsed latency only;
+        # ``clock`` above stays the wall clock stamped into ledger rows
+        # (``last_activity_ts`` is compared against ``time.time()``).
+        self._monotonic_clock = monotonic_clock
         # Optional shared provider quota limiter (one token bucket per
         # run, shared by every shard proxy in this process; see
         # ``harness.session_action_providers.ProviderQuotaLimiter``).
@@ -432,9 +447,22 @@ class MeteringProxy:
             pass
 
     def _forward(
-        self, kind: str, raw: bytes, request_body: Mapping[str, Any]
-    ) -> tuple[int, str, bytes, str | None]:
-        """One upstream attempt: (status, content type, body, Retry-After)."""
+        self,
+        kind: str,
+        raw: bytes,
+        request_body: Mapping[str, Any],
+        deadline: float | None = None,
+    ) -> tuple[int, str, bytes, str | None, bool]:
+        """One upstream attempt.
+
+        Returns (status, content type, body, Retry-After, forwarded).
+        ``forwarded`` is False only when a ``deadline`` was given and
+        had already passed after the limiter wait: no attempt was made
+        and status 0 (the usual connection-failure answer) is returned
+        for the caller to replace with the last upstream answer.
+        Without a deadline the attempt always gets the full request
+        timeout, exactly as before.
+        """
 
         if kind == "llm" and self._limiter is not None:
             # Shared provider quota gate: every LLM HTTP attempt —
@@ -444,6 +472,22 @@ class MeteringProxy:
             # deliberately not limited. Blocks (sleeping outside the
             # bucket lock) until RPM/TPM tokens are available.
             self._limiter.acquire(_estimate_request_tokens(request_body))
+
+        attempt_timeout_s = self._request_timeout_s
+        if deadline is not None:
+            # Recompute after the (possibly long) limiter wait: an
+            # attempt never starts past the deadline, and never gets
+            # more than the time remaining up to it.
+            remaining_s = deadline - self._monotonic_clock()
+            if remaining_s <= 0:
+                return (
+                    0,
+                    "application/json",
+                    b'{"error":{"message":"upstream connection failed"}}',
+                    None,
+                    False,
+                )
+            attempt_timeout_s = min(attempt_timeout_s, remaining_s)
 
         upstream_headers = {"Content-Type": "application/json"}
         if kind == "llm":
@@ -467,7 +511,7 @@ class MeteringProxy:
         content_type = "application/json"
         try:
             with urllib.request.urlopen(
-                upstream_request, timeout=self._request_timeout_s
+                upstream_request, timeout=attempt_timeout_s
             ) as response:
                 status = int(response.status)
                 content_type = response.headers.get("Content-Type") or content_type
@@ -484,7 +528,7 @@ class MeteringProxy:
         except (urllib.error.URLError, OSError, TimeoutError):
             status = 0
             response_body = b'{"error":{"message":"upstream connection failed"}}'
-        return status, content_type, response_body, retry_after
+        return status, content_type, response_body, retry_after, True
 
     def _rate_limit_delay(
         self,
@@ -509,7 +553,7 @@ class MeteringProxy:
         ):
             return None
         delay = _retry_after_delay(retry_after, attempt)
-        remaining = self._request_timeout_s - (self._clock() - started)
+        remaining = self._request_timeout_s - (self._monotonic_clock() - started)
         if delay >= remaining:
             return None
         return delay
@@ -524,7 +568,9 @@ class MeteringProxy:
         handler.wfile.write(body)
 
     def _handle(self, handler: BaseHTTPRequestHandler) -> None:
-        started = self._clock()
+        # Monotonic start: the retry deadline and latencies are elapsed
+        # spans; ledger ``ts`` stamps below keep using the wall clock.
+        started = self._monotonic_clock()
         path = (handler.path or "").split("?", 1)[0].rstrip("/")
         if path.endswith("/chat/completions"):
             kind = "llm"
@@ -574,7 +620,7 @@ class MeteringProxy:
                 "cached_tokens": 0,
                 "cost_usd": 0.0,
                 "upstream_status": 0,
-                "latency_ms": round((self._clock() - started) * 1000),
+                "latency_ms": round((self._monotonic_clock() - started) * 1000),
                 "rejected_stream": True,
                 "tokens_source": "none",
             }
@@ -672,35 +718,70 @@ class MeteringProxy:
                 request_body, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8")
 
+        # Real deadline for retrying routes: every attempt — the first
+        # included — must finish within this route's own request
+        # timeout counted from the first attempt. Non-retry routes and
+        # non-LLM legs keep the pre-deadline behavior (full timeout per
+        # attempt, no post-limiter check).
+        deadline = (
+            started + self._request_timeout_s
+            if kind == "llm" and self._retry_rate_limited
+            else None
+        )
         attempt = 0
+        retries_forwarded = 0
+        pending_retry_row: dict[str, Any] | None = None
+        last_status = 0
+        last_content_type = "application/json"
+        last_response_body = b'{"error":{"message":"upstream connection failed"}}'
         while True:
-            status, content_type, response_body, retry_after = self._forward(
-                kind, raw, request_body
+            status, content_type, response_body, retry_after, forwarded = self._forward(
+                kind, raw, request_body, deadline=deadline
             )
+            if not forwarded:
+                # The deadline passed during the sleep/limiter wait, so
+                # no attempt followed the pending 429: it is not counted
+                # as a retry, and the last upstream answer stands as the
+                # final failure (counted exactly once below).
+                status, content_type, response_body = (
+                    last_status,
+                    last_content_type,
+                    last_response_body,
+                )
+                break
+            if pending_retry_row is not None:
+                # Only now is it certain another attempt really followed
+                # the absorbed 429, so only now is it ledgered/counted.
+                self._record(pending_retry_row)
+                retries_forwarded += 1
+                pending_retry_row = None
             delay = self._rate_limit_delay(kind, status, retry_after, attempt, started)
             if delay is None:
                 break
-            self._record(
-                {
-                    "ts": self._clock(),
-                    "kind": kind,
-                    "model": request_body.get("model"),
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "cached_tokens": 0,
-                    "cost_usd": 0.0,
-                    "upstream_status": status,
-                    "latency_ms": round((self._clock() - started) * 1000),
-                    "tokens_source": "none",
-                    "rate_limited_retry": True,
-                    "retry_attempt": attempt + 1,
-                    "retry_delay_s": round(delay, 3),
-                }
+            pending_retry_row = {
+                "ts": self._clock(),
+                "kind": kind,
+                "model": request_body.get("model"),
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "cost_usd": 0.0,
+                "upstream_status": status,
+                "latency_ms": round((self._monotonic_clock() - started) * 1000),
+                "tokens_source": "none",
+                "rate_limited_retry": True,
+                "retry_attempt": attempt + 1,
+                "retry_delay_s": round(delay, 3),
+            }
+            last_status, last_content_type, last_response_body = (
+                status,
+                content_type,
+                response_body,
             )
             self._sleep(delay)
             attempt += 1
 
-        latency_ms = round((self._clock() - started) * 1000)
+        latency_ms = round((self._monotonic_clock() - started) * 1000)
         row: dict[str, Any] = {
             "ts": self._clock(),
             "kind": kind,
@@ -719,8 +800,8 @@ class MeteringProxy:
             "tool_choice_rewritten": tool_choice_rewritten,
             "tool_choice_original": tool_choice_original,
         }
-        if attempt:
-            row["rate_limited_retries"] = attempt
+        if retries_forwarded:
+            row["rate_limited_retries"] = retries_forwarded
         if encoding_format_rewritten:
             row["encoding_format_rewritten"] = True
         if kind == "llm" and self._reasoning_effort is not None:

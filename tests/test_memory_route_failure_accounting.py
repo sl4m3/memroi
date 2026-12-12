@@ -16,11 +16,14 @@ Cognee and LedgerMind arms. These tests pin both fixes:
 
 from __future__ import annotations
 
+import email.utils
 import json
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,8 +46,15 @@ class RateLimitedUpstream(BaseHTTPRequestHandler):
     """Answers 429 for the first ``limited`` calls, then 200."""
 
     limited = 0
+    limited_status = 429
     retry_after: str | None = "3"
     calls = 0
+    # Deadline-test hooks: advance a fake monotonic clock by this much
+    # per call (simulated attempt duration), or really sleep this long
+    # before answering 200.
+    clock = None
+    advance_per_call_s = 0.0
+    delay_before_200_s = 0.0
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
@@ -54,12 +64,16 @@ class RateLimitedUpstream(BaseHTTPRequestHandler):
         self.rfile.read(length)
         cls = type(self)
         cls.calls += 1
+        if cls.clock is not None and cls.advance_per_call_s:
+            cls.clock.advance(cls.advance_per_call_s)
         if cls.calls <= cls.limited:
             body = b'{"error":{"message":"rate limited"}}'
-            self.send_response(429)
+            self.send_response(cls.limited_status)
             if cls.retry_after is not None:
                 self.send_header("Retry-After", cls.retry_after)
         else:
+            if cls.delay_before_200_s:
+                time.sleep(cls.delay_before_200_s)
             body = json.dumps(
                 {
                     "choices": [
@@ -72,14 +86,22 @@ class RateLimitedUpstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The proxy cut this attempt off at its deadline.
+            pass
 
 
 @pytest.fixture()
 def upstream():
     RateLimitedUpstream.limited = 0
+    RateLimitedUpstream.limited_status = 429
     RateLimitedUpstream.retry_after = "3"
     RateLimitedUpstream.calls = 0
+    RateLimitedUpstream.clock = None
+    RateLimitedUpstream.advance_per_call_s = 0.0
+    RateLimitedUpstream.delay_before_200_s = 0.0
     server = ThreadingHTTPServer(("127.0.0.1", 0), RateLimitedUpstream)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -97,17 +119,54 @@ class CountingLimiter:
         self.acquired += 1
 
 
+class FakeMonotonicClock:
+    """Controllable monotonic time: only moves when a test advances it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class AdvancingLimiter:
+    """Limiter whose acquire advances the fake clock, per call."""
+
+    def __init__(self, clock: FakeMonotonicClock, advances: list[float]) -> None:
+        self._clock = clock
+        self._advances = list(advances)
+        self.acquired = 0
+
+    def acquire(self, estimated_tokens: int) -> None:
+        self.acquired += 1
+        idx = min(self.acquired - 1, len(self._advances) - 1)
+        self._clock.advance(self._advances[idx])
+
+
+def _fake_sleep(clock: FakeMonotonicClock, sleeps: list[float]):
+    def _sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.advance(seconds)
+
+    return _sleep
+
+
 def _make_proxy(tmp_path: Path, upstream, **kwargs) -> tuple[MeteringProxy, list]:
     sleeps: list[float] = []
+    sleep_fn = kwargs.pop("sleep", sleeps.append)
+    embedding_url = kwargs.pop("upstream_embedding_base_url", "")
     proxy = MeteringProxy(
         upstream_llm_base_url=f"http://127.0.0.1:{upstream.server_address[1]}/v1",
-        upstream_embedding_base_url="",
+        upstream_embedding_base_url=embedding_url,
         llm_api_key=LLM_KEY,
         embedding_api_key="",
         rates={"input": 0.0, "output": 0.0},
         ledger_path=tmp_path / "ledger.jsonl",
         client_api_key=CLIENT_KEY,
-        sleep=sleeps.append,
+        sleep=sleep_fn,
         **kwargs,
     )
     proxy.start()
@@ -118,6 +177,23 @@ def _post(proxy: MeteringProxy) -> int:
     request = urllib.request.Request(
         f"http://127.0.0.1:{proxy.port}/v1/chat/completions",
         data=json.dumps(PAYLOAD).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {CLIENT_KEY}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return int(response.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+
+
+def _post_embedding(proxy: MeteringProxy) -> int:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{proxy.port}/v1/embeddings",
+        data=json.dumps({"model": "nomic", "input": "hi"}).encode(),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {CLIENT_KEY}",
@@ -210,11 +286,181 @@ def test_no_retry_past_the_proxy_request_timeout(tmp_path, upstream):
     assert proxy.snapshot()["llm_upstream_failures"] == 1
 
 
+def test_deadline_passed_during_limiter_wait_forwards_no_attempt(tmp_path, upstream):
+    # Retry-After (1 s) fits the 2 s deadline, but the second attempt's
+    # limiter wait carries the clock past it: the attempt must not be
+    # forwarded, the absorbed 429 must not count as a retry (no attempt
+    # followed it), the last 429 stands, and the failure counts once.
+    RateLimitedUpstream.limited = 100
+    RateLimitedUpstream.retry_after = "1"
+    clock = FakeMonotonicClock()
+    sleeps: list[float] = []
+    limiter = AdvancingLimiter(clock, [0.0, 1.5])
+    proxy, _unused = _make_proxy(
+        tmp_path,
+        upstream,
+        retry_rate_limited=True,
+        request_timeout_s=2.0,
+        limiter=limiter,
+        monotonic_clock=clock,
+        sleep=_fake_sleep(clock, sleeps),
+    )
+    try:
+        status = _post(proxy)
+    finally:
+        proxy.stop()
+    assert status == 429
+    assert RateLimitedUpstream.calls == 1
+    assert limiter.acquired == 2
+    assert sleeps == [1.0]
+    snap = proxy.snapshot()
+    assert snap["llm_calls"] == 0
+    assert snap["llm_rate_limited_retries"] == 0
+    assert snap["llm_upstream_failures"] == 1
+    rows = _rows(proxy)
+    assert len(rows) == 1
+    assert rows[0]["upstream_status"] == 429
+    assert not rows[0].get("rate_limited_retry", False)
+    assert rows[0].get("rate_limited_retries", 0) == 0
+
+
+def test_deadline_counts_sleeps_and_attempt_durations(tmp_path, upstream):
+    # Each attempt lasts 0.5 s on the fake clock and the sleep lasts
+    # 1 s: after the second attempt the cumulative 2.0 s reaches the
+    # 2 s route timeout exactly, so no third attempt is forwarded.
+    clock = FakeMonotonicClock()
+    sleeps: list[float] = []
+    RateLimitedUpstream.limited = 100
+    RateLimitedUpstream.retry_after = "1"
+    RateLimitedUpstream.clock = clock
+    RateLimitedUpstream.advance_per_call_s = 0.5
+    proxy, _unused = _make_proxy(
+        tmp_path,
+        upstream,
+        retry_rate_limited=True,
+        request_timeout_s=2.0,
+        monotonic_clock=clock,
+        sleep=_fake_sleep(clock, sleeps),
+    )
+    try:
+        status = _post(proxy)
+    finally:
+        proxy.stop()
+    assert status == 429
+    assert RateLimitedUpstream.calls == 2
+    assert sleeps == [1.0]
+    assert clock.now == 2.0
+    snap = proxy.snapshot()
+    assert snap["llm_calls"] == 0
+    # Only the first 429 was followed by a real attempt.
+    assert snap["llm_rate_limited_retries"] == 1
+    assert snap["llm_upstream_failures"] == 1
+    rows = _rows(proxy)
+    assert [row["upstream_status"] for row in rows] == [429, 429]
+    assert [bool(row.get("rate_limited_retry", False)) for row in rows] == [
+        True,
+        False,
+    ]
+    assert rows[-1]["rate_limited_retries"] == 1
+
+
+def test_slow_retry_attempt_is_cut_off_at_the_route_deadline(tmp_path, upstream):
+    # Real-clock version of the reviewer probe: the retry would answer
+    # 0.9 s after starting its attempt, but only ~0.7 s of the 1 s route
+    # timeout remains after the 0.3 s Retry-After wait, so the attempt
+    # is cut off instead of being accepted past the deadline.
+    RateLimitedUpstream.limited = 1
+    RateLimitedUpstream.retry_after = "0.3"
+    RateLimitedUpstream.delay_before_200_s = 0.9
+    proxy, _unused = _make_proxy(
+        tmp_path,
+        upstream,
+        retry_rate_limited=True,
+        request_timeout_s=1.0,
+        sleep=time.sleep,
+    )
+    try:
+        started_real = time.monotonic()
+        status = _post(proxy)
+        elapsed_s = time.monotonic() - started_real
+    finally:
+        proxy.stop()
+    assert status == 502
+    assert elapsed_s < 1.6
+    assert RateLimitedUpstream.calls == 2
+    snap = proxy.snapshot()
+    assert snap["llm_calls"] == 0
+    assert snap["llm_rate_limited_retries"] == 1
+    assert snap["llm_upstream_failures"] == 1
+
+
+def test_embedding_429_is_never_retried(tmp_path, upstream):
+    RateLimitedUpstream.limited = 100
+    RateLimitedUpstream.retry_after = "1"
+    proxy, sleeps = _make_proxy(
+        tmp_path,
+        upstream,
+        retry_rate_limited=True,
+        upstream_embedding_base_url=(
+            f"http://127.0.0.1:{upstream.server_address[1]}/v1"
+        ),
+    )
+    try:
+        assert _post_embedding(proxy) == 429
+    finally:
+        proxy.stop()
+    assert RateLimitedUpstream.calls == 1
+    assert sleeps == []
+    snap = proxy.snapshot()
+    assert snap["llm_rate_limited_retries"] == 0
+    assert snap["llm_upstream_failures"] == 0
+    assert snap["embedding_calls"] == 0
+
+
+def test_llm_500_is_never_retried(tmp_path, upstream):
+    RateLimitedUpstream.limited = 100
+    RateLimitedUpstream.limited_status = 500
+    RateLimitedUpstream.retry_after = "1"
+    proxy, sleeps = _make_proxy(tmp_path, upstream, retry_rate_limited=True)
+    try:
+        assert _post(proxy) == 500
+    finally:
+        proxy.stop()
+    assert RateLimitedUpstream.calls == 1
+    assert sleeps == []
+    snap = proxy.snapshot()
+    assert snap["llm_rate_limited_retries"] == 0
+    assert snap["llm_upstream_failures"] == 1
+
+
 def test_retry_after_delay_parsing():
     assert _retry_after_delay("2.5", 0) == 2.5
     assert _retry_after_delay("600", 0) == 60.0
     assert _retry_after_delay(None, 3) == 8.0
     assert _retry_after_delay("not a date", 1) == 2.0
+
+
+def test_retry_after_delay_falls_back_for_negative_and_non_finite():
+    # Negative/non-finite values are invalid headers, not an immediate
+    # retry: exponential backoff 2**attempt, like a missing header.
+    assert _retry_after_delay("-3", 0) == 1.0
+    assert _retry_after_delay("-3", 2) == 4.0
+    assert _retry_after_delay("nan", 1) == 2.0
+    assert _retry_after_delay("NaN", 3) == 8.0
+    assert _retry_after_delay("inf", 0) == 1.0
+    assert _retry_after_delay("-inf", 2) == 4.0
+
+
+def test_retry_after_delay_parses_http_date():
+    future = email.utils.format_datetime(
+        datetime.now(timezone.utc) + timedelta(seconds=30), usegmt=True
+    )
+    assert 20.0 < _retry_after_delay(future, 0) <= 30.0
+    # A date in the past gives a negative delta: exponential fallback.
+    past = email.utils.format_datetime(
+        datetime.now(timezone.utc) - timedelta(seconds=30), usegmt=True
+    )
+    assert _retry_after_delay(past, 2) == 4.0
 
 
 @pytest.mark.parametrize(
