@@ -1344,12 +1344,31 @@ def test_no_direct_remember_recall_paths_in_product_code():
 # -- recall shaping ---------------------------------------------------------------------
 
 
-def test_recall_items_parser_strips_preamble_and_marks():
+def test_recall_items_parser_keeps_marks_and_splits_off_preamble():
     ds = "memroi-cog-tok-E2"
     ctx = CANNED_COGNEE_MEMORY.format(dataset=ds)
     items, foreign = cb._cognee_recall_items(ctx, own_dataset=ds)
-    assert items == ["FACT-ONE alpha detail", "FACT-TWO beta detail"]
+    # Headers, entry tags and dataset marks stay with their passage, as
+    # the plugin emits them (its credit line refers to those marks).
+    assert items == [
+        f"=== Cognee memory ===\n[cognee-memory]\n[dataset {ds}]\nFACT-ONE alpha detail",
+        f"[dataset {ds}]\nFACT-TWO beta detail",
+    ]
     assert foreign == 0
+    preamble = cb._cognee_recall_preamble(ctx)
+    assert preamble.startswith(f"● cognee: {ds} · local")
+    assert "Crediting Cognee memory:" in preamble
+    assert preamble.endswith("Relevant context from this session's memory:")
+    assert "FACT-ONE" not in preamble
+
+
+def test_recall_text_is_the_whole_lookup_output():
+    ds = "memroi-cog-tok-E2"
+    ctx = CANNED_COGNEE_MEMORY.format(dataset=ds)
+    items, _foreign = cb._cognee_recall_items(ctx, own_dataset=ds)
+    pieces = [cb._cognee_recall_preamble(ctx), *items]
+    flat = " ".join(" ".join(pieces).split())
+    assert flat == " ".join(ctx.split())
 
 
 def test_recall_items_parser_counts_foreign_marks():
@@ -1374,7 +1393,15 @@ def test_recall_fork_shapes_without_item_cap(tmp_path, plugin_root):
     backend, _server, _state = make_backend(tmp_path, plugin_root, top_k=1)
     backend.ingest_rounds(_segments(("q1", "a1")))
     memory = backend.recall("probe query", probe_id="E2-P1")
-    assert memory.chunks == ["FACT-ONE alpha detail", "FACT-TWO beta detail"]
+    # The shipped preamble rides first, then every passage with its
+    # header, tag and dataset mark, as real Codex injects it.
+    assert len(memory.chunks) == 3
+    assert memory.chunks[0].startswith("● cognee: ")
+    assert memory.chunks[0].endswith("Relevant context from this session's memory:")
+    assert memory.chunks[1].endswith("FACT-ONE alpha detail")
+    assert "[cognee-memory]" in memory.chunks[1]
+    assert memory.chunks[2].endswith("FACT-TWO beta detail")
+    assert memory.chunks[2].startswith("[dataset ")
     assert memory.diagnostics["returned_count"] == 2
     assert memory.diagnostics["omitted_count"] == 0
     assert memory.diagnostics["context_limit"] is None
@@ -1389,7 +1416,7 @@ def test_recall_fork_never_stops_and_never_mutates(tmp_path, plugin_root):
     before = copy.deepcopy(_load_state(state_path))
     log_before = len(runner.log)
     memory = backend.recall("probe query", probe_id="E2-P1")
-    assert memory.item_count == 2
+    assert memory.item_count == 3  # shipped preamble + 2 passages
     after = _load_state(state_path)
     # Dataset signature unchanged by the read: same entries, same runs.
     assert after["datasets"] == before["datasets"]
@@ -1437,7 +1464,10 @@ def test_recall_error_retried_then_hits_on_second_attempt(
     sleeps: list[float] = []
     backend._sleep = sleeps.append  # type: ignore[method-assign]
     memory = backend.recall("probe query", probe_id="E2-P1")
-    assert memory.chunks == ["FACT-ONE alpha detail", "FACT-TWO beta detail"]
+    assert [c.splitlines()[-1] for c in memory.chunks[1:]] == [
+        "FACT-ONE alpha detail",
+        "FACT-TWO beta detail",
+    ]
     assert memory.diagnostics["recall_lookup_attempts"] == 2
     assert len(_fork_lookup_calls(runner)) == 2
     assert sleeps == [0.01]

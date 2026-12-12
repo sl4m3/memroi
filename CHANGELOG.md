@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **ReMe and Cognee keep their plugin's shipped instruction; LedgerMind
+  retries as shipped:** the ReMe arm now injects the plugin's
+  `<reme-guidance>` block and its untrusted-context lead line with the
+  recalled items, and the Cognee arm injects the lookup's status line,
+  memory header and credit instruction plus every section header, entry
+  tag and `[dataset <name>]` mark, as real Codex does. Before, both arms cut
+  that text, while Hindsight and LedgerMind already passed theirs. The
+  preamble rides as the first chunk and is not counted as a hit
+  (`returned_count` stays the hit count). The LedgerMind driver no longer
+  forces `max_retries=0` on generation and embedding profiles: both use
+  LedgerMind's own `advanced.retry_attempts` default, read from the
+  installed package (`embedding.max_retries` in `configs/ledgermind.json`
+  is now `null`). The generation call timeout is LedgerMind's own
+  `generation.timeout_seconds` default too (180 s in 5.5.2, was a harness
+  300 s). In the v5 run 16 of 895 LedgerMind Core calls got an
+  upstream 429 and were lost with no retry. Output limits stay at 16384 for
+  every slot and `LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET` stays 16384, by
+  the LedgerMind author's decision; both now stand in the manifest as
+  `ledgermind.settings_deviations` (the installer's 2048 fallback for
+  object_resolution and background is a LedgerMind installer bug; Core's
+  own round-semantic default is 8000).
 - **Memory routes retry the shared quota's 429; Hindsight, Cognee and
   LedgerMind show failed and cut memory calls:** every memory route proxy
   (ReMe, Hindsight, Cognee, LedgerMind core, mem0, Letta, Honcho,

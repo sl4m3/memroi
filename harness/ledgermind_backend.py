@@ -59,6 +59,25 @@ ROOT = Path(__file__).resolve().parents[1]
 # (ledgermind_integrations adapters/lifecycle/config.py context_limit=5).
 LEDGERMIND_CONTEXT_LIMIT = 5
 
+# Settings where the arm departs from what the LedgerMind 5.5.2 installer
+# writes, kept on purpose by LedgerMind's author (recorded in the
+# manifest).
+LEDGERMIND_SETTINGS_DEVIATIONS = (
+    (
+        "generation output limit 16384 on every slot (operational, "
+        "object_resolution, background): the installer's 2048 fallback for "
+        "object_resolution and background (installer/config_writer.py, no "
+        "per-slot value in installer/profiles/generation.py) is a LedgerMind "
+        "installer bug, so the arm keeps 16384 by the LedgerMind author's "
+        "decision until a fixed release is measured"
+    ),
+    (
+        "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET=16384 is set for Core: the "
+        "installer does not set it, so Core's round-semantic default (8000) "
+        "would apply; kept at 16384 by the LedgerMind author's decision"
+    ),
+)
+
 LEDGERMIND_RENDER_DEVIATION = (
     "codex-hook ingest: each benchmark round is emitted as UserPromptSubmit + "
     "Stop(transcript_path) with a Codex rollout transcript from the shared renderer "
@@ -313,7 +332,8 @@ class ResolvedLedgerMindConfig:
     embedding_max_concurrency: int
     embedding_max_wait_seconds: float
     embedding_timeout_seconds: float
-    embedding_max_retries: int
+    # None = LedgerMind's own shipped retry count (driver reads it).
+    embedding_max_retries: int | None
     reranker_endpoint: str | None
     reranker_model: str | None
     reranker_api_key_env: str | None
@@ -572,7 +592,9 @@ def validate_ledgermind_config(
         if not isinstance(release_raw, Mapping):
             raise SessionActionError("ledgermind config: release must be an object")
         _check_keys(release_raw, _RELEASE_KEYS, "release")
-        release_version = _required_string(release_raw.get("version"), "release.version")
+        release_version = _required_string(
+            release_raw.get("version"), "release.version"
+        )
         release_source = _optional_name(release_raw.get("source"), "release.source")
         release_sha = _required_string(
             release_raw.get("bundle_sha256"), "release.bundle_sha256"
@@ -617,8 +639,12 @@ def validate_ledgermind_config(
         embedding_timeout_seconds=_positive_float(
             embedding.get("timeout_seconds", 120), "embedding.timeout_seconds"
         ),
-        embedding_max_retries=_non_negative_int(
-            embedding.get("max_retries", 0), "embedding.max_retries"
+        embedding_max_retries=(
+            None
+            if embedding.get("max_retries") is None
+            else _non_negative_int(
+                embedding.get("max_retries"), "embedding.max_retries"
+            )
         ),
         reranker_endpoint=rr_endpoint,
         reranker_model=rr_model,

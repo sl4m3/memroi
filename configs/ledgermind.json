@@ -23,7 +23,7 @@
     "max_concurrency": 16,
     "max_wait_seconds": 0.05,
     "timeout_seconds": 120,
-    "max_retries": 0
+    "max_retries": null
   },
   "reranker": {
     "endpoint": "${MEMROI_RERANKER_URL:-http://127.0.0.1:8768}/rerank",

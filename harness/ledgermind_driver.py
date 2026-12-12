@@ -63,6 +63,35 @@ def _resolve_secret(env_name: str | None, token_file: str | None, label: str) ->
     )
 
 
+def _shipped_retry_attempts() -> int:
+    """LedgerMind's own default retry count for inference profiles.
+
+    The installer writes ``advanced.retry_attempts`` into ``max_retries``
+    of every generation and embedding profile
+    (installer/config_writer.py). The arm reads that shipped default from
+    the installed package instead of pinning a number of its own.
+    """
+
+    from ledgermind_local.installer.models import AdvancedConfig
+
+    default = AdvancedConfig.model_fields["retry_attempts"].default
+    return int(default)
+
+
+def _shipped_generation_timeout_seconds() -> float:
+    """LedgerMind's own default generation call timeout.
+
+    The installer writes ``generation.timeout_seconds`` into every
+    generation profile (installer/config_writer.py); its default lives on
+    ``GenerationConfig`` (installer/models.py, 180 s in 5.5.2). The arm
+    reads it from the installed package.
+    """
+
+    from ledgermind_local.installer.models import GenerationConfig
+
+    return float(GenerationConfig.model_fields["timeout_seconds"].default)
+
+
 class _ReasoningProfile:
     def __init__(self, reasoning_effort: str | None) -> None:
         self.extra_body: dict[str, Any] = {}
@@ -78,8 +107,8 @@ class _Generation:
         self.model = str(spec["model"])
         self.route = spec.get("route")
         self.token = SecretStr(token)
-        self.timeout_seconds = 300.0
-        self.max_retries = 0
+        self.timeout_seconds = _shipped_generation_timeout_seconds()
+        self.max_retries = _shipped_retry_attempts()
         self.max_output_tokens = int(spec.get("max_output_tokens") or 16384)
         self.structured_output_modes = ("strict_json_schema",)
         effort = spec.get("reasoning_effort") or "minimal"
@@ -104,7 +133,12 @@ class _Embedding:
         self.max_concurrency = int(spec.get("max_concurrency") or 16)
         self.max_wait_seconds = float(spec.get("max_wait_seconds") or 0.05)
         self.timeout_seconds = float(spec.get("timeout_seconds") or 120)
-        self.max_retries = int(spec.get("max_retries") or 0)
+        configured_retries = spec.get("max_retries")
+        self.max_retries = (
+            _shipped_retry_attempts()
+            if configured_retries is None
+            else int(configured_retries)
+        )
 
 
 class _RuntimeConfig:
@@ -386,6 +420,8 @@ def run(spec: dict[str, Any]) -> dict[str, Any]:
     environment["LEDGERMIND_PROVIDER_TELEMETRY_PATH"] = str(
         home / "provider-telemetry.jsonl"
     )
+    # Kept on purpose (the installer does not set it; Core's own default
+    # is 8000): see LEDGERMIND_SETTINGS_DEVIATIONS in the manifest.
     environment["LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET"] = str(
         generation.max_output_tokens
     )

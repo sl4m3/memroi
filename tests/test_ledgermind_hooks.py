@@ -2713,3 +2713,80 @@ def test_live_mini_ledgermind_recall_nonempty(tmp_path):
         server.close()
     # Default retention: the full run trace stays as benchmark evidence.
     assert server.root.exists()
+
+
+# ---------------------------------------------------------------------------
+# Retries: LedgerMind's own shipped retry count, never a harness number
+# ---------------------------------------------------------------------------
+
+
+def _fake_installer_models(
+    monkeypatch, retry_default: int, timeout_default: float = 180.0
+) -> None:
+    pytest.importorskip("pydantic")
+    import types
+
+    from pydantic import BaseModel, Field
+
+    class AdvancedConfig(BaseModel):
+        retry_attempts: int = Field(default=retry_default, ge=0, le=10)
+
+    class GenerationConfig(BaseModel):
+        timeout_seconds: float = Field(default=timeout_default, gt=0, le=600)
+
+    models = types.ModuleType("ledgermind_local.installer.models")
+    models.AdvancedConfig = AdvancedConfig  # type: ignore[attr-defined]
+    models.GenerationConfig = GenerationConfig  # type: ignore[attr-defined]
+    for name in ("ledgermind_local", "ledgermind_local.installer"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "ledgermind_local.installer.models", models)
+
+
+def test_driver_generation_uses_shipped_retry_attempts(monkeypatch):
+    from harness import ledgermind_driver as drv
+
+    _fake_installer_models(monkeypatch, 7, timeout_default=123.0)
+    generation = drv._Generation(
+        {"endpoint": "http://127.0.0.1:9/v1", "model": "m"}, "dummy-token"
+    )
+    assert generation.max_retries == 7
+    # The installer's own generation timeout, not a harness number.
+    assert generation.timeout_seconds == 123.0
+    # The operational slot keeps the arm's 16384 output ceiling.
+    assert generation.max_output_tokens == 16384
+
+
+def test_driver_embedding_retries_default_to_shipped(monkeypatch):
+    from harness import ledgermind_driver as drv
+
+    _fake_installer_models(monkeypatch, 5)
+    shipped = drv._Embedding(
+        {"endpoint": "http://127.0.0.1:8766/v1", "model": "emb", "max_retries": None},
+        "dummy-token",
+    )
+    assert shipped.max_retries == 5
+    explicit = drv._Embedding(
+        {"endpoint": "http://127.0.0.1:8766/v1", "model": "emb", "max_retries": 2},
+        "dummy-token",
+    )
+    assert explicit.max_retries == 2
+
+
+def test_arm_config_leaves_retries_to_ledgermind():
+    raw = json.loads((ROOT / "configs" / "ledgermind.json").read_text("utf-8"))
+    assert raw["embedding"]["max_retries"] is None
+    assert "max_retries" not in raw["generation"]
+    source = (ROOT / "harness" / "ledgermind_driver.py").read_text("utf-8")
+    assert "self.max_retries = 0" not in source
+    assert "self.timeout_seconds = 300.0" not in source
+
+
+def test_settings_deviations_recorded_in_manifest_block():
+    assert all(isinstance(item, str) for item in lmb.LEDGERMIND_SETTINGS_DEVIATIONS)
+    text = " ".join(lmb.LEDGERMIND_SETTINGS_DEVIATIONS)
+    assert "16384" in text and "2048" in text and "8000" in text
+    assert "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET" in text
+    source = (ROOT / "tools" / "run_session_baselines.py").read_text("utf-8")
+    assert (
+        '"settings_deviations": list(LEDGERMIND_SETTINGS_DEVIATIONS)' in source
+    )
