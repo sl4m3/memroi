@@ -2772,6 +2772,7 @@ def test_arm_config_leaves_retries_to_ledgermind():
 
 
 def test_settings_deviations_recorded_in_manifest_block():
+    assert all(isinstance(item, str) for item in lmb.LEDGERMIND_SETTINGS_DEVIATIONS)
     text = " ".join(lmb.LEDGERMIND_SETTINGS_DEVIATIONS)
     assert "16384" in text and "2048" in text and "8000" in text
     assert "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET" in text

@@ -63,15 +63,19 @@ LEDGERMIND_CONTEXT_LIMIT = 5
 # writes, kept on purpose by LedgerMind's author (recorded in the
 # manifest).
 LEDGERMIND_SETTINGS_DEVIATIONS = (
-    "generation output limit 16384 on every slot (operational, "
-    "object_resolution, background): the installer's 2048 fallback for "
-    "object_resolution and background (installer/config_writer.py, no "
-    "per-slot value in installer/profiles/generation.py) is a LedgerMind "
-    "installer bug, so the arm keeps 16384 by the LedgerMind author's "
-    "decision until a fixed release is measured",
-    "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET=16384 is set for Core: the "
-    "installer does not set it, so Core's round-semantic default (8000) "
-    "would apply; kept at 16384 by the LedgerMind author's decision",
+    (
+        "generation output limit 16384 on every slot (operational, "
+        "object_resolution, background): the installer's 2048 fallback for "
+        "object_resolution and background (installer/config_writer.py, no "
+        "per-slot value in installer/profiles/generation.py) is a LedgerMind "
+        "installer bug, so the arm keeps 16384 by the LedgerMind author's "
+        "decision until a fixed release is measured"
+    ),
+    (
+        "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET=16384 is set for Core: the "
+        "installer does not set it, so Core's round-semantic default (8000) "
+        "would apply; kept at 16384 by the LedgerMind author's decision"
+    ),
 )
 
 LEDGERMIND_RENDER_DEVIATION = (
@@ -588,7 +592,9 @@ def validate_ledgermind_config(
         if not isinstance(release_raw, Mapping):
             raise SessionActionError("ledgermind config: release must be an object")
         _check_keys(release_raw, _RELEASE_KEYS, "release")
-        release_version = _required_string(release_raw.get("version"), "release.version")
+        release_version = _required_string(
+            release_raw.get("version"), "release.version"
+        )
         release_source = _optional_name(release_raw.get("source"), "release.source")
         release_sha = _required_string(
             release_raw.get("bundle_sha256"), "release.bundle_sha256"
