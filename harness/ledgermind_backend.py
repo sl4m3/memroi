@@ -313,7 +313,8 @@ class ResolvedLedgerMindConfig:
     embedding_max_concurrency: int
     embedding_max_wait_seconds: float
     embedding_timeout_seconds: float
-    embedding_max_retries: int
+    # None = LedgerMind's own shipped retry count (driver reads it).
+    embedding_max_retries: int | None
     reranker_endpoint: str | None
     reranker_model: str | None
     reranker_api_key_env: str | None
@@ -617,8 +618,12 @@ def validate_ledgermind_config(
         embedding_timeout_seconds=_positive_float(
             embedding.get("timeout_seconds", 120), "embedding.timeout_seconds"
         ),
-        embedding_max_retries=_non_negative_int(
-            embedding.get("max_retries", 0), "embedding.max_retries"
+        embedding_max_retries=(
+            None
+            if embedding.get("max_retries") is None
+            else _non_negative_int(
+                embedding.get("max_retries"), "embedding.max_retries"
+            )
         ),
         reranker_endpoint=rr_endpoint,
         reranker_model=rr_model,

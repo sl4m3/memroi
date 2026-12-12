@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **ReMe and Cognee keep their plugin's shipped instruction; LedgerMind
+  retries as shipped:** the ReMe arm now injects the plugin's
+  `<reme-guidance>` block and its untrusted-context lead line with the
+  recalled items, and the Cognee arm injects the lookup's status line,
+  memory header and credit instruction plus every section header, entry
+  tag and `[dataset <name>]` mark, as real Codex does. Before, both arms cut
+  that text, while Hindsight and LedgerMind already passed theirs. The
+  preamble rides as the first chunk and is not counted as a hit
+  (`returned_count` stays the hit count). The LedgerMind driver no longer
+  forces `max_retries=0` on generation and embedding profiles: both use
+  LedgerMind's own `advanced.retry_attempts` default, read from the
+  installed package (`embedding.max_retries` in `configs/ledgermind.json`
+  is now `null`). In the v5 run 16 of 895 LedgerMind Core calls got an
+  upstream 429 and were lost with no retry. Output limits stay at 16384 for
+  every slot.
+
 - **No harness item cut for memory arms; Cognee proxy timeout = Cognee's own:**
   the Cognee, ReMe, LedgerMind and Honcho backends no longer cut recall to
   the scenario `top_k` after the product has shaped it. Each injects every

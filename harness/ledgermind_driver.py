@@ -63,6 +63,21 @@ def _resolve_secret(env_name: str | None, token_file: str | None, label: str) ->
     )
 
 
+def _shipped_retry_attempts() -> int:
+    """LedgerMind's own default retry count for inference profiles.
+
+    The installer writes ``advanced.retry_attempts`` into ``max_retries``
+    of every generation and embedding profile
+    (installer/config_writer.py). The arm reads that shipped default from
+    the installed package instead of pinning a number of its own.
+    """
+
+    from ledgermind_local.installer.models import AdvancedConfig
+
+    default = AdvancedConfig.model_fields["retry_attempts"].default
+    return int(default)
+
+
 class _ReasoningProfile:
     def __init__(self, reasoning_effort: str | None) -> None:
         self.extra_body: dict[str, Any] = {}
@@ -79,7 +94,7 @@ class _Generation:
         self.route = spec.get("route")
         self.token = SecretStr(token)
         self.timeout_seconds = 300.0
-        self.max_retries = 0
+        self.max_retries = _shipped_retry_attempts()
         self.max_output_tokens = int(spec.get("max_output_tokens") or 16384)
         self.structured_output_modes = ("strict_json_schema",)
         effort = spec.get("reasoning_effort") or "minimal"
@@ -104,7 +119,12 @@ class _Embedding:
         self.max_concurrency = int(spec.get("max_concurrency") or 16)
         self.max_wait_seconds = float(spec.get("max_wait_seconds") or 0.05)
         self.timeout_seconds = float(spec.get("timeout_seconds") or 120)
-        self.max_retries = int(spec.get("max_retries") or 0)
+        configured_retries = spec.get("max_retries")
+        self.max_retries = (
+            _shipped_retry_attempts()
+            if configured_retries is None
+            else int(configured_retries)
+        )
 
 
 class _RuntimeConfig:

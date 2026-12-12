@@ -74,9 +74,11 @@ Phase-0 facts frozen here (cognee plan gates G0-G6, 2026-12-11):
 - Recall shaping: the plugin lookup returns one graph item whose
   text is the only-context sectioned context with per-passage
   ``[dataset <name>]`` marks, wrapped in a status line, a memory
-  header and a credit instruction; the backend strips the preamble,
-  splits marked passages into items (counting foreign-dataset
-  marks) and injects every item whole, with no harness item cap and
+  header and a credit instruction; the backend keeps that preamble
+  as shipped (first item), splits the body at its section headers,
+  entry tags and marks into items, keeping every header, tag and
+  mark line in the text (counting foreign-dataset marks), and
+  injects every item whole, with no harness item cap and
   no benchmark injection cap: the plugin already applied its own
   ``top_k=5`` to the server search (``recall.top_k`` in the arm
   config records that product value; the harness does not cut by
@@ -992,65 +994,76 @@ def _extract_additional_context(result: Mapping[str, Any]) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _cognee_recall_items(
-    additional_context: str, *, own_dataset: str
-) -> tuple[list[str], int]:
-    """Shape the plugin lookup output into injection items.
+def _split_cognee_recall(additional_context: str) -> tuple[str, str]:
+    """(preamble, body) of the plugin lookup output.
 
-    Drops the preamble (status line, memory header and the credit
-    instruction, everything before ``Relevant context from this
-    session's memory:``), splits the body by section headers and
-    entry tags, then splits each entry by its ``[<mark>]`` lines
-    (``[dataset <name>]`` for graph passages). Returns the item
-    texts (marks stripped) and the count of marks naming a dataset
-    other than this family's (foreign visibility — must stay 0).
+    The preamble is everything up to and including the
+    ``Relevant context from this session's memory:`` line: the status
+    line, the memory header and the credit instruction. Real Codex
+    injects it with the body, so the arm keeps it as shipped. Without
+    the marker the whole text is body.
     """
 
     text = additional_context or ""
-    if not text.strip():
-        return [], 0
     marker_at = text.find(_RECALL_PREAMBLE_MARKER)
-    if marker_at >= 0:
-        text = text[marker_at + len(_RECALL_PREAMBLE_MARKER) :]
-        # Drop the remainder of the marker line.
-        newline = text.find("\n")
-        text = text[newline + 1 :] if newline >= 0 else ""
-    items: list[str] = []
+    if marker_at < 0:
+        return "", text
+    newline = text.find("\n", marker_at)
+    if newline < 0:
+        return text.strip(), ""
+    return text[:newline].strip(), text[newline + 1 :]
+
+
+def _cognee_recall_preamble(additional_context: str) -> str:
+    return _split_cognee_recall(additional_context)[0]
+
+
+def _cognee_recall_items(
+    additional_context: str, *, own_dataset: str
+) -> tuple[list[str], int]:
+    """Split the plugin lookup body into injection items, text kept whole.
+
+    The body (after the preamble, see ``_split_cognee_recall``) is cut
+    into items at its structure lines: ``=== ... ===`` section headers,
+    entry tags (``[cognee-memory]`` ...) and ``[<mark>]`` lines
+    (``[dataset <name>]`` for graph passages). A run of consecutive
+    structure lines opens one item, so headers, tags and marks stay
+    in the text with the passage they introduce; the preamble tells
+    the agent the items are tagged that way. Returns the item texts
+    and the count of marks naming a dataset other than this family's
+    (foreign visibility, must stay 0).
+    """
+
+    _preamble, body = _split_cognee_recall(additional_context)
+    if not body.strip():
+        return [], 0
     foreign = 0
-    sections = _SECTION_HEADER_RE.split(text)
-    for section in sections:
-        if not section or not section.strip():
-            continue
-        # Split into entries at entry-tag lines.
-        starts = [m.start() for m in _ENTRY_TAG_RE.finditer(section)]
-        if not starts:
-            chunks = [section]
-        else:
-            chunks = []
-            if section[: starts[0]].strip():
-                chunks.append(section[: starts[0]])
-            for idx, start in enumerate(starts):
-                end = starts[idx + 1] if idx + 1 < len(starts) else len(section)
-                chunks.append(section[start:end])
-        for chunk in chunks:
-            # Split by mark lines; text before the first mark (usually
-            # the entry tag line) is not an item by itself.
-            marks = list(_MARK_LINE_RE.finditer(chunk))
-            if not marks:
-                body = _ENTRY_TAG_RE.sub("", chunk, count=1).strip()
-                if body:
-                    items.append(body)
-                continue
-            for idx, mark in enumerate(marks):
-                inner = mark.group(1).strip()
-                if inner.startswith("dataset "):
-                    tag_name = inner[len("dataset ") :].strip()
-                    if tag_name and tag_name != own_dataset:
-                        foreign += 1
-                end = marks[idx + 1].start() if idx + 1 < len(marks) else len(chunk)
-                body = chunk[mark.end() : end].strip()
-                if body:
-                    items.append(body)
+    items: list[str] = []
+    current: list[str] = []
+    previous_structural = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        is_header = bool(_SECTION_HEADER_RE.fullmatch(stripped))
+        is_tag = bool(_ENTRY_TAG_RE.fullmatch(stripped))
+        mark = _MARK_LINE_RE.fullmatch(stripped)
+        structural = is_header or is_tag or mark is not None
+        if mark is not None:
+            inner = mark.group(1).strip()
+            if inner.startswith("dataset "):
+                tag_name = inner[len("dataset ") :].strip()
+                if tag_name and tag_name != own_dataset:
+                    foreign += 1
+        if structural and not previous_structural and current:
+            text = "\n".join(current).strip()
+            if text:
+                items.append(text)
+            current = []
+        current.append(line)
+        if stripped:
+            previous_structural = structural
+    text = "\n".join(current).strip()
+    if text:
+        items.append(text)
     return items, foreign
 
 
@@ -2520,10 +2533,12 @@ class CogneeBackend:
         returned_count = len(items_all)
         # No harness item cap: the plugin already applied its own
         # TOP_K=5 to the server search and its own passage/context
-        # trim, and real Codex injects the whole lookup output. The
+        # trim, and real Codex injects the whole lookup output, its
+        # preamble included (first item, not counted as a hit). The
         # item split is only for accounting (entities and facts ride
         # on the last passage item, so a cap here dropped them).
-        chunks = items_all
+        preamble = _cognee_recall_preamble(_extract_additional_context(result))
+        chunks = ([preamble] if preamble else []) + items_all
         packed_text, tokens, truncated, omitted, selected = pack_complete_context(
             chunks, self.budget_tokens
         )
