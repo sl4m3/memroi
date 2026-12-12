@@ -334,6 +334,9 @@ class SupermemoryLocalServer:
             normalize_tool_choice=True,
             reasoning_effort=self._memory_reasoning_effort,
             reasoning_style=reasoning_style(cfg.llm_base_url),
+            # 429s here come from the benchmark's shared quota, not from
+            # what a real user would see: the hop waits and retries.
+            retry_rate_limited=True,
         )
         self.proxy_baseline0 = self.proxy.snapshot()
         if embedded:

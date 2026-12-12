@@ -49,7 +49,9 @@ forward. A proxy in embedded mode never binds its own listener.
 
 from __future__ import annotations
 
+import email.utils
 import json
+import math
 import re
 import secrets
 import threading
@@ -57,6 +59,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -112,6 +115,40 @@ def _embedding_input_texts(value: Any) -> list[str]:
     return []
 
 
+_RATE_LIMIT_MAX_RETRIES = 6
+_RATE_LIMIT_MAX_DELAY_S = 60.0
+
+
+def _retry_after_delay(raw: str | None, attempt: int) -> float:
+    """Retry-After (seconds or HTTP date), else 1, 2, 4 ... s, capped."""
+
+    default_delay = min(_RATE_LIMIT_MAX_DELAY_S, float(2**attempt))
+    if not raw:
+        return default_delay
+    text = str(raw).strip()
+    try:
+        value = float(text)
+    except ValueError:
+        value = None
+    if value is not None:
+        # A negative or non-finite header is invalid, not an immediate
+        # retry: fall back to the same exponential backoff as a missing
+        # or unparseable header.
+        if not math.isfinite(value) or value < 0:
+            return default_delay
+        return min(_RATE_LIMIT_MAX_DELAY_S, value)
+    try:
+        target = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return default_delay
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    delta = (target - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(delta) or delta < 0:
+        return default_delay
+    return min(_RATE_LIMIT_MAX_DELAY_S, delta)
+
+
 class MeteringProxy:
     """One metering hop per ReMe shard server."""
 
@@ -136,6 +173,9 @@ class MeteringProxy:
         reasoning_effort: str | None = None,
         reasoning_style: str = "flat",
         upstream_rerank_url: str | None = None,
+        retry_rate_limited: bool = False,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not upstream_llm_base_url.strip():
             raise ValueError("metering proxy: upstream LLM base_url is required")
@@ -163,6 +203,10 @@ class MeteringProxy:
         self._client_api_key = client_api_key or secrets.token_urlsafe(32)
         self._request_timeout_s = float(request_timeout_s)
         self._clock = clock
+        # Monotonic seam for the retry deadline/elapsed latency only;
+        # ``clock`` above stays the wall clock stamped into ledger rows
+        # (``last_activity_ts`` is compared against ``time.time()``).
+        self._monotonic_clock = monotonic_clock
         # Optional shared provider quota limiter (one token bucket per
         # run, shared by every shard proxy in this process; see
         # ``harness.session_action_providers.ProviderQuotaLimiter``).
@@ -224,6 +268,19 @@ class MeteringProxy:
         self._upstream_rerank = (
             upstream_rerank_url.rstrip("/") if upstream_rerank_url else None
         )
+        # Opt-in 429 retry on the LLM leg (memory routes only). The
+        # 429s a memory product sees here come from the benchmark
+        # itself: every arm, shard and the agent share one provider
+        # quota at once, which a real user running one memory with
+        # their own key never hits. A failed extraction call would
+        # silently cost that product memory (v5: ReMe lost 17 calls
+        # this way), so the hop waits (Retry-After, else exponential
+        # backoff) and tries again, re-acquiring the shared limiter
+        # each time, within this proxy's request timeout. The runner
+        # route keeps it off: the agent and judge clients count and
+        # retry their own 429s.
+        self._retry_rate_limited = bool(retry_rate_limited)
+        self._sleep = sleep
         self._route_name: str | None = None
         self._gateway_container_base_url: str | None = None
         self._gateway_host_base_url: str | None = None
@@ -241,6 +298,10 @@ class MeteringProxy:
             # connection failure or this proxy's own request timeout
             # (auth/stream rejections are counted separately below).
             "llm_upstream_failures": 0,
+            # 429 answers this proxy absorbed by waiting and retrying
+            # (``retry_rate_limited`` routes only). A call that still
+            # fails after the last retry counts in llm_upstream_failures.
+            "llm_rate_limited_retries": 0,
             "embedding_calls": 0,
             "embedding_tokens": 0,
             "embedding_cost_usd": 0.0,
@@ -357,6 +418,8 @@ class MeteringProxy:
                 self._counters["llm_cost_usd"] += float(row.get("cost_usd") or 0.0)
                 if row.get("finish_reason") == "length":
                     self._counters["llm_length_truncated"] += 1
+            elif row.get("kind") == "llm" and row.get("rate_limited_retry"):
+                self._counters["llm_rate_limited_retries"] += 1
             elif (
                 row.get("kind") == "llm"
                 and not row.get("rejected_auth")
@@ -383,6 +446,118 @@ class MeteringProxy:
         except OSError:
             pass
 
+    def _forward(
+        self,
+        kind: str,
+        raw: bytes,
+        request_body: Mapping[str, Any],
+        deadline: float | None = None,
+    ) -> tuple[int, str, bytes, str | None, bool]:
+        """One upstream attempt.
+
+        Returns (status, content type, body, Retry-After, forwarded).
+        ``forwarded`` is False only when a ``deadline`` was given and
+        had already passed after the limiter wait: no attempt was made
+        and status 0 (the usual connection-failure answer) is returned
+        for the caller to replace with the last upstream answer.
+        Without a deadline the attempt always gets the full request
+        timeout, exactly as before.
+        """
+
+        if kind == "llm" and self._limiter is not None:
+            # Shared provider quota gate: every LLM HTTP attempt —
+            # including service-side retries, which arrive as new
+            # requests — acquires from the one run-wide token bucket
+            # before forwarding. Embedding traffic (local Nemotron) is
+            # deliberately not limited. Blocks (sleeping outside the
+            # bucket lock) until RPM/TPM tokens are available.
+            self._limiter.acquire(_estimate_request_tokens(request_body))
+
+        attempt_timeout_s = self._request_timeout_s
+        if deadline is not None:
+            # Recompute after the (possibly long) limiter wait: an
+            # attempt never starts past the deadline, and never gets
+            # more than the time remaining up to it.
+            remaining_s = deadline - self._monotonic_clock()
+            if remaining_s <= 0:
+                return (
+                    0,
+                    "application/json",
+                    b'{"error":{"message":"upstream connection failed"}}',
+                    None,
+                    False,
+                )
+            attempt_timeout_s = min(attempt_timeout_s, remaining_s)
+
+        upstream_headers = {"Content-Type": "application/json"}
+        if kind == "llm":
+            upstream_url = f"{self._upstream_llm}/chat/completions"
+            upstream_headers["Authorization"] = f"Bearer {self._llm_api_key}"
+        elif kind == "rerank":
+            assert self._upstream_rerank is not None
+            upstream_url = self._upstream_rerank
+        else:
+            upstream_url = f"{self._upstream_embedding}/embeddings"
+            upstream_headers["Authorization"] = f"Bearer {self._embedding_api_key}"
+        upstream_request = urllib.request.Request(
+            upstream_url,
+            data=raw,
+            headers=upstream_headers,
+            method="POST",
+        )
+        status = 0
+        retry_after: str | None = None
+        response_body = b""
+        content_type = "application/json"
+        try:
+            with urllib.request.urlopen(
+                upstream_request, timeout=attempt_timeout_s
+            ) as response:
+                status = int(response.status)
+                content_type = response.headers.get("Content-Type") or content_type
+                response_body = response.read()
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            if exc.headers is not None:
+                content_type = exc.headers.get("Content-Type") or content_type
+                retry_after = exc.headers.get("Retry-After")
+            try:
+                response_body = exc.read()
+            except OSError:
+                response_body = b""
+        except (urllib.error.URLError, OSError, TimeoutError):
+            status = 0
+            response_body = b'{"error":{"message":"upstream connection failed"}}'
+        return status, content_type, response_body, retry_after, True
+
+    def _rate_limit_delay(
+        self,
+        kind: str,
+        status: int,
+        retry_after: str | None,
+        attempt: int,
+        started: float,
+    ) -> float | None:
+        """Seconds to wait before retrying a 429, or ``None`` to stop.
+
+        Only LLM calls on ``retry_rate_limited`` routes retry, at most
+        ``_RATE_LIMIT_MAX_RETRIES`` times, and never past this proxy's
+        own request timeout counted from the first attempt.
+        """
+
+        if (
+            kind != "llm"
+            or status != 429
+            or not self._retry_rate_limited
+            or attempt >= _RATE_LIMIT_MAX_RETRIES
+        ):
+            return None
+        delay = _retry_after_delay(retry_after, attempt)
+        remaining = self._request_timeout_s - (self._monotonic_clock() - started)
+        if delay >= remaining:
+            return None
+        return delay
+
     def _send_json(
         self, handler: BaseHTTPRequestHandler, status: int, body: bytes
     ) -> None:
@@ -393,7 +568,9 @@ class MeteringProxy:
         handler.wfile.write(body)
 
     def _handle(self, handler: BaseHTTPRequestHandler) -> None:
-        started = self._clock()
+        # Monotonic start: the retry deadline and latencies are elapsed
+        # spans; ledger ``ts`` stamps below keep using the wall clock.
+        started = self._monotonic_clock()
         path = (handler.path or "").split("?", 1)[0].rstrip("/")
         if path.endswith("/chat/completions"):
             kind = "llm"
@@ -443,7 +620,7 @@ class MeteringProxy:
                 "cached_tokens": 0,
                 "cost_usd": 0.0,
                 "upstream_status": 0,
-                "latency_ms": round((self._clock() - started) * 1000),
+                "latency_ms": round((self._monotonic_clock() - started) * 1000),
                 "rejected_stream": True,
                 "tokens_source": "none",
             }
@@ -541,54 +718,70 @@ class MeteringProxy:
                 request_body, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8")
 
-        if kind == "llm" and self._limiter is not None:
-            # Shared provider quota gate: every LLM HTTP attempt —
-            # including service-side retries, which arrive as new
-            # requests — acquires from the one run-wide token bucket
-            # before forwarding. Embedding traffic (local Nemotron) is
-            # deliberately not limited. Blocks (sleeping outside the
-            # bucket lock) until RPM/TPM tokens are available.
-            self._limiter.acquire(_estimate_request_tokens(request_body))
-
-        upstream_headers = {"Content-Type": "application/json"}
-        if kind == "llm":
-            upstream_url = f"{self._upstream_llm}/chat/completions"
-            upstream_headers["Authorization"] = f"Bearer {self._llm_api_key}"
-        elif kind == "rerank":
-            assert self._upstream_rerank is not None
-            upstream_url = self._upstream_rerank
-        else:
-            upstream_url = f"{self._upstream_embedding}/embeddings"
-            upstream_headers["Authorization"] = f"Bearer {self._embedding_api_key}"
-        upstream_request = urllib.request.Request(
-            upstream_url,
-            data=raw,
-            headers=upstream_headers,
-            method="POST",
+        # Real deadline for retrying routes: every attempt — the first
+        # included — must finish within this route's own request
+        # timeout counted from the first attempt. Non-retry routes and
+        # non-LLM legs keep the pre-deadline behavior (full timeout per
+        # attempt, no post-limiter check).
+        deadline = (
+            started + self._request_timeout_s
+            if kind == "llm" and self._retry_rate_limited
+            else None
         )
-        status = 0
-        response_body = b""
-        content_type = "application/json"
-        try:
-            with urllib.request.urlopen(
-                upstream_request, timeout=self._request_timeout_s
-            ) as response:
-                status = int(response.status)
-                content_type = response.headers.get("Content-Type") or content_type
-                response_body = response.read()
-        except urllib.error.HTTPError as exc:
-            status = int(exc.code)
-            if exc.headers is not None:
-                content_type = exc.headers.get("Content-Type") or content_type
-            try:
-                response_body = exc.read()
-            except OSError:
-                response_body = b""
-        except (urllib.error.URLError, OSError, TimeoutError):
-            status = 0
-            response_body = b'{"error":{"message":"upstream connection failed"}}'
+        attempt = 0
+        retries_forwarded = 0
+        pending_retry_row: dict[str, Any] | None = None
+        last_status = 0
+        last_content_type = "application/json"
+        last_response_body = b'{"error":{"message":"upstream connection failed"}}'
+        while True:
+            status, content_type, response_body, retry_after, forwarded = self._forward(
+                kind, raw, request_body, deadline=deadline
+            )
+            if not forwarded:
+                # The deadline passed during the sleep/limiter wait, so
+                # no attempt followed the pending 429: it is not counted
+                # as a retry, and the last upstream answer stands as the
+                # final failure (counted exactly once below).
+                status, content_type, response_body = (
+                    last_status,
+                    last_content_type,
+                    last_response_body,
+                )
+                break
+            if pending_retry_row is not None:
+                # Only now is it certain another attempt really followed
+                # the absorbed 429, so only now is it ledgered/counted.
+                self._record(pending_retry_row)
+                retries_forwarded += 1
+                pending_retry_row = None
+            delay = self._rate_limit_delay(kind, status, retry_after, attempt, started)
+            if delay is None:
+                break
+            pending_retry_row = {
+                "ts": self._clock(),
+                "kind": kind,
+                "model": request_body.get("model"),
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "cost_usd": 0.0,
+                "upstream_status": status,
+                "latency_ms": round((self._monotonic_clock() - started) * 1000),
+                "tokens_source": "none",
+                "rate_limited_retry": True,
+                "retry_attempt": attempt + 1,
+                "retry_delay_s": round(delay, 3),
+            }
+            last_status, last_content_type, last_response_body = (
+                status,
+                content_type,
+                response_body,
+            )
+            self._sleep(delay)
+            attempt += 1
 
-        latency_ms = round((self._clock() - started) * 1000)
+        latency_ms = round((self._monotonic_clock() - started) * 1000)
         row: dict[str, Any] = {
             "ts": self._clock(),
             "kind": kind,
@@ -607,6 +800,8 @@ class MeteringProxy:
             "tool_choice_rewritten": tool_choice_rewritten,
             "tool_choice_original": tool_choice_original,
         }
+        if retries_forwarded:
+            row["rate_limited_retries"] = retries_forwarded
         if encoding_format_rewritten:
             row["encoding_format_rewritten"] = True
         if kind == "llm" and self._reasoning_effort is not None:

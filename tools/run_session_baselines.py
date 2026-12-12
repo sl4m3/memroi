@@ -3340,6 +3340,83 @@ def _update_ledgermind_manifest_shards(
     ]
 
 
+_ROUTE_FAILURE_KEYS = {
+    "llm_length_truncated": "extraction_length_truncated",
+    "llm_upstream_failures": "extraction_upstream_failures",
+    "llm_rate_limited_retries": "extraction_rate_limited_retries",
+}
+
+
+def _route_failure_counts(
+    proxy: Any, baseline0: Any
+) -> dict[str, int] | None:
+    """Arm-wide route deltas the per-family settles do not book.
+
+    The telescoping settles book calls, tokens and cost only, so a
+    memory reply cut at ``max_tokens``, an LLM call that never got a
+    200, or a 429 the hop absorbed would leave no trace in the arm's
+    metrics (v5 audit: ReMe showed 17 failed extraction calls, the
+    other metered arms could not show any). Returns the route's
+    ``final_snapshot - baseline0`` for those counters under the
+    metrics names, or ``None`` when there is no proxy or baseline
+    (offline fakes).
+    """
+
+    if not isinstance(baseline0, Mapping) or not baseline0:
+        return None
+    snapshot_fn = getattr(proxy, "snapshot", None)
+    if not callable(snapshot_fn):
+        return None
+    try:
+        final_snapshot = snapshot_fn()
+    except Exception:
+        return None
+    if not isinstance(final_snapshot, Mapping) or not final_snapshot:
+        return None
+    counts: dict[str, int] = {}
+    for key, name in _ROUTE_FAILURE_KEYS.items():
+        try:
+            delta = int(float(final_snapshot.get(key) or 0)) - int(
+                float(baseline0.get(key) or 0)
+            )
+        except (TypeError, ValueError):
+            return None
+        counts[name] = max(0, delta)
+    return counts
+
+
+def _stamp_route_failure_counts(
+    results: Mapping[str, Any], counts: Mapping[str, int] | None
+) -> None:
+    """Put the arm-wide route counts on every stage row.
+
+    The values are arm-wide, not per family, so the aggregators read
+    them with ``max`` (every row carries the same number).
+    """
+
+    if counts is None:
+        return
+    for _trace, _calls, row in results.values():
+        if isinstance(row, dict):
+            for name, value in counts.items():
+                row[f"route_{name}"] = int(value)
+
+
+def _route_failure_metrics(arm_memory_stats: list[dict[str, Any]]) -> dict[str, int]:
+    """Aggregator view of the stamped arm-wide route counts."""
+
+    out: dict[str, int] = {}
+    for name in _ROUTE_FAILURE_KEYS.values():
+        values = [
+            int(row[f"route_{name}"])
+            for row in arm_memory_stats
+            if row.get(f"route_{name}") is not None
+        ]
+        if values:
+            out[name] = max(values)
+    return out
+
+
 def _ledgermind_telescope_reconciles(
     proxy: Any,
     run_counter: Mapping[str, Any],
@@ -3459,6 +3536,7 @@ def _aggregate_ledgermind_stats(
         "core_gateway_completion_tokens": total("core_gateway_completion_tokens"),
         "core_gateway_cached_tokens": total("core_gateway_cached_tokens"),
         "core_gateway_cost_usd": total_cost("core_gateway_cost_usd"),
+        **_route_failure_metrics(arm_memory_stats),
         "telemetry_nonjev_money_events": total("telemetry_nonjev_money_events"),
         "telemetry_nonjev_reported_cost_ignored_usd": total_cost(
             "telemetry_nonjev_reported_cost_ignored_usd"
@@ -3550,6 +3628,7 @@ def _aggregate_reme_stats(
         "extraction_cost_usd": total_cost("extraction_cost_usd"),
         "extraction_length_truncated": total("extraction_length_truncated"),
         "extraction_upstream_failures": total("extraction_upstream_failures"),
+        "extraction_rate_limited_retries": total("extraction_rate_limited_retries"),
         "embedding_calls": total("embedding_calls"),
         "embedding_tokens": total("embedding_tokens"),
         "embedding_cost_usd": 0.0,
@@ -3944,6 +4023,7 @@ def _aggregate_cognee_stats(
         "embedding_calls": total("embedding_calls"),
         "embedding_tokens": total("embedding_tokens"),
         "embedding_cost_usd": 0.0,
+        **_route_failure_metrics(arm_memory_stats),
         "prompt_truncated": total("prompt_truncated"),
         "assistant_truncated": total("assistant_truncated"),
         "tool_fed": total("tool_fed"),
@@ -4026,6 +4106,7 @@ def _aggregate_hindsight_stats(
         "embedding_calls": total("embedding_calls"),
         "embedding_tokens": total("embedding_tokens"),
         "embedding_cost_usd": 0.0,
+        **_route_failure_metrics(arm_memory_stats),
         "retain_operations_completed": total("retain_operations_completed"),
         "seeding_operations_observed": total("seeding_operations_observed"),
         "pages_refreshed": total("pages_refreshed"),
@@ -4365,6 +4446,8 @@ def _make_ledgermind_core_route_proxy(
         embedded=True,
         reasoning_effort=config.get("memory_reasoning_effort"),
         reasoning_style=reasoning_style(str(resolved.generation_base_url)),
+        # Shared-quota 429s are the benchmark's, not the product's.
+        retry_rate_limited=True,
     )
     return proxy
 
@@ -4401,6 +4484,8 @@ def _make_mem0_route_proxy(config: Mapping[str, Any], bucket: Any) -> MeteringPr
         embedded=True,
         reasoning_effort=config.get("memory_reasoning_effort"),
         reasoning_style=reasoning_style(upstream),
+        # Shared-quota 429s are the benchmark's, not the product's.
+        retry_rate_limited=True,
     )
 
 
@@ -5556,6 +5641,13 @@ def _run_ledgermind_family_parallel(
                 )
                 if reconcile_proxy is not None:
                     break
+        _stamp_route_failure_counts(
+            results,
+            _route_failure_counts(
+                reconcile_proxy,
+                ledgermind_run_counter.get("ledgermind_core_proxy_baseline0"),
+            ),
+        )
         if (
             _ledgermind_telescope_reconciles(reconcile_proxy, ledgermind_run_counter)
             is False
@@ -6709,6 +6801,8 @@ def _make_graphiti_family_meter(
         "normalize_embedding_encoding_format": True,
         "reasoning_effort": config.get("memory_reasoning_effort"),
         "reasoning_style": reasoning_style(resolved.llm_base_url),
+        # Shared-quota 429s are the benchmark's, not the product's.
+        "retry_rate_limited": True,
     }
     proxy = MeteringProxy(**kwargs)
     if gateway is not None:
@@ -7185,6 +7279,8 @@ def _make_claude_mem_family_meter(
         embedded=gateway is not None,
         reasoning_effort=config.get("memory_reasoning_effort"),
         reasoning_style=reasoning_style(resolved.llm_base_url),
+        # Shared-quota 429s are the benchmark's, not the product's.
+        retry_rate_limited=True,
     )
     if gateway is not None:
         gateway.register_route(route, proxy)
@@ -7845,6 +7941,14 @@ def _run_cognee_family_parallel(
         # totals must equal final route snapshot minus baseline0.
         # On mismatch, every stage row flips metering_complete to
         # False (aggregate then reports metering incomplete).
+        _stamp_route_failure_counts(
+            results,
+            _route_failure_counts(
+                getattr(server, "proxy", None),
+                cognee_run_counter.get("cognee_proxy_baseline0")
+                or getattr(server, "proxy_baseline0", None),
+            ),
+        )
         if _cognee_telescope_reconciles(server, cognee_run_counter) is False:
             for _trace, _calls, row in results.values():
                 if isinstance(row, dict):
@@ -9056,6 +9160,14 @@ def _run_hindsight_family_parallel(
         # totals must equal final route snapshot minus baseline0.
         # On mismatch, every stage row flips metering_complete to
         # False (aggregate then reports metering incomplete).
+        _stamp_route_failure_counts(
+            results,
+            _route_failure_counts(
+                getattr(server, "proxy", None),
+                hindsight_run_counter.get("hindsight_proxy_baseline0")
+                or getattr(server, "proxy_baseline0", None),
+            ),
+        )
         if _hindsight_telescope_reconciles(server, hindsight_run_counter) is False:
             for _trace, _calls, row in results.values():
                 if isinstance(row, dict):

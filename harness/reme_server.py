@@ -192,6 +192,9 @@ class RemeShardServer:
             # One memory reasoning effort for every arm (provider.json).
             reasoning_effort=self._memory_reasoning_effort,
             reasoning_style=reasoning_style(self.config.llm_base_url),
+            # 429s here come from the benchmark's shared quota, not from
+            # what a real user would see: the hop waits and retries.
+            retry_rate_limited=True,
         )
         if embedded:
             assert self._gateway is not None
