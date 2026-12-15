@@ -686,6 +686,62 @@ operator code — no sandbox is promised. See
   is always `--config <one file>`.
 - `data/`, `examples/` — real and synthetic fixtures.
 
+## Verification and reproduction
+
+Every published number can be checked from public files, without trusting
+the maintainer. Published runs live in a public Hugging Face dataset
+(linked from the leaderboard), one dataset tag per leaderboard release:
+`runs/protocol-v<N>/` holds the arm bundles exactly as the runner wrote
+them, `traces/` holds each run's full work directories as `.tar.zst`
+archives, and `leaderboard/` holds the table the leaderboard shows. The
+SHA-256 digests of every bundle are committed here, in
+`docs/bundle-digests.json`, and of every trace archive in `SHA256SUMS`, so
+a file changed in the dataset no longer matches this repository.
+
+Check one arm (no keys, no network calls besides the download):
+
+```bash
+pip install -U huggingface_hub
+DATASET="<owner>/memroi-runs"  # as linked from the leaderboard
+TAG="<release tag>"           # e.g. v9-season1
+hf download "$DATASET" --repo-type dataset --revision "$TAG" \
+  --include "runs/protocol-v9/session-actions-all-mem0-*/**" \
+  --local-dir memroi-runs
+
+# 1. The files are the ones that were published.
+python3 tools/bundle_digest.py verify memroi-runs/runs/protocol-v9/<out_dir>/<run>/<arm>
+# 2. The score follows from the evidence: replays every probe and re-scores it.
+python3 tools/audit_bundle.py memroi-runs/runs/protocol-v9/<out_dir>/<run>/<arm> \
+  --data-dir data/memory-lifecycle-2026-11-22 --verify-digest
+# 3. What the memory injected and what the agent answered, per probe.
+jq -c '{probe_id, status, statuses: .evaluation.field_statuses}' \
+  memroi-runs/runs/protocol-v9/<out_dir>/<run>/<arm>/probes.jsonl
+```
+
+Each row of `probes.jsonl` carries the full `conversation` (the memory
+injection sits inside `action_history`), the agent's `steps`, and the
+`evaluation` with `recorded_values`, `field_statuses` and judge verdicts.
+`calls.jsonl` holds every agent call with its token usage.
+
+To reproduce an arm, install its product as `configs/<arm>.json` pins it,
+supply your own provider key, and run its scenario config:
+
+```bash
+python tools/run_session_baselines.py --config configs/scenarios/all-<arm>.json
+python tools/summarize_run.py <out_dir>/<run>
+```
+
+or the whole cycle with `tools/run_cycle.py` (see "Full-cycle run").
+Compare your `summary.json` with the published one. One run is one
+sample: the leaderboard averages several runs per arm, so compare against
+the spread of published runs, not one number.
+
+If something does not match or looks wrong, open an issue with the
+matching form (arm setup bug, harness bug, scoring or rubric dispute,
+bias report); `CONTRIBUTING.md` says how fixes are made and how the
+leaderboard is updated. A reproduction by someone other than the
+maintainer moves an arm from Silver to Gold (`GOVERNANCE.md`).
+
 ## Limitations
 
 - The real corpus is a development set, not held out; consent is

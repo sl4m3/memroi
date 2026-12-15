@@ -1,0 +1,75 @@
+name: Scoring or rubric dispute
+description: A probe field was scored wrong, or the gold answer itself is wrong.
+title: "[scoring] <probe id> <field>: <one-line summary>"
+labels: ["scoring", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Disputes follow the challenge process in GOVERNANCE.md: the steward answers with the rubric entry,
+        the normalisation rule and the verifier output. A corrected gold answer ships as a new protocol version;
+        published results are never silently rescored.
+  - type: input
+    id: probe
+    attributes:
+      label: Probe id
+      placeholder: E3-P1
+    validations:
+      required: true
+  - type: input
+    id: field
+    attributes:
+      label: Field
+    validations:
+      required: true
+  - type: dropdown
+    id: arm
+    attributes:
+      label: Arm(s) where you saw it
+      multiple: true
+      options:
+        - all arms
+        - no_memory
+        - raw_history
+        - sqlite_fts5
+        - mem0_oss
+        - ledgermind
+        - reme
+        - hindsight
+        - cognee
+        - claude_mem
+        - memobase
+        - honcho
+        - letta
+        - supermemory
+        - graphiti
+        - langmem
+    validations:
+      required: true
+  - type: input
+    id: run
+    attributes:
+      label: Run / bundle
+      placeholder: runs/protocol-v9/<out_dir>/<run>/<arm> @ v9-season1
+    validations:
+      required: true
+  - type: textarea
+    id: recorded
+    attributes:
+      label: Recorded value and status
+      description: From probes.jsonl (evaluation.recorded_values and evaluation.field_statuses), including the judge verdict if any.
+    validations:
+      required: true
+  - type: textarea
+    id: gold
+    attributes:
+      label: Gold answer in rubric.json
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why the scoring or the gold is wrong
+      description: Point to the source rounds in sessions.json (scenario, stage, event) that support your reading.
+    validations:
+      required: true

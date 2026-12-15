@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem (leaked key, unsafe hook, private data in a bundle)
+    url: https://github.com/sl4m3/memroi/blob/main/SECURITY.md
+    about: Report privately as SECURITY.md describes. Do not paste credentials into a public issue.
+  - name: How disputes, tiers and reruns work
+    url: https://github.com/sl4m3/memroi/blob/main/GOVERNANCE.md
+    about: Challenge window, appeal, Silver and Gold tiers, and what happens to a published result.

@@ -1,0 +1,93 @@
+name: Arm setup bug
+description: A memory system is not run the way its developer ships it (wrong default, missing feature, wrong version, wrong wiring).
+title: "[arm] <arm>: <one-line summary>"
+labels: ["arm-setup", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        MemROI runs every memory system **as its developer ships it**: shipped defaults, shipped features, shipped limits.
+        If our harness deviates from that, this is the right form. Bugs inside the product itself belong upstream;
+        once a fixed release exists, open a PR that bumps the pin (see CONTRIBUTING.md).
+        The more of the fields below you fill, the faster the fix.
+  - type: dropdown
+    id: arm
+    attributes:
+      label: Arm
+      options:
+        - no_memory
+        - raw_history
+        - sqlite_fts5
+        - mem0_oss
+        - ledgermind
+        - reme
+        - hindsight
+        - cognee
+        - claude_mem
+        - memobase
+        - honcho
+        - letta
+        - supermemory
+        - graphiti
+        - langmem
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Product version in the run
+      description: As recorded in the bundle's manifest.json (package, image or release pin).
+      placeholder: e.g. mem0ai==2.2.1
+    validations:
+      required: true
+  - type: input
+    id: run
+    attributes:
+      label: Run / bundle
+      description: Path of the bundle in the runs dataset, or the bundle id from docs/bundle-digests.json, plus the dataset revision (tag).
+      placeholder: runs/protocol-v9/session-actions-all-mem0-cycle3-v9/<run>/mem0_oss @ v9-season1
+    validations:
+      required: true
+  - type: input
+    id: probes
+    attributes:
+      label: Affected probe ids (if any)
+      placeholder: E1-P1, E4-P2
+  - type: textarea
+    id: shipped
+    attributes:
+      label: What the product ships
+      description: The shipped behaviour, with a link to the upstream source (file and tag or commit) or official docs.
+    validations:
+      required: true
+  - type: textarea
+    id: harness
+    attributes:
+      label: What MemROI does instead
+      description: The config key, file and line in this repository, or the trace evidence (probes.jsonl, logs).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs got
+      description: What you expected to see in the run, and what the run recorded.
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested fix
+      description: Optional. A config change, a pin bump, or a PR link.
+  - type: dropdown
+    id: affiliation
+    attributes:
+      label: Your relation to this memory system
+      description: Disclosure only. Every report is handled the same way.
+      options:
+        - I develop or maintain it
+        - I contribute to it
+        - No affiliation
+        - Prefer not to say
+    validations:
+      required: true

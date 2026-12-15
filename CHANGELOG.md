@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Contributor workflow for memory developers:** GitHub issue forms in
+  `.github/ISSUE_TEMPLATE/` (arm setup bug, harness bug, scoring or rubric
+  dispute, bias report; each asks for the arm, the bundle and dataset tag,
+  the probe and field, and expected vs got), a rewritten `CONTRIBUTING.md`
+  (how arm owners send config fixes with upstream evidence, and how the
+  leaderboard is updated: published tags are never rescored, affected arms
+  are rerun for the next release), and a README section "Verification and
+  reproduction" (download one arm's bundles from the runs dataset, verify
+  digests, run the scoring audit, reproduce). Documentation only; no code,
+  scoring or protocol change.
+
 - **Protocol v9: HTTP 500 is transient in both retry layers, gateway
   overload pauses are exponential, and the cycle driver is renamed:**
   `ACTION_PROTOCOL_VERSION` / `AGENT_PROTOCOL_VERSION` bump 8 → 9

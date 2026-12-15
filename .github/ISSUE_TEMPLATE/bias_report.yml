@@ -1,0 +1,80 @@
+name: Bias report
+description: You think the benchmark favours or handicaps a memory system, including the author's own LedgerMind.
+title: "[bias] <one-line summary>"
+labels: ["bias", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The author of MemROI also develops LedgerMind, one of the arms (see GOVERNANCE.md, "Conflict of interest").
+        Looking for bias is welcome. Show where a rule is applied unevenly, where a setting favours one arm,
+        or where the corpus, rubric, cost accounting or presentation tilts the result.
+        Every report gets a public answer with evidence, whatever arm it concerns.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of bias
+      options:
+        - A rule is applied differently to different arms
+        - An arm gets a setting, model, limit or feature others do not
+        - An arm is denied something its developer ships
+        - Corpus or probes favour one design
+        - Rubric or judge favours certain answers
+        - Cost accounting (memory vs agent cost, cache, pricing)
+        - Presentation (leaderboard table, ranking, wording)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: arms
+    attributes:
+      label: Arms affected
+      multiple: true
+      options:
+        - all arms
+        - no_memory
+        - raw_history
+        - sqlite_fts5
+        - mem0_oss
+        - ledgermind
+        - reme
+        - hindsight
+        - cognee
+        - claude_mem
+        - memobase
+        - honcho
+        - letta
+        - supermemory
+        - graphiti
+        - langmem
+    validations:
+      required: true
+  - type: textarea
+    id: claim
+    attributes:
+      label: What is biased
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Files and lines, config keys, bundle paths, probe ids, numbers. Something another person can check.
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: How to check or fix it
+      description: Optional. A command, an experiment, or a change you would make.
+  - type: dropdown
+    id: affiliation
+    attributes:
+      label: Your relation to the arms involved
+      options:
+        - I develop or maintain one of them
+        - I contribute to one of them
+        - No affiliation
+        - Prefer not to say
+    validations:
+      required: true

@@ -1,0 +1,58 @@
+name: Harness bug
+description: The benchmark itself does something wrong (runner, simulator, provider, metering, pricing, summary, verifier, cycle driver).
+title: "[harness] <one-line summary>"
+labels: ["harness", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for bugs in MemROI's own code. Bugs in how one memory system is wired go to "Arm setup bug".
+        Never paste API keys or tokens; redact them before you attach logs.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Runner / action loop (tools/run_session_baselines.py)
+        - Simulator or scoring (harness/session_action_baselines.py)
+        - Semantic judge (harness/session_action_judge.py)
+        - Provider, budget guard or quota limiter
+        - Metering proxy / memory routes
+        - Cost and pricing (run_summary, cache simulation)
+        - Bundle verifier, audit or digests
+        - Cycle driver (tools/run_cycle.py)
+        - Docs
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: MemROI commit
+      description: git rev-parse HEAD, or the git head recorded in the bundle manifest.
+    validations:
+      required: true
+  - type: input
+    id: run
+    attributes:
+      label: Run / bundle (if the bug shows in a run)
+      placeholder: runs/protocol-v9/<out_dir>/<run>/<arm> @ v9-season1
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce
+      description: The exact command and config. Offline reproductions (recording mock, pytest) are best.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs got
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Which arms or results does it affect?
+      description: All arms, some arms, cost only, accuracy only, or unknown.
