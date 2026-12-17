@@ -16,6 +16,26 @@ An open benchmark for agent memory: does it hold the **current** state
 of work, and does it cost less than putting the raw history into
 context?
 
+12 memory systems and 3 baselines, 5 repeats each, on 5 real coding
+sessions (110 checked fields). All 75 run bundles, traces and adapters
+are public.
+
+| Arm | Fields /110 | $/run (empty cache) | MemROI Index (λ=10) |
+|---|---|---|---|
+| raw_history (baseline) | 109.2 | 0.244 | 27.9 |
+| claude-mem | 107.0 | 0.443 | 37.8 |
+| LedgerMind | 105.4 | 0.248 | 41.3 |
+| LangMem | 103.2 | 0.354 | 40.0 |
+| Honcho | 92.2 | 0.288 | 24.6 |
+| Hindsight | 89.6 | 0.239 | 32.2 |
+
+The top three overlap across repeats, and at λ=20 claude-mem ranks
+first. Full table, cost split and the λ slider are on the
+[live leaderboard](https://huggingface.co/spaces/memroi/memroi-leaderboard).
+
+**Disclosure:** I maintain LedgerMind, one of the arms; see
+[`GOVERNANCE.md`](GOVERNANCE.md).
+
 Status: **benchmark 1.0.1 (patch: corrected Honcho arm re-run)**, protocol v9, rubric v3,
 corpus v5, 15 arms. Published runs (75 protocol v9 bundles: 15 arms ×
 5 repeats), full traces, a leaderboard snapshot, and the manual judge
