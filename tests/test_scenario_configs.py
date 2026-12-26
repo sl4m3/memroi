@@ -151,7 +151,7 @@ def _raw(name: str) -> dict:
 def test_all_mnemocore_config_loads_with_corpus_paths() -> None:
     config = runner.load_config(SCENARIOS_DIR / "all-mnemocore.json")
     assert config["arms"] == ["mnemocore"]
-    assert config["mnemocore_version"] == "8.0.0"
+    assert config["mnemocore_version"] == "8.1.0"
     assert config["mnemocore_file_sha256"]
     assert config["mnemocore"]["tool_mode"] == "read_only_mcp"
     assert config["mnemocore"]["embedder"] is None

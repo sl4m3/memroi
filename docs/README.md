@@ -14,7 +14,7 @@ canonical details that the entry point links to.
 | [`LANGMEM.md`](LANGMEM.md) | `langmem` arm details, route/metering rules, failure rule | Current |
 | [`SUPERMEMORY.md`](SUPERMEMORY.md) | `supermemory` arm setup (release binary + sha256 check), stage rules | Current |
 | [`LOOM.md`](LOOM.md) | `loom` arm details, pins, barrier/probe rules (live gated until 1.5.0) | Current |
-| [`MNEMOCORE.md`](MNEMOCORE.md) | `mnemocore` arm details, `v8.0.0` pin, read-only MCP tools, deviations | Current |
+| [`MNEMOCORE.md`](MNEMOCORE.md) | `mnemocore` arm details, `v8.1.0` pin, read-only MCP tools, deviations | Current |
 | [`KYB_JOURNAL.md`](KYB_JOURNAL.md) | `kyb_journal` arm details, `v0.10.9` source build, hooks, barrier, read-only MCP tools, deviations, defaults measured on this corpus | Current |
 | [`BENCHMARK_STANDARD_IDEAS.md`](BENCHMARK_STANDARD_IDEAS.md) | Deferred axes (forgetting, scale, black-box) | Ideas parking lot, not a roadmap |
 | [`bundle-digests.json`](bundle-digests.json) | Published bundle digests (134 entries, append-only; all 17 arms) | Registry data — do not edit by hand |

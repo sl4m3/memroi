@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Updated `mnemocore` arm pin `8.0.0` → `8.1.0` (protocol unchanged; published
+  `v9-season1` dataset not recomputed):** bumps the optional extra and pin to
+  `mnemocore==8.1.0` (tag `v8.1.0`, commit `0a9727d`), picking up shipped
+  v8.1.0 production defaults and fixes (`MAX_CALLER_TOTAL_CHARS=12_000`
+  clamping caller overrides, `DecayConfig.kind_aware(min_factor=0.9)`,
+  `enable_ppr=False`, date-filter fallback when a period returns empty, and
+  hardened framing/recall-hook/snippets/lineage checks). Adapter code and
+  scoring are unchanged; zero LLM or embedding calls
+  (`memory_cost_status="not_applicable"`).
+
 - **Semantic judge `semantic-judge-v2` (unified manual-check standard):** the
   judge prompt now applies the shared standard (alias-substring and
   discriminating-token rules; field boundaries such as visibility ≠ static,

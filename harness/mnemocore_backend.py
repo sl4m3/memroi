@@ -6,39 +6,47 @@ single-file SQLite memory engine whose coding-agent integration is the
 read-only-by-default stdio MCP server ``mnemocore-mcp``
 (``mnemocore.mcp.v3_stdio:V3StdioMCPServer``).
 
-The optional dependency ``mnemocore==8.0.0`` is imported lazily, only inside
+The optional dependency ``mnemocore==8.1.0`` is imported lazily, only inside
 the production factories. Offline harness runs and unit tests without the
 ``mnemocore`` extra never import ``mnemocore``; unit tests inject fake
 ``store_factory`` / ``mcp_factory`` seams.
 
-Upstream evidence (pinned tag ``v8.0.0``, commit
-``c69b1b772f144f42d6d229e7d5cbb6571087b5a4``):
+Upstream evidence (pinned tag ``v8.1.0``, commit
+``0a9727dc36e406cfd2d74c0a1b3f76d1928b25d7``):
 
 * **Zero runtime deps & packaging:** ``pyproject.toml:6,11,45``
   (``name = "mnemocore"``, ``requires-python = ">=3.10"``,
-  ``dependencies = []``); ``src/mnemocore/_version.py:3`` (``"8.0.0"``).
-* **Pure-append ``remember()``:** ``src/mnemocore/agent_memory/sqlite_writes.py:491-710``
+  ``dependencies = []``); ``src/mnemocore/_version.py:3`` (``"8.1.0"``).
+* **Pure-append ``remember()``:** ``src/mnemocore/agent_memory/sqlite_writes.py:491-709``
   (``remember()`` never auto-supersedes or deduplicates content; only explicit
   ``idempotency_key`` replays return the existing row).
-* **Shipped MCP runtime:** ``src/mnemocore/mcp/v3_stdio.py:1753-1767`` wires
+* **Shipped MCP runtime:** ``src/mnemocore/mcp/v3_stdio.py:1830-1844`` wires
   ``AgentMemory.open(...)`` + ``ScopedProjectionStore.for_main_db(...,
   read_only=not allow_write)`` + ``HybridMemoryRuntime(...,
   decay=DecayConfig.kind_aware())``, with ``--admission off`` as default
-  (``v3_stdio.py:2744``), ``embedder=None``, ``semantic_weight=0.0``
-  (``src/mnemocore/hybrid/runtime.py:719-720``), and
+  (``v3_stdio.py:2900-2903``), ``enable_ppr=False``, ``embedder=None``,
+  ``semantic_weight=0.0`` (``src/mnemocore/hybrid/runtime.py:762,765-766``),
+  ``DecayConfig.kind_aware(min_factor=0.9)``
+  (``src/mnemocore/hybrid/retrieval.py:710,715``), date-filter empty-result
+  fallback (``_recall_all_dates``, ``runtime.py:452-460,1092-1105``), and
   ``DEFAULT_MAX_LINEAGE_DEPTH = 16``
   (``src/mnemocore/agent_memory/sqlite_revision.py:60``).
-* **Shipped v8.0.0 MCP defaults:**
-  ``DEFAULT_TOOL_SET = "core"`` (``v3_stdio.py:207, 210-217``) exposes the
+* **Shipped v8.1.0 MCP defaults:**
+  ``DEFAULT_TOOL_SET = "core"`` (``v3_stdio.py:211, 214-221``) exposes the
   3 core read-only tools when ``allow_write=False, allow_export=False``
   (``memory_search``, ``memory_get``, ``memory_history``; all 11 read-only
-  tools remain defined in ``READ_ONLY_TOOL_NAMES`` at ``v3_stdio.py:174-188``);
-  ``DEFAULT_RESPONSE_FORMAT = "compact"`` (``v3_stdio.py:324``);
+  tools remain defined in ``READ_ONLY_TOOL_NAMES`` at ``v3_stdio.py:178-192``);
+  ``DEFAULT_RESPONSE_FORMAT = "compact"`` (``v3_stdio.py:328``);
   ``DEFAULT_MAX_TOTAL_CHARS = 6_000`` with match-centered excerpts
-  (``v3_stdio.py:329``, ``src/mnemocore/hybrid/snippets.py:1-10``) and
-  ``DEFAULT_GUARANTEE_TOP = 5`` (``v3_stdio.py:331``);
-  ``DEFAULT_GET_CHARS = 12_000`` paging on ``memory_get`` (``v3_stdio.py:335``);
+  (``v3_stdio.py:333``, ``src/mnemocore/hybrid/snippets.py:1-10``),
+  ``MAX_CALLER_TOTAL_CHARS = 12_000`` clamping caller overrides above
+  ``12_000`` or ``0`` (``v3_stdio.py:337, 1976-1994``), and
+  ``DEFAULT_GUARANTEE_TOP = 5`` (``v3_stdio.py:339``);
+  ``DEFAULT_GET_CHARS = 12_000`` paging on ``memory_get`` (``v3_stdio.py:343``);
   and ``DEFAULT_LATER_RELATED = 2`` (``src/mnemocore/hybrid/later.py:30``).
+  Note: ``v8.1.0`` omits ``structuredContent`` on compact ``memory_search``
+  stdio responses (``v3_stdio.py:2777``); direct ``call_tool()`` returns the
+  compact dict unchanged.
 * **Content limit:** ``MAX_CONTENT_LENGTH = 100_000``
   (``src/mnemocore/agent_memory/models.py:20``).
 * **No auto-capture plugin:** ``integrations/README.md`` ships an opt-in
@@ -75,29 +83,30 @@ from harness.session_action_baselines import (
     token_count,
 )
 
-MNEMOCORE_PIN = "8.0.0"
-MNEMOCORE_TAG = "v8.0.0"
-MNEMOCORE_COMMIT = "c69b1b772f144f42d6d229e7d5cbb6571087b5a4"
+MNEMOCORE_PIN = "8.1.0"
+MNEMOCORE_TAG = "v8.1.0"
+MNEMOCORE_COMMIT = "0a9727dc36e406cfd2d74c0a1b3f76d1928b25d7"
 # Shipped ``MAX_CONTENT_LENGTH`` in src/mnemocore/agent_memory/models.py:20.
 MNEMOCORE_MAX_CONTENT_CHARS = 100_000
 
 MNEMOCORE_RENDER_DEVIATION = (
-    "tool-backed MCP-only arm mirroring mnemocore-mcp v8.0.0 "
-    "(commit c69b1b772f144f42d6d229e7d5cbb6571087b5a4): "
+    "tool-backed MCP-only arm mirroring mnemocore-mcp v8.1.0 "
+    "(commit 0a9727dc36e406cfd2d74c0a1b3f76d1928b25d7): "
     "(1) MnemoCore ships no auto-capture plugin (only an opt-in recall-hook "
     "template in integrations/README.md), so recall() returns an empty "
     "MemoryContext and probes receive mnemocore-mcp's exact 3 default core "
     "read-only tools verbatim from V3StdioMCPServer(allow_write=False, "
-    "allow_export=False) (v3_stdio.py:207-217, 1753-1767: memory_search, "
+    "allow_export=False) (v3_stdio.py:211-221, 1830-1844: memory_search, "
     "memory_get, memory_history; compact format, max_total_chars=6000, "
-    "memory_get max_chars=12000, later_related=2) via CallableMemoryTools "
+    "caller cap 12000, memory_get max_chars=12000, later_related=2, "
+    "enable_ppr=False, decay min_factor=0.9) via CallableMemoryTools "
     "(max_calls=8); "
     "(2) during harness ingest, each segment's dialogue and compact tool "
     "events are appended verbatim via SyncAgentMemory.remember(..., "
-    "kind='observation') with admission off (v3_stdio.py:2744), zero LLM "
+    "kind='observation') with admission off (v3_stdio.py:2900-2903), zero LLM "
     "extraction, and zero synthetic supersede() calls -- overwritten facts "
     "remain active observations unless superseded by a caller "
-    "(sqlite_writes.py:491-710); "
+    "(sqlite_writes.py:491-709); "
     "(3) real message epoch timestamps (when present) are passed as ISO-8601 "
     "UTC observed_at and valid_from, and omitted on logical-clock families; "
     "(4) embedder=None and semantic_weight=0.0 (shipped defaults, zero LLM "

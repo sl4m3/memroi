@@ -630,10 +630,10 @@ def test_verify_pinned_mnemocore_and_overlay_reset(
     assert "_mnemocore_config" not in stale_cfg
 
 
-def test_real_mnemocore_800_integration(
+def test_real_mnemocore_810_integration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Runs against real mnemocore==8.0.0 via default factories (zero network)."""
+    """Runs against real mnemocore==8.1.0 via default factories (zero network)."""
     mnemocore = pytest.importorskip("mnemocore")
     if getattr(mnemocore, "__version__", None) != MNEMOCORE_PIN:
         pytest.skip(
@@ -693,6 +693,15 @@ def test_real_mnemocore_800_integration(
         hist_raw, hist_err = tools.call("memory_history", {"memory_id": mid})
         assert hist_err is False
         assert json.loads(hist_raw)["count"] >= 1
+
+        # v8.1.0 clamps caller max_total_chars above 12,000 (or 0) to 12,000.
+        clamped_raw, clamped_err = tools.call(
+            "memory_search", {"query": "Atlas port", "max_total_chars": 100_000}
+        )
+        assert clamped_err is False
+        clamped = json.loads(clamped_raw)
+        assert clamped.get("max_total_chars_clamped") is True
+        assert clamped.get("requested_max_total_chars") == 100_000
 
         # Calling a write tool directly must be blocked by V3StdioMCPServer.
         _, write_err = tools.call("memory_remember", {"content": "should fail"})
