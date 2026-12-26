@@ -1609,6 +1609,66 @@
         "calls.jsonl": "12075eb724557ee7ba1c61bace3d894e00d635ff070539b78e38d959a0ceaff2"
       },
       "digest": "f20a21f1cd3d81b95bf4ff4c3140c8916431f84a44b55a46bc6652d44b2df1ed"
+    },
+    {
+      "bundle": "session-actions-all-mnemocore-8.1.0-r1-2026-12-26/all-live-mnemocore810-r1/mnemocore",
+      "arm": "mnemocore",
+      "protocol_version": 9,
+      "files": {
+        "manifest.json": "a90daa9849dceba4c95ab0fbce0ab2d891368e8dbc528967bdde97b8fdd05796",
+        "metrics.json": "5e0c2ecab195c12c8d64043db9169558470276973ecb839d571d7c10ce15fed5",
+        "probes.jsonl": "1139e465873430bb10ccecdab29575c23fa18eeef5f6080505443fda236ec0dd",
+        "calls.jsonl": "2513358f6e760121c705f4816020705ab2441622b5586d8f9bd26a12041c9347"
+      },
+      "digest": "1523f0b01c5f9fe14fea9ae12e91f887491bf16bb8c12883e8d2683a156cbba3"
+    },
+    {
+      "bundle": "session-actions-all-mnemocore-8.1.0-r2-2026-12-26/all-live-mnemocore810-r2/mnemocore",
+      "arm": "mnemocore",
+      "protocol_version": 9,
+      "files": {
+        "manifest.json": "4b7f3550407bae50735d4b79680c7e52380a5af59684484673fe577e10be28d2",
+        "metrics.json": "05ce3bdc9f97154d1c5ce403707553a5342b32f72e8756245c4dab4dee272704",
+        "probes.jsonl": "cae2346b1d4b4a5073f2937a8abbe3cf11b3ae9c958628e4414d5732d5954812",
+        "calls.jsonl": "908154a94d75de9fa99d02d7fa4ff80ed69a6aa3047ae632749519e31ee8a8d2"
+      },
+      "digest": "a6670a0e231fda67cb930264037855b320630f962bb1fde00ab5e056a4bf5bea"
+    },
+    {
+      "bundle": "session-actions-all-mnemocore-8.1.0-r3-2026-12-26/all-live-mnemocore810-r3/mnemocore",
+      "arm": "mnemocore",
+      "protocol_version": 9,
+      "files": {
+        "manifest.json": "6214dd4cf062900e6b975a43e527f9d12268d7c6ae56c132cd2cfe2de68c3aa7",
+        "metrics.json": "cf3ab3e646910a17573a111fc20e8c9275894962239e94203a357a5b7e6cc653",
+        "probes.jsonl": "7c53b016ce05be873040211b6daea91034806d30a2701e960bf2604bcb3a2655",
+        "calls.jsonl": "8869c68f90ceaa8247ffca3458931d5cc7d2d1d379db16c18e91afd5d21ff1b6"
+      },
+      "digest": "61f9f9bc093ade289f4e5231e3479d6f9a4c6c7a3513c3b4878ffac7ad0b9624"
+    },
+    {
+      "bundle": "session-actions-all-mnemocore-8.1.0-r4-2026-12-26/all-live-mnemocore810-r4/mnemocore",
+      "arm": "mnemocore",
+      "protocol_version": 9,
+      "files": {
+        "manifest.json": "46f57bd52d17524eb4bd7a6fc786ad8bfcc34f173569383d012b44eab4d7c5b9",
+        "metrics.json": "12776c8d3b272ad86e9c109e403f7cfc928fb94278581d1689298243fedb0576",
+        "probes.jsonl": "116d702e77870d158b397a0500824a3673b2af06a45a7045fb0654e3ea9b2ec5",
+        "calls.jsonl": "e09a22cdd5a3ce2bc01ad2335f86f5e0f9ee6d7cb82c9f99a377ab99d15cb31f"
+      },
+      "digest": "54803f0c0e93dd32c7287f36e240f2702c5c6a9cf7ed244489bfadde1275663c"
+    },
+    {
+      "bundle": "session-actions-all-mnemocore-8.1.0-r5-2026-12-26/all-live-mnemocore810-r5/mnemocore",
+      "arm": "mnemocore",
+      "protocol_version": 9,
+      "files": {
+        "manifest.json": "74562b7702c3be9a9d9ecd638986106bcd59b271f6385b040f3f306e6237b0bf",
+        "metrics.json": "d6b279b4335525d933ba16639b9c2b22d0c462ba03a4aa3f303576538068ae69",
+        "probes.jsonl": "e57093217e81e02d37bfd95788d74e8f15578bde4dd6ca93d59a9788ee7cbd67",
+        "calls.jsonl": "2056abf91ee72d3b8a8d71eccfcb9c09a5d973ac14f23d90720235739aa8573f"
+      },
+      "digest": "63c2e4efe2f5bd098344a760579fecbe0f6b8a7e6479a7e7b69f6c7738180a72"
     }
   ]
 }

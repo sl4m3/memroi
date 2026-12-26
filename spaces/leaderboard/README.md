@@ -38,8 +38,8 @@ also shows a stacked accuracy chart and two cost tables.
 
 Accuracy on this Space comes directly from the unified `semantic-judge-v2`
 overlay over literal rubric matching (`meta/muse-ember-1.1`, `temperature=0.0`,
-applied uniformly to all 85 bundles; scope: all 85 bundles, 757 judged field
-rows — 509 judge upgrades and 248 judge refusals), averaged over the 5 repeats;
+applied uniformly to all 85 bundles; scope: all 85 bundles, 755 judged field
+rows — 509 judge upgrades and 246 judge refusals), averaged over the 5 repeats;
 there is no separate manual override layer and this is not a human judge audit.
 Every field has three outcomes — correct, wrong or unknown — carried by the
 derived snapshot `data/field-outcomes.json` (means and per-repeat counts for

@@ -21,10 +21,10 @@ DATA = SPACE / "data"
 ASSETS = SPACE / "assets"
 
 EXPECTED_SHA256 = {
-    "leaderboard.json": "276a8811aaa641098f1c7825c0afda296edd0dc0c02dc1490c7953669a788db3",
-    "leaderboard.csv": "b37de5382d4a1385385daf4ac63484ff0160bfcc23848251f868a1aa0d9286f8",
-    "field-outcomes.json": "e3835466ecb96db694dc2d79f4366952c9a1a4395a63c9f8c31977a23b5f9013",
-    "cost-simulated.json": "8b5d9e7222a73b9fd98add919773ecc90944442d75d4bc70d1ec308820027f3e",
+    "leaderboard.json": "873986606da5c97831a865a0306c398f9b7957e0e652a3aacddf3434611b2d9f",
+    "leaderboard.csv": "7e6e1190e8c87196a52b27178a9afa6f748ae989abcaeab8cb5f08f11cf97423",
+    "field-outcomes.json": "f07134a1a37c1566ea5d4c0ca4a9f2f1f403267d94a19f426ba10b30c57e07a8",
+    "cost-simulated.json": "a5d27891e35a853d78372d0e6715e29be7164740b07606691e35fe098b499b3d",
 }
 F = 110
 
@@ -200,9 +200,9 @@ def test_required_space_texts_and_structure():
         "local build (no API charge)",
         "meta/muse-ember-1.1",
         "semantic-judge-v2",
-        "757 judged field rows",
+        "755 judged field rows",
         "509 judge upgrades",
-        "248 judge refusals",
+        "246 judge refusals",
         "language model",
         "not a human judge audit",
         "tools/cost_snapshot.py",
@@ -492,7 +492,7 @@ def test_required_space_texts_and_structure():
     assert "View the ranking" not in index_html
     assert "Method &amp; calculations</a>" not in hero_html
     assert (
-        "15 memory arms · 757 judged rows · 5 repeats · simulated empty-cache prices"
+        "15 memory arms · 755 judged rows · 5 repeats · simulated empty-cache prices"
         in hero_html
     )
     assert (
@@ -1063,7 +1063,7 @@ def test_required_space_texts_and_structure():
         "cold-start prefix-cache simulation",
         "judge excluded",
         "not a human judge audit",
-        "757 judged field rows",
+        "755 judged field rows",
         "memroi/memroi-benchmark",
         "Apache-2.0",
         "CC BY 4.0",
@@ -1251,9 +1251,9 @@ def test_details_page_content_and_spec():
     for token in [
         "Raw data (simulated costs, 5 repeats)",
         "summary v4",
-        "757 judged field rows",
+        "755 judged field rows",
         "509 judge upgrades",
-        "248 judge refusals",
+        "246 judge refusals",
         "semantic-judge-v2",
         "meta/muse-ember-1.1",
         "2026-12-24",
@@ -2254,7 +2254,7 @@ EXPECTED_INDEX = {
         "claude_mem": 34.917882,
         "hindsight": 29.524564,
         "honcho": 22.134547,
-        "mnemocore": 40.269699,
+        "mnemocore": 45.305540,
         "kyb_journal": 37.400938,
         "reme": 7.215174,
         "graphiti": 6.023248,
@@ -2273,7 +2273,7 @@ EXPECTED_INDEX = {
         "claude_mem": 47.785430,
         "hindsight": 42.003713,
         "honcho": 28.012988,
-        "mnemocore": 40.269699,
+        "mnemocore": 45.305540,
         "kyb_journal": 37.400938,
         "reme": 9.664946,
         "graphiti": 8.249164,
@@ -2292,7 +2292,7 @@ EXPECTED_INDEX = {
         "claude_mem": 49.624198,
         "hindsight": 43.919366,
         "honcho": 28.742846,
-        "mnemocore": 40.269699,
+        "mnemocore": 45.305540,
         "kyb_journal": 37.400938,
         "reme": 10.001644,
         "graphiti": 8.567691,
@@ -2312,7 +2312,7 @@ EXPECTED_INDEX = {
         "claude_mem": 37.941075,
         "honcho": 31.535320,
         "mem0_oss": 26.711199,
-        "mnemocore": 45.888726,
+        "mnemocore": 49.737604,
         "kyb_journal": 42.076056,
         "sqlite_fts5": 26.002975,
         "reme": 23.654811,
@@ -2333,7 +2333,7 @@ EXPECTED_INDEX = {
         "claude_mem": 39.754991,
         "honcho": 37.175783,
         "reme": 33.518593,
-        "mnemocore": 49.260143,
+        "mnemocore": 52.396842,
         "kyb_journal": 44.881126,
         "graphiti": 24.300691,
         "letta": 20.586679,
@@ -2349,7 +2349,7 @@ EXPECTED_INDEX = {
         "ledgermind": 29.057164,
         "hindsight": 9.273058,
         "honcho": 3.333001,
-        "mnemocore": 29.031643,
+        "mnemocore": 36.441413,
         "kyb_journal": 28.050704,
         "memobase": -41.997679,
         "letta": -63.948918,
@@ -2439,7 +2439,7 @@ def test_memroi_index_control_points_per_repeat_and_lambda_k():
         "claude_mem": (32.6872, 37.4743, "build", 50.286),
         "hindsight": (22.8058, 34.4558, "accuracy", 58.623),
         "honcho": (15.9929, 28.1332, "accuracy", 47.004),
-        "mnemocore": (36.8293, 42.9354, "agent", 78.182),
+        "mnemocore": (39.5571, 49.8028, "agent", 83.636),
         "kyb_journal": (32.9269, 43.2351, "agent", 80.000),
         "reme": (-23.8009, 19.0605, "accuracy", 50.232),
         "graphiti": (-67.2504, 18.1364, "accuracy", 38.078),
@@ -2558,8 +2558,8 @@ def test_accuracy_cost_data_contract():
     build_order = sorted(memory, key=lambda arm: (rows[arm]["C_build"], arm))
     agent_order = sorted(memory, key=lambda arm: (rows[arm]["C_agent"], arm))
     assert acc_order == [
-        "kyb_journal",
         "mnemocore",
+        "kyb_journal",
         "ledgermind",
         "claude_mem",
         "langmem",

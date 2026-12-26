@@ -65,22 +65,22 @@
     {
       "arm": "mnemocore",
       "repeats": 5,
-      "correct_mean": 107.6,
-      "incorrect_mean": 2.4,
+      "correct_mean": 108.2,
+      "incorrect_mean": 1.8,
       "unknown_mean": 0.0,
       "correct_per_repeat": [
+        108,
+        109,
         107,
         108,
-        107,
-        108,
-        108
+        109
       ],
       "incorrect_per_repeat": [
+        2,
+        1,
         3,
         2,
-        3,
-        2,
-        2
+        1
       ],
       "unknown_per_repeat": [
         0,
