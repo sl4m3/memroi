@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,6 +13,7 @@ from typing import Any
 import pytest
 
 from harness import mnemocore_backend
+from harness.claude_mem_backend import McpStdioClient
 from harness.mem0_oss_backend import MemoryBackendError
 from harness.mnemocore_backend import (
     MNEMOCORE_MAX_CONTENT_CHARS,
@@ -112,6 +116,9 @@ class _FakeMCP:
             ],
         }
 
+    def render_compact(self, name: str, payload: dict[str, Any]) -> str:
+        return f"<<<{name}>>>\n{payload['count']} stored\n<<<END>>>"
+
     def close(self) -> None:
         self.closed = True
 
@@ -123,6 +130,7 @@ def test_validate_mnemocore_config_strict(tmp_path: Path) -> None:
     assert redacted["work_dir"] == "<work_dir>"
     assert redacted["embedder"] is None
     assert redacted["decay"] == "kind_aware"
+    assert redacted["time_zone"] == "UTC"
 
     with pytest.raises(SessionActionError, match="unknown keys"):
         validate_mnemocore_config(_raw_config(tmp_path, extra_key=1))
@@ -211,8 +219,7 @@ def test_backend_ingest_timestamps_dedup_and_readonly_tools(tmp_path: Path) -> N
     assert tools.names == frozenset({"memory_search", "memory_history"})
     text, is_err = tools.call("memory_search", {"query": "Atlas", "limit": "5"})
     assert is_err is False
-    payload = json.loads(text)
-    assert payload["count"] == records_before
+    assert f"{records_before} stored" in text
     assert mcps[-1].calls == [("memory_search", {"query": "Atlas", "limit": 5})]
     assert len(stores["atlas"].records) == records_before
     assert backend.stats()["tool_calls"] == 1
@@ -630,31 +637,16 @@ def test_verify_pinned_mnemocore_and_overlay_reset(
     assert "_mnemocore_config" not in stale_cfg
 
 
-def test_probe_tools_uses_render_compact_search_when_available(tmp_path: Path) -> None:
-    """In-process adapter mirrors stdio compact text rendering for memory_search."""
-
-    class _CompactMCP(_FakeMCP):
-        def __init__(self, store: _FakeStore) -> None:
-            super().__init__(store)
-            self.rendered = 0
-
-        def render_compact_search(self, payload: dict[str, Any]) -> str:
-            self.rendered += 1
-            return (
-                "<<<UNTRUSTED_STORED_CONTENT:SEARCH>>>\n"
-                f"[1] mem-1 {payload['results'][0]['content']}\n"
-                "<<<END_UNTRUSTED_STORED_CONTENT>>>"
-            )
-
+def test_probe_tools_send_the_text_that_stdio_sends(tmp_path: Path) -> None:
+    """In-process adapter mirrors stdio compact framing for every core tool."""
     cfg = validate_mnemocore_config(_raw_config(tmp_path))
     st = _FakeStore()
-    mcp = _CompactMCP(st)
     backend = MnemoCoreBackend(
         cfg,
         scenario_id="compact-render",
         run_token="t1",
         store_factory=lambda *_: st,
-        mcp_factory=lambda *_: mcp,
+        mcp_factory=lambda *_: _FakeMCP(st),
     )
     try:
         backend.prepare()
@@ -662,77 +654,71 @@ def test_probe_tools_uses_render_compact_search_when_available(tmp_path: Path) -
             [{"round_id": "r1", "messages": [{"role": "user", "content": "port 8443"}]}]
         )
         tools = backend.probe_tools()
+        for name, arguments in (
+            ("memory_search", {"query": "port"}),
+            ("memory_search", {"query": "port", "response_format": "compact"}),
+            ("memory_search", {"query": "port", "response_format": None}),
+            ("memory_history", {"memory_id": "mem-1"}),
+        ):
+            text, is_err = tools.call(name, arguments)
+            assert is_err is False
+            assert text == f"<<<{name}>>>\n1 stored\n<<<END>>>"
 
-        # Default compact search uses render_compact_search().
-        compact_text, is_err = tools.call("memory_search", {"query": "port"})
-        assert is_err is False
-        assert compact_text.startswith("<<<UNTRUSTED_STORED_CONTENT:SEARCH>>>")
-        assert mcp.rendered == 1
-
-        # Explicit response_format="full" stays JSON (matching stdio handle_message).
+        # Explicit response_format="full" returns compact JSON matching stdio _json_text().
         full_text, full_err = tools.call(
             "memory_search", {"query": "port", "response_format": "full"}
         )
         assert full_err is False
         assert json.loads(full_text)["count"] == 1
-        assert mcp.rendered == 1
-
-        # Non-search tools stay JSON.
-        hist_text, hist_err = tools.call("memory_history", {"memory_id": "mem-1"})
-        assert hist_err is False
-        assert json.loads(hist_text)["tool"] == "memory_history"
-        assert mcp.rendered == 1
+        assert '":' in full_text and '": ' not in full_text
     finally:
         backend.close()
 
 
-def test_real_mnemocore_840_integration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Runs against real mnemocore==8.4.0 via default factories (zero network)."""
+def _real_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MnemoCoreBackend:
+    """Open an arm over real mnemocore==9.0.0 with two values plus one long note."""
     mnemocore = pytest.importorskip("mnemocore")
     if getattr(mnemocore, "__version__", None) != MNEMOCORE_PIN:
         pytest.skip(
             f"requires mnemocore=={MNEMOCORE_PIN}, got {getattr(mnemocore, '__version__', None)}"
         )
-    # Allow source-checkout PYTHONPATH runs when installed dist-info lags behind.
     if mnemocore_backend.mnemocore_installed_version() != MNEMOCORE_PIN:
         monkeypatch.setattr(
             mnemocore_backend, "mnemocore_installed_version", lambda: MNEMOCORE_PIN
         )
-
-    cfg = validate_mnemocore_config(_raw_config(tmp_path / "real"))
     backend = MnemoCoreBackend(
-        cfg,
+        validate_mnemocore_config(_raw_config(tmp_path / "real")),
         scenario_id="smoke-atlas",
         run_token="live",
     )
+    backend.prepare()
+    notes = " ".join(f"Step {i} of the rollout went fine." for i in range(400))
+    rounds = (
+        ("user", "Atlas staging deploys to port 8443.", 1764583200.0),
+        ("assistant", "Updated Atlas staging port to 9443.", 1764586800.0),
+        ("user", f"Rollout log. {notes} The fallback region is eu-north-1.", 1764630000.0),
+    )
+    backend.ingest_rounds(
+        [
+            {
+                "round_id": f"r{i}",
+                "messages": [{"role": role, "content": text, "timestamp": at}],
+            }
+            for i, (role, text, at) in enumerate(rounds, 1)
+        ]
+    )
+    return backend
+
+
+def test_real_mnemocore_900_integration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs against real mnemocore==9.0.0 via default factories (zero network)."""
+    backend = _real_backend(tmp_path, monkeypatch)
     try:
-        backend.prepare()
-        backend.ingest_rounds(
-            [
-                {
-                    "round_id": "r1",
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": "Atlas staging deploys to port 8443.",
-                            "timestamp": 1764583200.0,
-                        }
-                    ],
-                },
-                {
-                    "round_id": "r2",
-                    "messages": [
-                        {
-                            "role": "assistant",
-                            "content": "Updated Atlas staging port to 9443.",
-                            "timestamp": 1764586800.0,
-                        }
-                    ],
-                },
-            ]
-        )
+        # Standalone MCP-only arm injects nothing during recall().
+        assert backend.recall("Which port does Atlas staging deploy to?").empty is True
+
         tools = backend.probe_tools()
         assert tools.names == frozenset(
             {"memory_search", "memory_get", "memory_history"}
@@ -751,11 +737,11 @@ def test_real_mnemocore_840_integration(
         short_id = first_line.split()[1].strip('"')
         hist_raw, hist_err = tools.call("memory_history", {"memory_id": short_id})
         assert hist_err is False
-        assert json.loads(hist_raw)["count"] >= 1
+        assert hist_raw.startswith("<<<UNTRUSTED_STORED_CONTENT:HISTORY>>>")
         get_raw, get_err = tools.call("memory_get", {"memory_id": short_id})
         assert get_err is False
-        get_data = json.loads(get_raw)
-        assert "Atlas" in (get_data.get("content") or get_data.get("memory", {}).get("content", ""))
+        assert get_raw.startswith("<<<UNTRUSTED_STORED_CONTENT:GET>>>")
+        assert "Atlas" in get_raw
 
         # response_format="full" returns JSON and still enforces the 12,000-char caller cap.
         clamped_raw, clamped_err = tools.call(
@@ -777,3 +763,64 @@ def test_real_mnemocore_840_integration(
     finally:
         backend.close()
         assert backend.db_path.exists()
+
+
+def test_real_mnemocore_matches_stdio_mcp_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-process probe_tools() matches a real ``mnemocore-mcp`` stdio process."""
+    backend = _real_backend(tmp_path, monkeypatch)
+    where = ["--db", str(backend.db_path), "--workspace", "smoke-atlas"]
+    env = {**os.environ, "PYTHONUTF8": "1", "MNEMOCORE_TIMEZONE": "UTC"}
+    client: McpStdioClient | None = None
+    try:
+        client = McpStdioClient(
+            [sys.executable, "-m", "mnemocore.mcp.v3_stdio", *where],
+            env=env,
+            cwd=tmp_path,
+            stderr_path=tmp_path / "mcp.stderr.log",
+            start_timeout_s=60,
+            call_timeout_s=60,
+        )
+        tools = backend.probe_tools()
+        assert [
+            {k: t[k] for k in ("name", "description", "inputSchema")}
+            for t in client.list_tools()
+        ] == [
+            {
+                "name": d["function"]["name"],
+                "description": d["function"]["description"],
+                "inputSchema": d["function"]["parameters"],
+            }
+            for d in tools.definitions
+        ]
+
+        found, _ = tools.call("memory_search", {"query": "rollout fallback region"})
+        long_id = next(x for x in found.splitlines() if x.startswith("[1] ")).split()[1]
+        for name, arguments in (
+            ("memory_search", {"query": "Atlas port"}),
+            ("memory_search", {"query": "Atlas port", "queries": ["staging deploy"]}),
+            ("memory_search", {"query": "Atlas port", "response_format": "full"}),
+            ("memory_search", {"query": "nothing of that kind"}),
+            ("memory_get", {"memory_id": long_id}),
+            ("memory_get", {"memory_id": long_id, "offset": 4000}),
+            ("memory_get", {"memory_id": long_id, "query": "fallback region"}),
+            ("memory_history", {"memory_id": long_id}),
+        ):
+            sent = client.call_tool(name, arguments)
+            assert sent["isError"] is False, (name, arguments, sent)
+            assert [part["type"] for part in sent["content"]] == ["text"]
+            text, is_err = tools.call(name, arguments)
+            assert is_err is False
+            stdio_text = sent["content"][0]["text"]
+            if arguments.get("response_format") == "full":
+                # Scores weigh age against the clock, which advances between calls.
+                text, stdio_text = (
+                    re.sub(r"\d+\.\d{5,}", lambda m: f"{float(m[0]):.4f}", one)
+                    for one in (text, stdio_text)
+                )
+            assert text == stdio_text, (name, arguments)
+    finally:
+        if client is not None:
+            client.close()
+        backend.close()

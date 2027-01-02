@@ -165,8 +165,8 @@ and salt later can confirm them with
   `?toolset=readonly&mode=memory` on a per-family viewer-token connection
   (every listed tool must carry `readOnlyHint`, capped at 8);
   `mnemocore` uses MCP tools only (the 3 default core read-only tools listed by
-  `V3StdioMCPServer(allow_write=False, allow_export=False)` in
-  `mnemocore==8.4.0`, compact/budgeted defaults with framed plain-text `render_compact_search()` matching stdio `mnemocore-mcp` and caller cap at 12,000 chars, zero LLM calls, capped at 8); and `kyb_journal` uses
+  `V3StdioMCPServer(allow_write=False, allow_export=False, time_zone=UTC)` in
+  `mnemocore==9.0.0`, compact/budgeted defaults with framed plain-text `render_compact()` matching stdio `mnemocore-mcp` for every tool and caller cap at 12,000 chars, zero LLM calls, capped at 8); and `kyb_journal` uses
   MCP tools only (the five read-only tools of `kyb-server journal mcp` at
   KYB `v0.10.9`, zero LLM calls, capped at 8).
 - mem0 OSS `add()` takes no timestamp, so that arm stores messages at

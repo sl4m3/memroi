@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Updated `mnemocore` arm pin `8.4.0` → `9.0.0` and matched stdio compact
+  rendering across all core tools (protocol unchanged; published `v9-season1`
+  dataset not recomputed):** bumps the optional extra and pin to
+  `mnemocore==9.0.0` (tag `v9.0.0`, commit `1651a7d`), picking up shipped
+  v9.0.0 MCP defaults (`max_total_chars=4_000` newest-first with sentence
+  boundaries, `memory_get` paging at `4_000` chars plus focused
+  `memory_get(query=...)` up to `3_000` chars, short-correction pointers,
+  forgiving tool-argument parsing, CJK bigrams, literal identifier/path search,
+  and explicit UTC `time_zone=timezone.utc` matching Python callers).
+  `harness/mnemocore_backend.py` now calls `server.render_compact(name, payload)`
+  for every compact tool call (`memory_search`, `memory_get`,
+  `memory_history`), matching `mnemocore-mcp` stdio framing byte-for-byte
+  (`memory_search` with `response_format="full"` remains compact JSON). Remains
+  tool-backed standalone MCP-only (the optional experimental plugin
+  `recall-hook` is off in a plain package/MCP install). Zero LLM or embedding
+  calls (`memory_cost_status="not_applicable"`).
+
 - **Updated `mnemocore` arm pin `8.1.0` → `8.4.0` and matched stdio compact
   search rendering (protocol unchanged; published `v9-season1` dataset not
   recomputed):** bumps the optional extra and pin to `mnemocore==8.4.0`
